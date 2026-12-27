@@ -1,18 +1,17 @@
-# Meldow 0.4.9
+# Meldow 0.4.10
 
 Meldow puts the displays of several computers on one canvas, to be used with one keyboard and mouse. A Windows PC can also serve as an extended display of a Mac.
 
-## Changes since 0.4.8
+## Changes since 0.4.9
 
-- Windows 10: after one click into the picture of an extended display, its window stopped reacting. The title bar, the toolbar and full screen stayed dead until the display was ended on the Mac. This no longer happens. On every Windows, a click into the picture now also brings the window to the front.
-- Windows: with an input method, a screen reader or a similar program at work, the interface could close by itself when an extended display opened or ended. Now it stays.
-- Windows: the window of an extended display opens no larger than the main screen. On an upright screen it reached into the next one.
-- Extended display: dark colours look as they do on the Mac. They arrived too bright, so dark windows looked grey.
-- Mac: notification and alert sounds now reach the computer that plays this Mac's sound, from macOS 15 on. The Mac stays silent meanwhile, and its own volume no longer ends the forwarding. While the Mac itself is muted, macOS plays none of these sounds, so none arrive.
-- Mac: macOS shows no notifications while an extended display is open, unless you allow it. Meldow now says so and opens the setting.
-- The mouse wheel can be reversed separately for Mac and for Windows.
+- Mac: an update could stand still after the click on Restart to update. The window closed and nothing more happened. Meldow now ends itself for the installer and no longer depends on a request from the installer that can fail to arrive.
+- Download update takes the newest version. An offer that had been on the screen for a while could be an older version, and the update then ran twice in a row.
+- Mac: a network failure during an update is shown as one. It could appear as an invalid signature.
+- Extended display: the picture is that of 0.4.8 again. The change to dark colours in 0.4.9 is taken back, because the picture looked less clear with it.
 
-Meldow 0.4.0 to 0.4.8 offer this version as an update. From 0.4.8 on, the update dialog opens by itself. Install the same version on every computer of a group.
+Meldow 0.4.0 to 0.4.9 offer this version as an update. From 0.4.8 on, the update dialog opens by itself. Install the same version on every computer of a group.
+
+On a Mac, the version that is already installed carries out the update, so the update to this version can still stand still once: the window closes after the click on Restart to update and Meldow does not come back. After a minute, open Activity Monitor, select Meldow, click the Stop button in the toolbar and choose Quit, not Force Quit. The update then goes on by itself.
 
 On Windows, the version that is already installed carries out the update. From 0.4.6 or older, the update can go back to that version at the last step in rare cases. Meldow keeps working in the old version then. Install the MSI from this page over it.
 
