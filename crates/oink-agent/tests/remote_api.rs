@@ -802,6 +802,10 @@ fn remote_api_calls_subscribes_and_sees_stop() {
             Err(ApiError::Unsupported { .. })
         ));
     }
+    assert!(matches!(
+        remote.confirm_display_driver(),
+        Err(ApiError::Unsupported { .. })
+    ));
     assert!(remote.window_share_directions().unwrap().is_empty());
     assert!(remote.window_share_peers().unwrap().is_empty());
     assert!(remote.window_share_sources().unwrap().is_empty());

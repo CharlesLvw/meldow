@@ -81,6 +81,7 @@ export const api = {
   restartSystem: () => call<null>("restart_system"),
   displayDriverStatus: () => call<T.DisplayDriverStatus>("display_driver_status"),
   installDisplayDriver: () => call<T.DisplayDriverStatus>("install_display_driver"),
+  confirmDisplayDriver: () => call<T.DisplayDriverStatus>("confirm_display_driver"),
   uninstallDisplayDriver: () => call<T.DisplayDriverStatus>("uninstall_display_driver"),
   microphonePluginStatus: () => call<T.MicrophonePluginStatus>("microphone_plugin_status"),
   microphonePluginAction: (action:'install'|'uninstall') => call<T.MicrophonePluginStatus>("microphone_plugin_action",{action}),

@@ -3,10 +3,18 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(windows, test))]
+pub mod confirm;
 #[cfg(windows)]
 pub mod device;
 pub mod hardware;
+#[cfg(any(windows, test))]
+pub mod lease;
 pub mod settings;
+#[cfg(windows)]
+pub mod task;
+#[cfg(any(windows, test))]
+pub mod topology;
 
 pub const DRIVER_VERSION: &str = "26.12.3";
 

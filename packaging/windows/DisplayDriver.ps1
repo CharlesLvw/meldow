@@ -325,6 +325,29 @@ function Install-Display($record, $folder) {
     }
 }
 
+function Remove-InactiveDisplay($record) {
+    # Closing the software-device handle unplugs the monitor. Windows can
+    # still keep its non-present device node and refuse to delete the INF.
+    $instance = $record.LastInstance
+    if (!$instance) { return }
+    if ($instance -notmatch '^SWD\\MeldowTestDisplay\\[A-Za-z0-9_.&-]+$') { throw 'Invalid device receipt' }
+    $path = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Enum' $instance
+    if (!(Test-Path -LiteralPath $path)) { return }
+    $device = Get-ItemProperty -LiteralPath $path
+    # The UMDF service name can differ from the hardware ID. Require the
+    # saved software instance, display class, hardware and published INF.
+    if ($device.HardwareID -notcontains 'MttVDD' -or
+        $device.ClassGUID -ne '{4d36e968-e325-11ce-bfc1-08002be10318}' -or
+        $device.Driver -notmatch '^\{4d36e968-e325-11ce-bfc1-08002be10318\}\\[0-9]+$') {
+        throw 'Device belongs to another driver'
+    }
+    $key = Join-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Class' $device.Driver
+    $driver = Get-ItemProperty -LiteralPath $key
+    if ($driver.InfPath -ne $record.PublishedName) { throw 'Device package changed' }
+    Invoke-Pnp ('/remove-device "' + $instance + '"') 10000
+    if (Test-Path -LiteralPath $path) { throw 'Device removal incomplete' }
+}
+
 function Uninstall-Display($record, $folder) {
     $on = Get-DisplayTask $folder 'DisplayDriverOn'
     $off = Get-DisplayTask $folder 'DisplayDriverOff'
@@ -340,6 +363,7 @@ function Uninstall-Display($record, $folder) {
         Start-Sleep -Milliseconds 150
     }
     if (!(Test-Receipt $record)) { throw 'Driver ownership changed' }
+    Remove-InactiveDisplay $record
     Remove-Package $record.PublishedName
     if ($on) { $folder.DeleteTask('DisplayDriverOn', 0) }
     if ($off) { $folder.DeleteTask('DisplayDriverOff', 0) }
@@ -368,7 +392,9 @@ try {
         $state = Get-DriverState $record $folder
         if ($state -eq 'unmanaged') { 'unmanaged'; exit 2 }
         if ($Action -eq 'install') {
-            if ($state -ne 'installed') { Install-Display $record $folder }
+            if ($state -ne 'installed' -or [IO.File]::ReadAllText($settingsFile) -cne $SettingsXml) {
+                Install-Display $record $folder
+            }
             'installed'
         } else {
             if ($record) { Uninstall-Display $record $folder }

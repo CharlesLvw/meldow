@@ -142,6 +142,23 @@ pub fn inspect() -> Result<State> {
     Ok(State::inspection(&result))
 }
 
+/// Only the interactive session can identify the GPU driving the primary
+/// screen. Do not confirm a configuration prepared for a different GPU.
+pub fn inspect_for(machine: &crate::hardware::Hardware) -> Result<State> {
+    let state = inspect()?;
+    if state == State::Installed {
+        use std::io::Read;
+        let mut xml = String::new();
+        std::fs::File::open(r"C:\VirtualDisplayDriver\vdd_settings.xml")?
+            .take(65537)
+            .read_to_string(&mut xml)?;
+        if xml != settings_xml(machine.gpu.as_deref()) {
+            return Ok(State::NotLoaded);
+        }
+    }
+    Ok(state)
+}
+
 pub fn complete(change: Change) -> Result<u8> {
     check_installed_cli()?;
     let (code, _) = run(Some(change))?;

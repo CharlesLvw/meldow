@@ -48,7 +48,11 @@ class DisplayDriverScript(unittest.TestCase):
         self.assertIn('[IO.Directory]::Move($pending, $configuration)', SCRIPT)
         self.assertNotRegex(SCRIPT, r'(?i)Remove-Item[^\n]+-Recurse')
         self.assertNotRegex(SCRIPT, r'(?i)Directory\]::Delete\(\$configuration,')
-        self.assertLess(SCRIPT.index('$task.Stop(0)'), SCRIPT.index('Remove-Package $record.PublishedName'))
+        self.assertLess(SCRIPT.index('$task.Stop(0)'), SCRIPT.index('Remove-InactiveDisplay $record'))
+        self.assertLess(SCRIPT.index('Remove-InactiveDisplay $record'), SCRIPT.index('Remove-Package $record.PublishedName'))
+        self.assertIn('$record.LastInstance', SCRIPT)
+        self.assertIn('$driver.InfPath -ne $record.PublishedName', SCRIPT)
+        self.assertLess(SCRIPT.index('$driver.InfPath -ne $record.PublishedName'), SCRIPT.index('/remove-device'))
         self.assertLess(SCRIPT.index('Remove-Package $record.PublishedName'), SCRIPT.index('Remove-Configuration $record.OwnerId'))
 
     @unittest.skipUnless(os.name == 'nt', 'requires Windows PowerShell')

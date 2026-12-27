@@ -1847,6 +1847,11 @@ pub enum DisplayReason {
 /// 界面调用服务进程的接口。实现必须线程安全；命令可能阻塞（例如 `connect_by_ip` 等待网络），
 /// 界面在后台线程调用。
 pub trait AgentApi: Send + Sync {
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        Err(ApiError::Unsupported {
+            message: "Display check unavailable".into(),
+        })
+    }
     fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
         Ok(oink_vdisplay::Status::default())
     }
@@ -2231,6 +2236,7 @@ pub trait AgentApi: Send + Sync {
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
     DisplayDriverStatus,
+    ConfirmDisplayDriver,
     InstallDisplayDriver,
     UninstallDisplayDriver,
     WindowDisplayAccess,
@@ -2632,6 +2638,7 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
     use Request as R;
     let unit = |r: ApiResult<()>| r.map(|()| Reply::Unit);
     match req {
+        R::ConfirmDisplayDriver => api.confirm_display_driver().map(Reply::DisplayDriver),
         R::DisplayDriverStatus => api.display_driver_status().map(Reply::DisplayDriver),
         R::InstallDisplayDriver => api
             .change_display_driver(oink_vdisplay::Change::Install)

@@ -52,6 +52,9 @@ fn assess(
         }
         digest.update(driver.to_le_bytes());
     }
+    if multiple && let Some(name) = &selected {
+        digest.update(name.as_bytes());
+    }
     Hardware {
         supported,
         gpu: if multiple && supported { selected } else { None },
@@ -243,6 +246,10 @@ mod tests {
         let machine = check(&devices);
         assert!(machine.supported);
         assert_eq!(machine.gpu.as_deref(), Some("Adapter 2"));
+        assert_ne!(
+            machine.fingerprint,
+            assess(true, false, Some((0, 1)), &devices, "1").fingerprint
+        );
         devices.reverse();
         assert_eq!(machine, check(&devices));
         assert_eq!(assess(true, false, None, &devices, "1").gpu, None);

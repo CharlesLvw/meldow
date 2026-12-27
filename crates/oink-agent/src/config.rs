@@ -55,6 +55,8 @@ pub struct Settings {
     /// Local-only consent for a paired display to request this desktop.
     /// Scope is the digest of this group and the two signed membership records.
     pub(crate) display_request_scopes: Vec<String>,
+    /// Local confirmation of a particular graphics adapter and driver setup.
+    pub(crate) display_confirmation: Option<String>,
     pub received_files_cleanup: crate::api::ReceivedFilesCleanup,
     pub log_level: LogLevel,
     pub log_max_mb: LogMaxMb,
@@ -101,6 +103,7 @@ impl Default for Settings {
             clipboard: Some(crate::clip::default_settings()),
             file_provider_placeholder_pool: true,
             display_request_scopes: Vec::new(),
+            display_confirmation: None,
             received_files_cleanup: Default::default(),
             log_level: LogLevel::Info,
             log_max_mb: LogMaxMb::default(),

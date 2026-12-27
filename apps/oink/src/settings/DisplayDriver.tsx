@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
 import { Button, Dialog, toast, type DialogProps } from 'oink-ui';
-import { api } from '../api/client';
+import { ApiFailure, api } from '../api/client';
+import { driverBusyText } from '../window-share/errors';
 import { agent } from '../api/store';
 import type { DisplayDriverStatus } from '../api/types';
 import { tr } from '../i18n';
+import { DisplayCheckDialog } from '../window-share/DisplayCheckDialog';
 
 type Operation = 'install' | 'update' | 'repair' | 'uninstall';
 
@@ -12,7 +14,7 @@ export function displayDriverDescription(status: DisplayDriverStatus): string {
     case 'not_installed': return tr('虚拟显示器驱动未安装。安装后可将本机桌面扩展到另一台电脑。');
     case 'installed': return status.confirmed
       ? tr('虚拟显示器驱动已安装。可将本机桌面扩展到另一台电脑。')
-      : tr('虚拟显示器驱动已安装。首次使用时，请从这台电脑开启扩展屏。');
+      : tr('虚拟显示器驱动已安装。请先检查原有屏幕能否正常显示。');
     case 'unmanaged': return tr('其他应用已安装同款驱动。Meldow 不会改动它。如需切换，请先在原应用中卸载驱动，再重新检测。');
     case 'version_mismatch': return tr('虚拟显示器驱动版本不匹配，请更新驱动。');
     case 'not_loaded': return tr('虚拟显示器驱动未能加载。请修复驱动，或卸载后重新安装。');
@@ -44,6 +46,7 @@ export function DisplayDriverControl({ status }: { status: DisplayDriverStatus }
   const root = useRef<HTMLSpanElement>(null);
   const [operation, setOperation] = useState<Operation | null>(null);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const pending = useRef(false);
   if (status.state === 'unsupported') return null;
 
@@ -65,8 +68,9 @@ export function DisplayDriverControl({ status }: { status: DisplayDriverStatus }
           toast.danger({ title: tr('虚拟显示器驱动操作未完成'), description: displayDriverDescription(next) });
         }
       }
-    } catch {
-      toast.danger({ title: tr('虚拟显示器驱动操作未完成'), description: tr('请检查 Meldow 是否安装完整，再重试。') });
+    } catch (error) {
+      const busy = driverBusyText(error instanceof ApiFailure ? error.detail : undefined);
+      toast.danger({ title: tr('虚拟显示器驱动操作未完成'), description: busy ?? tr('请检查 Meldow 是否安装完整，再重试。') });
     } finally {
       pending.current = false;
       setBusy(false);
@@ -80,7 +84,14 @@ export function DisplayDriverControl({ status }: { status: DisplayDriverStatus }
   if (['installed', 'version_mismatch', 'not_loaded'].includes(status.state)) actions.push('uninstall');
 
   return <span className="setp__btns" ref={root}>
-    {actions.map(action => <Button key={action} size="sm" disabled={busy} onClick={() => setOperation(action)}>
+    {status.state === 'installed' && !status.confirmed && <Button size="sm" variant="accent" disabled={busy || checking}
+      onClick={() => setChecking(true)}>{tr('检查屏幕')}</Button>}
+    {checking && <DisplayCheckDialog container={root.current?.closest<HTMLElement>('.win') ?? null}
+      onClose={confirmed => {
+        setChecking(false);
+        if (confirmed) toast.success({ title: tr('屏幕检查通过，可以开启扩展屏了。') });
+      }}/>}
+    {actions.map(action => <Button key={action} size="sm" disabled={busy || checking} onClick={() => setOperation(action)}>
       {operationLabel(action)}
     </Button>)}
     {!actions.length && <Button size="sm" disabled={busy} loading={busy} onClick={() => void run('check')}>

@@ -170,10 +170,12 @@ it('sends fixed driver commands without user arguments over the existing agent c
   const invoke = vi.spyOn(transport, 'call').mockResolvedValue(status('not_installed'));
   await api.displayDriverStatus();
   await api.installDisplayDriver();
+  await api.confirmDisplayDriver();
   await api.uninstallDisplayDriver();
   expect(invoke.mock.calls).toEqual([
     [{ method: 'display_driver_status' }],
     [{ method: 'install_display_driver' }],
+    [{ method: 'confirm_display_driver' }],
     [{ method: 'uninstall_display_driver' }],
   ]);
 });
@@ -187,4 +189,85 @@ it('allows a fresh inspection after a failed install and never silently retries 
   fireEvent.click(await button('Check again'));
   expect(await button('Install')).toBeTruthy();
   expect(install).toHaveBeenCalledOnce();
+});
+
+it.each(['en', 'zh-Hans'] as const)('explains all four recovery steps before the local check in %s', async language => {
+  setLanguage(language);
+  vi.spyOn(api, 'displayDriverStatus').mockResolvedValue(status('installed'));
+  let finish!: (value: DisplayDriverStatus) => void;
+  const confirm = vi.spyOn(api, 'confirmDisplayDriver').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  const success = vi.spyOn(toast, 'success');
+  render(page());
+  const dialog = await openDialog(tr('检查屏幕'));
+  const text = screen.getByRole('dialog').textContent!;
+  expect(text).toMatch(language === 'en' ? /Save your work.*black.*Keep/ : /保存工作.*黑屏.*保留/);
+  expect(text).toMatch(language === 'en' ? /graphics or chipset driver update/ : /显卡或芯片组驱动/);
+  const steps = dialog.getAllByRole('listitem').map(item => item.textContent);
+  expect(steps).toHaveLength(4);
+  expect(steps[0]).toMatch(language === 'en' ? /15 seconds.*Keep/ : /15 秒.*保留/);
+  expect(steps[1]).toMatch(language === 'en' ? /quit Meldow.*10 seconds/ : /退出 Meldow.*10 秒/);
+  expect(steps[2]).toMatch(language === 'en' ? /power button.*restart/ : /电源键.*重启/);
+  expect(steps[3]).toMatch(language === 'en' ? /Safe Mode.*Display adapters.*Virtual Display Driver/
+    : /安全模式.*显示适配器.*Virtual Display Driver/);
+  expect(confirm).not.toHaveBeenCalled();
+  const start = dialog.getByRole('button', { name: tr('开始检查') });
+  fireEvent.click(start);
+  fireEvent.click(start);
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(start.hasAttribute('disabled')).toBe(true);
+  expect(dialog.getByRole('button', { name: tr('取消') }).hasAttribute('disabled')).toBe(true);
+  expect(dialog.queryByRole('button', { name: /^(Keep|保留)$/ })).toBeNull();
+  expect(dialog.getByRole('status').textContent).toMatch(language === 'en' ? /main screen/ : /主屏/);
+  expect(agent.get().displayDriver?.confirmed).toBe(false);
+  expect(success).not.toHaveBeenCalled();
+  await act(async () => { finish(status('installed', true)); });
+  expect(success).toHaveBeenCalledOnce();
+  expect(agent.get().displayDriver?.confirmed).toBe(true);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('button', { name: tr('检查屏幕') })).toBeNull();
+  expect(await button(tr('卸载'))).toBeTruthy();
+});
+
+it('allows cancellation before a check without connecting a display or granting consent', async () => {
+  vi.spyOn(api, 'displayDriverStatus').mockResolvedValue(status('installed'));
+  const confirm = vi.spyOn(api, 'confirmDisplayDriver');
+  render(page());
+  const dialog = await openDialog('Check screens');
+  fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(agent.get().displayDriver?.confirmed).toBe(false);
+  expect((await button('Check screens')).hasAttribute('disabled')).toBe(false);
+});
+
+it.each(['cancelled', 'error', 'installed', 'ipc_failure'] as const)(
+  'a check that ends in %s without native confirmation never starts sharing', async outcome => {
+    vi.spyOn(api, 'displayDriverStatus').mockResolvedValue(status('installed'));
+    const confirm = vi.spyOn(api, 'confirmDisplayDriver');
+    if (outcome === 'ipc_failure') confirm.mockRejectedValueOnce(new Error('connection closed'));
+    else confirm.mockResolvedValueOnce(status(outcome));
+    const success = vi.spyOn(toast, 'success');
+    const feedback = vi.spyOn(toast, outcome === 'cancelled' || outcome === 'installed' ? 'info' : 'danger');
+    render(page());
+    const dialog = await openDialog('Check screens');
+    fireEvent.click(dialog.getByRole('button', { name: 'Start check' }));
+    await waitFor(() => expect(feedback).toHaveBeenCalledOnce());
+    expect(success).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(agent.get().displayDriver).toEqual(status('installed'));
+    await openDialog('Check screens');
+    expect(confirm).toHaveBeenCalledOnce();
+  },
+);
+
+it('offers no check until a managed driver is installed and no repeat after confirmation', async () => {
+  vi.spyOn(api, 'displayDriverStatus').mockResolvedValue(status('installed', true));
+  const confirm = vi.spyOn(api, 'confirmDisplayDriver');
+  render(page());
+  expect(await button('Uninstall')).toBeTruthy();
+  for (const state of ['installed', 'not_installed', 'unmanaged', 'version_mismatch', 'not_loaded', 'error', 'unsupported'] as const) {
+    act(() => agent.adopt('displayDriver', status(state, state === 'installed')));
+    expect(screen.queryByRole('button', { name: 'Check screens' })).toBeNull();
+  }
+  expect(confirm).not.toHaveBeenCalled();
 });

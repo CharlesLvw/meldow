@@ -423,6 +423,9 @@ impl RemoteApi {
 }
 
 impl AgentApi for RemoteApi {
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.call(Request::ConfirmDisplayDriver)
+    }
     fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
         self.call(Request::DisplayDriverStatus)
     }

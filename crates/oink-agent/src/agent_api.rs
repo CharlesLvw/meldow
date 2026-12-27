@@ -847,10 +847,13 @@ fn check_size(s: Size) -> ApiResult<()> {
 
 impl AgentApi for Node {
     fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
-        self.display_driver(None)
+        self.display_driver(crate::display_driver::Operation::Status)
     }
     fn change_display_driver(&self, change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
-        self.display_driver(Some(change))
+        self.display_driver(change.into())
+    }
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(crate::display_driver::Operation::Confirm)
     }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         self.display_access()

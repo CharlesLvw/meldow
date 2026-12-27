@@ -19,7 +19,7 @@ it('explains actionable extended-display failures and keeps other errors verbati
 
 it.each(['en', 'zh-Hans'] as const)('translates source errors without assuming the sender is a Mac in %s', language => {
   setLanguage(language);
-  for (const marker of ['display_request_denied', 'display_request_unsupported', 'display_driver_missing',
+  for (const marker of ['display_request_denied', 'display_request_unsupported', 'display_driver_busy', 'display_driver_missing',
     'display_driver_unmanaged', 'display_source_hardware_unsupported', 'display_first_use_unconfirmed', 'display_driver_failed']) {
     const detail = shareErrorText(marker + ': backend detail');
     expect(detail).not.toMatch(/Mac|backend detail/);

@@ -52,6 +52,8 @@ enum DiagnosticsCmd {
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum DriverCommand {
+    On,
+    Off,
     Install,
     Uninstall,
 }
@@ -363,6 +365,11 @@ fn execute() -> anyhow::Result<ExitCode> {
             "invalid display driver command"
         );
         let change = match action {
+            DriverCommand::On | DriverCommand::Off => {
+                oink_vdisplay::device::check_installed_cli()?;
+                oink_vdisplay::task::run(matches!(action, DriverCommand::On))?;
+                return Ok(ExitCode::SUCCESS);
+            }
             DriverCommand::Install => oink_vdisplay::Change::Install,
             DriverCommand::Uninstall => oink_vdisplay::Change::Uninstall,
         };

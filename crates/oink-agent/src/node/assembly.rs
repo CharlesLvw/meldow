@@ -241,6 +241,10 @@ impl Node {
             );
             tasks.push(crate::layout_profiles::sync::start(self.clone(), profiles_port));
         }
+        #[cfg(windows)]
+        if self.inner.native_services && window_share_port.is_some() {
+            crate::display_driver::startup();
+        }
         if let Some(port) = window_share_port {
             let (handle, task) =
                 crate::window_share::start(self.clone(), port, crate::agent_api::parse_os(&self.inner.network.os))?;

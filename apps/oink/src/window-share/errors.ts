@@ -10,10 +10,11 @@ const KNOWN: ReadonlyArray<readonly [string, MessageKey]> = [
   ['display_request_interrupted', '扩展请求已中断，请检查设备连接。'],
   ['display_request_timeout', '桌面来源未及时响应，请重试。'],
   ['display_request_revoked', '桌面来源已收回本机的扩展屏请求权限。'],
-  ['display_driver_missing', '请在提供桌面的电脑上打开 Meldow 设置，安装虚拟显示器驱动。'],
+  ['display_driver_busy', '正在处理虚拟显示器驱动，请等待当前操作完成后再重试。'],
+  ['display_driver_missing', '请在提供桌面的电脑上打开 Meldow 的“设置 › 布局”，在“提供扩展屏”旁点击“安装”。'],
   ['display_driver_unmanaged', '提供桌面的电脑已安装其他应用的虚拟显示器驱动。请先在那个应用中卸载驱动。'],
   ['display_source_hardware_unsupported', '受硬件限制，所选电脑目前只能显示其他电脑的扩展桌面。'],
-  ['display_first_use_unconfirmed', '首次使用时，请先在提供桌面的电脑上开启扩展屏并确认屏幕正常。'],
+  ['display_first_use_unconfirmed', '请在提供桌面的电脑上打开 Meldow 的“设置 › 布局”，在“提供扩展屏”旁点击“检查屏幕”。'],
   ['display_driver_failed', '虚拟显示器未能启动。请在提供桌面的电脑上检查屏幕状态后重试。'],
   ['stale_extended_display', '上一次的扩展屏没有正常关闭，请重启 Mac 后再共享'],
   ['extended_display_busy', 'Mac 暂时没有响应，请稍后再共享'],
@@ -31,4 +32,9 @@ export const needsScreenRecording = (error: string | null | undefined) =>
 export function shareErrorText(error: string): string {
   const known = KNOWN.find(([marker]) => error.startsWith(marker));
   return known ? tr(known[1]) : error;
+}
+
+/** Keep the driver settings actionable even if another change is in progress. */
+export function driverBusyText(detail?: string): string | undefined {
+  if (detail?.startsWith('display_driver_busy') || detail?.startsWith('display_request_busy')) return shareErrorText(detail);
 }
