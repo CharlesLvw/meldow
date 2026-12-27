@@ -334,6 +334,8 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .title(title)
         .inner_size(width, height)
         .min_inner_size(320.0, 240.0)
+        // A narrow screen, such as an upright one, is smaller than the picture.
+        .prevent_overflow()
         .center()
         .visible(false)
         .focused(false)
