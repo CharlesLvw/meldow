@@ -3763,6 +3763,7 @@ name = "oink-present"
 version = "0.4.9"
 dependencies = [
  "anyhow",
+ "cc",
  "tracing",
  "windows",
 ]
