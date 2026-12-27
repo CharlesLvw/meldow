@@ -224,10 +224,11 @@ impl Sender {
         sender.cursor_geometry = Some(cursor_geometry);
         *lock(&sender.state.size) = (geometry.width, geometry.height);
         let frames = Arc::clone(&sender.frames);
+        let pending = Arc::clone(&frames);
         let state = Arc::clone(&sender.state);
         let capture_state = Arc::clone(&state);
         let started = tokio::task::spawn_blocking(move || {
-            capture::start_display(
+            capture::start_sender_display(
                 display,
                 geometry,
                 Arc::new(move |frame| {
@@ -238,6 +239,7 @@ impl Sender {
                     }
                 }),
                 Arc::new(move |error| capture_state.fail(error)),
+                Arc::new(move || pending.recover()),
             )
         })
         .await

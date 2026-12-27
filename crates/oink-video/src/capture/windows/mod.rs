@@ -1,5 +1,13 @@
 //! A display ID names a single live lease. A recycled GDI name or a later
 //! session with the same PnP path must never revive an old capture handle.
+mod convert;
+mod duplication;
+mod encoder;
+mod session;
+
+pub(crate) use session::start_sender_display;
+pub use session::{CaptureSession, start_display};
+
 use super::{ReturnOutcome, ReturnedWindows};
 use anyhow::{Context, Result, ensure};
 use oink_foundation::window_share::{WindowRect, valid_windows_display_key};
@@ -156,5 +164,18 @@ impl Drop for VirtualDisplay {
         // has had a chance to store the display in its session.
         self.return_windows();
         self.binding.closed.store(true, Ordering::Release);
+    }
+}
+
+// Until the independent pointer has been negotiated the desktop frames
+// own cursor visibility. A missing sample does not advertise an overlay.
+pub(crate) struct CursorSampler;
+
+impl CursorSampler {
+    pub(crate) fn new(_display: u32) -> Self {
+        Self
+    }
+    pub(crate) fn sample(&mut self, _geometry: super::WindowGeometry) -> Option<crate::cursor::CursorSample> {
+        None
     }
 }

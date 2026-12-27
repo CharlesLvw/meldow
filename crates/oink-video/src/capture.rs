@@ -26,7 +26,7 @@ pub struct EncodedFrame {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CaptureCounters {
-    /// New screen pictures accepted from ScreenCaptureKit.
+    /// New screen pictures, including updates DXGI combined during encoding.
     pub screen_frames: u64,
     /// Pictures handed to the encoder, including idle repeats.
     pub submitted: u64,
@@ -36,7 +36,7 @@ pub struct CaptureCounters {
     pub encoded: u64,
     /// Frames the encoder dropped or failed.
     pub encoder_dropped: u64,
-    /// New pictures that waited because the encoder had two frames in flight.
+    /// New pictures delayed by an occupied encoder.
     pub encoder_busy: u64,
     /// `level_idc` of the latest encoded SPS, 0 before the first keyframe.
     pub sps_level: u64,
@@ -63,7 +63,7 @@ fn normalized_cursor(rect: WindowRect, x: f64, y: f64) -> Option<(u16, u16)> {
     Some((quantize(x), quantize(y)))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const MAX_ACCESS_UNIT: usize = 8 * 1024 * 1024;
 
 /// Convert a complete AVCC access unit without assuming aligned four-byte NAL lengths.
@@ -810,6 +810,16 @@ mod platform {
 #[cfg(target_os = "macos")]
 pub(crate) use platform::CursorSampler;
 #[cfg(target_os = "macos")]
+pub(crate) fn start_sender_display(
+    display: u32,
+    geometry: WindowGeometry,
+    on_frame: FrameCallback,
+    on_error: ErrorCallback,
+    _invalidate: Arc<dyn Fn() + Send + Sync>,
+) -> Result<CaptureSession> {
+    start_display(display, geometry, on_frame, on_error)
+}
+#[cfg(target_os = "macos")]
 pub use platform::{
     CaptureSession, VirtualDisplay, is_extended_display, move_window_to_display, restore_window, start_display, windows,
 };
@@ -818,7 +828,18 @@ pub use platform::{
 #[path = "capture/windows/mod.rs"]
 mod platform;
 #[cfg(windows)]
-pub use platform::{VirtualDisplay, display_key, is_extended_display};
+pub use platform::{CaptureSession, VirtualDisplay, display_key, is_extended_display, start_display};
+#[cfg(windows)]
+pub(crate) use platform::{CursorSampler, start_sender_display};
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/encoder/bitstream.rs"]
+mod windows_bitstream;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/convert/pixels.rs"]
+mod windows_pixels;
+#[cfg(any(windows, test))]
+#[path = "capture/windows/rate.rs"]
+mod windows_rate;
 
 /// What happened to the windows on an extended display as it closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -854,56 +875,59 @@ impl ReturnOutcome {
 #[cfg(not(target_os = "macos"))]
 mod unavailable {
     use super::*;
-    #[derive(Debug)]
-    pub struct CaptureSession;
-    impl CaptureSession {
-        pub fn request_keyframe(&self) {}
-        pub fn counters(&self) -> CaptureCounters {
-            CaptureCounters::default()
+    #[cfg(not(windows))]
+    mod no_display {
+        use super::*;
+        #[derive(Debug)]
+        pub struct CaptureSession;
+        impl CaptureSession {
+            pub fn request_keyframe(&self) {}
+            pub fn counters(&self) -> CaptureCounters {
+                CaptureCounters::default()
+            }
+            pub fn set_bitrate_percent(&self, _: u32) -> Result<()> {
+                bail!("display capture is available on macOS only")
+            }
+            pub fn set_frame_rate(&self, _: u32) -> Result<()> {
+                bail!("display capture is available on macOS only")
+            }
+            pub fn resize(&self, _: WindowGeometry) -> Result<()> {
+                bail!("display capture is available on macOS only")
+            }
         }
-        pub fn set_bitrate_percent(&self, _: u32) -> Result<()> {
-            bail!("display capture is available on macOS only")
+        #[derive(Debug)]
+        pub struct VirtualDisplay;
+        impl VirtualDisplay {
+            pub fn create(_: u32, _: (u32, u32)) -> Result<Self> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn id(&self) -> u32 {
+                0
+            }
+            pub fn resize(&self, _: (u32, u32)) -> Result<()> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn resize_with_density(&self, _: (u32, u32), _: u32) -> Result<()> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn resize_with_refresh(&self, _: (u32, u32), _: u32, _: u32) -> Result<u32> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn bounds(&self) -> Option<WindowRect> {
+                None
+            }
+            pub fn return_windows(&self) -> ReturnedWindows {
+                ReturnedWindows::default()
+            }
         }
-        pub fn set_frame_rate(&self, _: u32) -> Result<()> {
-            bail!("display capture is available on macOS only")
-        }
-        pub fn resize(&self, _: WindowGeometry) -> Result<()> {
-            bail!("display capture is available on macOS only")
+        pub fn is_extended_display(_: u32) -> bool {
+            false
         }
     }
     #[cfg(not(windows))]
-    #[derive(Debug)]
-    pub struct VirtualDisplay;
-    #[cfg(not(windows))]
-    impl VirtualDisplay {
-        pub fn create(_: u32, _: (u32, u32)) -> Result<Self> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn id(&self) -> u32 {
-            0
-        }
-        pub fn resize(&self, _: (u32, u32)) -> Result<()> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn resize_with_density(&self, _: (u32, u32), _: u32) -> Result<()> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn resize_with_refresh(&self, _: (u32, u32), _: u32, _: u32) -> Result<u32> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn bounds(&self) -> Option<WindowRect> {
-            None
-        }
-        pub fn return_windows(&self) -> ReturnedWindows {
-            ReturnedWindows::default()
-        }
-    }
-    #[cfg(not(windows))]
-    pub fn is_extended_display(_: u32) -> bool {
-        false
-    }
+    pub use no_display::*;
     pub fn windows() -> Result<Vec<WindowInfo>> {
-        bail!("window capture is available on macOS only")
+        bail!("individual window capture is available on macOS only")
     }
     pub fn move_window_to_display(_: &WindowInfo, _: WindowRect) -> Result<WindowRect> {
         bail!("window placement is available on macOS only")
@@ -911,6 +935,7 @@ mod unavailable {
     pub fn restore_window(_: &WindowInfo, _: WindowRect) -> bool {
         false
     }
+    #[cfg(not(windows))]
     pub fn start_display(_: u32, _: WindowGeometry, _: FrameCallback, _: ErrorCallback) -> Result<CaptureSession> {
         bail!("display capture is available on macOS only")
     }

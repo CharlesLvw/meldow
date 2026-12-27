@@ -1152,6 +1152,7 @@ bool oink_video_repeat_due(uint64_t elapsed_us, uint32_t in_flight, bool keyfram
     return !in_flight && (keyframe || elapsed_us >= OinkIdleRepeatUs);
 }
 
+// Keep this formula in sync with src/capture/windows/rate.rs.
 // Preserve the 60 fps desktop budget. Additional inter frames have less
 // motion between them, so charge half the per-frame budget above 60 fps.
 int64_t oink_video_bitrate(uint32_t width, uint32_t height, uint32_t percent, uint32_t fps) {
