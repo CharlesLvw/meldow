@@ -718,7 +718,7 @@ impl Owner {
                     // Capture only ever starts on the display created here.
                     if !oink_video::capture::is_extended_display(screen.display_id()) {
                         #[cfg(windows)]
-                        return Err(crate::display_driver::FAILED.into());
+                        return Err(crate::display_driver::FAILED.to_owned());
                         #[cfg(not(windows))]
                         return Err("extended_display_not_dedicated: the extended display is mirrored, overlaps another screen or could not be confirmed".to_string());
                     }
