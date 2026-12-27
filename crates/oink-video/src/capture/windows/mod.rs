@@ -93,7 +93,13 @@ impl std::fmt::Debug for VirtualDisplay {
 impl VirtualDisplay {
     pub fn create(_serial: u32, points: (u32, u32)) -> Result<Self> {
         ensure!(points.0 > 0 && points.1 > 0, "invalid display dimensions");
-        let lease = Lease::acquire()?;
+        Self::from_lease(Lease::acquire()?, points)
+    }
+
+    /// Transfer the agent's activation to the display, so every early
+    /// return and the normal screen teardown release exactly one lease.
+    pub fn from_lease(lease: Lease, points: (u32, u32)) -> Result<Self> {
+        ensure!(points.0 > 0 && points.1 > 0, "invalid display dimensions");
         let target = lease.target()?;
         ensure!(valid_windows_display_key(&target.key), "unsupported monitor path");
         let display = Self {

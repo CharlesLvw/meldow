@@ -25,5 +25,9 @@ it.each(['en', 'zh-Hans'] as const)('translates source errors without assuming t
     expect(detail).not.toMatch(/Mac|backend detail/);
     expect(detail).toMatch(language === 'en' ? /[a-z]/ : /[一-龥]/);
   }
+  expect(shareErrorText('display_driver_missing: install or repair'))
+    .toMatch(language === 'en' ? /Settings .* Layout.*install, update or repair/ : /设置.*布局.*安装、更新或修复/);
+  expect(shareErrorText('display_request_denied: no grant'))
+    .toMatch(language === 'en' ? /right-click the viewing device.*Allow display requests and input/ : /右键点击接收画面的设备.*允许这台设备发起扩展屏并回传键鼠/);
   setLanguage('en');
 });

@@ -34,7 +34,7 @@ struct DisplayPolicy {
 fn policy() -> DisplayPolicy {
     DisplayPolicy {
         test_build: env!("OINK_RELEASE_VERSION").ends_with("-test"),
-        windows_source: false,
+        windows_source: true,
     }
 }
 
@@ -97,7 +97,11 @@ impl DisplayPolicy {
 /// Offline grants follow the build's supported roles. A grant alone can
 /// never substitute for negotiation on the current direct connection.
 pub(crate) fn direction_offered(source: Os, viewer: Os) -> bool {
-    policy().offered(source, viewer)
+    local_source_offered(source) && policy().offered(source, viewer)
+}
+
+fn local_source_offered(source: Os) -> bool {
+    source != Os::Windows || crate::display_driver::supported()
 }
 
 fn key_permitted(source: Os, key: &str, agreement: &v1::admission::Agreement) -> bool {
@@ -199,6 +203,12 @@ impl WindowStreams {
     /// explicit reason even for an old or temporarily unavailable peer.
     pub fn display_directions(&self) -> Vec<DisplayDirections> {
         let local = self.local;
+        if local == Os::Windows && crate::display_driver::checking_hardware() {
+            // An incomplete snapshot is retried by the UI. Reporting
+            // NotOffered here would hide a supported PC until the next link.
+            return vec![];
+        }
+        let can_offer = self.source_supported();
         let links = self.links.links();
         self.config
             .members()
@@ -210,7 +220,11 @@ impl WindowStreams {
                 let link = self.current(&links, member.device);
                 DisplayDirections {
                     peer: member.device.into(),
-                    give: policy().availability(local, remote, link, self.paused, false),
+                    give: if can_offer {
+                        policy().availability(local, remote, link, self.paused, false)
+                    } else {
+                        DisplayAvailability::NotOffered
+                    },
                     show: policy().availability(remote, local, link, self.paused, true),
                 }
             })
@@ -227,6 +241,9 @@ impl WindowStreams {
 
     pub fn can_give(&self, peer: DeviceId) -> bool {
         self.direction_supported(peer, true)
+    }
+    pub fn source_supported(&self) -> bool {
+        local_source_offered(self.local)
     }
     pub fn can_show(&self, peer: DeviceId) -> bool {
         self.direction_supported(peer, false)
@@ -534,6 +551,34 @@ mod tests {
                         .any(|row| row.peer.0 == source.id() && row.show == Available)
             })
             .await;
+            // In a Test build the same paired control link understands
+            // the reverse direction. This fixture has no native driver
+            // backend. Its Windows side may receive but must not attach.
+            let reverse = source
+                .window_share_directions()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.peer.0 == viewer.id())
+                .unwrap()
+                .show;
+            if policy().test_build {
+                assert_eq!(reverse, Available);
+                let request = source.window_share_request(viewer.id().into()).unwrap();
+                until("the simulated PC refuses without touching a monitor", || {
+                    source.window_share_sessions().unwrap().iter().any(|session| {
+                        session.id == request.id
+                            && session
+                                .error
+                                .as_deref()
+                                .is_some_and(|reason| reason.starts_with("display_source_hardware_unsupported"))
+                    })
+                })
+                .await;
+                assert!(viewer.window_share_sessions().unwrap().is_empty());
+            } else {
+                assert_eq!(reverse, DisplayAvailability::NotOffered);
+                assert!(source.window_share_request(viewer.id().into()).is_err());
+            }
             let grants = source.window_display_access().unwrap();
             assert!(grants.iter().any(|grant| grant.peer.0 == viewer.id() && !grant.allowed));
             let request = viewer.window_share_request(source.id().into()).unwrap();
@@ -547,7 +592,13 @@ mod tests {
                 })
             })
             .await;
-            assert!(source.window_share_sessions().unwrap().is_empty());
+            assert!(
+                !source
+                    .window_share_sessions()
+                    .unwrap()
+                    .iter()
+                    .any(|session| session.direction == display::WindowDirection::Source)
+            );
             source.shutdown().await;
             viewer.shutdown().await;
         });

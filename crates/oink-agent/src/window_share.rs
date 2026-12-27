@@ -17,6 +17,7 @@ use crate::{
 use layout_restore::LayoutGuard;
 use oink_foundation::{DeviceId, input::MouseButton, session::Boot, window_share::*};
 use oink_network::link::{ModuleEvent, ModulePort};
+#[cfg(target_os = "macos")]
 pub(crate) use request::recording;
 use screen::ExtendedScreen;
 use snapshot::Snapshot;
@@ -234,10 +235,14 @@ impl Handle {
             .collect()
     }
     /// Opens an empty extended display shown on `peer`.
-    pub fn start(&self, peer: DeviceId) -> ApiResult<WindowSession> {
+    pub fn start(&self, _node: &Node, peer: DeviceId) -> ApiResult<WindowSession> {
         if !self.display_peers().contains(&peer) {
             return Err(unsupported());
         }
+        // The Windows status query can take seconds. Run it on the local
+        // API worker before occupying the session owner or moving a screen.
+        #[cfg(windows)]
+        request::verify_local_source(_node).map_err(unavailable)?;
         self.request(|reply| Command::Start { peer, reply })
     }
     pub fn answer(&self, id: String, sdp: String) -> ApiResult<()> {
@@ -639,8 +644,10 @@ impl Owner {
         // Refuse before the extended display exists. Creating one rearranges
         // the Mac's screens, and its capture could not start anyway. A viewer's
         // request is checked after its grant, in the task below.
+        #[cfg(not(windows))]
         if !viewer_initiated {
-            tokio::task::spawn_blocking(request::verify_local_source)
+            let source = self.node.clone();
+            tokio::task::spawn_blocking(move || request::verify_local_source(&source))
                 .await
                 .map_err(|e| unavailable(e.to_string()))?
                 .map_err(unavailable)?;
@@ -655,7 +662,7 @@ impl Owner {
             &self.node.device_name(self.node.id()),
             WindowDirection::Source,
         );
-        let (width, height) = (view.geometry.width, view.geometry.height);
+        let initial_size = (view.geometry.width, view.geometry.height);
         // A late callback from a retired capture cannot consume or overwrite
         // the next session's geometry or fault.
         self.updates = Default::default();
@@ -680,24 +687,47 @@ impl Owner {
         let mut layout = LayoutGuard::capture(&self.node, peer, &id);
         let source = self.node.clone();
         let authorization = viewer_initiated.then(|| self.node.clone());
+        let opening_id = id.clone();
+        let snapshot = self.handle.snapshot.clone();
+        self.session = Some(Session::new(view.clone(), viewer_initiated));
+        self.publish();
         let task = tokio::spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(20), async {
-                // A detached blocking open still drops (and so cleans up) its screen
-                // if this task is cancelled or times out meanwhile.
+                // Closing this receiver also cancels a delayed blocking
+                // preflight when the outer task is aborted or times out.
+                let (opening, lifetime) = tokio::sync::oneshot::channel::<()>();
                 let initial = authorization.clone();
                 let (screen, rect) = tokio::task::spawn_blocking(move || {
-                    if let Some(node) = initial {
-                        request::verify_remote_source(&node, peer)?;
+                    if let Some(node) = initial.as_ref() {
+                        request::verify_remote_source(node, peer)?;
                     }
-                    let (screen, rect) = ExtendedScreen::open(&source, peer, DEFAULT_SCREEN_POINTS)?;
+                    let active = || {
+                        if opening.is_closed() || lock(&snapshot).input_blocked(&opening_id) {
+                            return Err(request::INTERRUPTED.into());
+                        }
+                        if request::source_paused(&source) {
+                            return Err(request::PAUSED.into());
+                        }
+                        if viewer_initiated && !source.allows_display_request(peer) {
+                            return Err(request::REVOKED.into());
+                        }
+                        Ok(())
+                    };
+                    let (screen, rect) = ExtendedScreen::open(&source, peer, DEFAULT_SCREEN_POINTS, &active)?;
+                    active()?;
                     // Capture only ever starts on the display created here.
                     if !oink_video::capture::is_extended_display(screen.display_id()) {
+                        #[cfg(windows)]
+                        return Err(crate::display_driver::FAILED.into());
+                        #[cfg(not(windows))]
                         return Err("extended_display_not_dedicated: the extended display is mirrored, overlaps another screen or could not be confirmed".to_string());
                     }
                     Ok((screen, rect))
                 })
                 .await
                 .map_err(|e| e.to_string())??;
+                drop(lifetime);
+                let (width, height) = picture_size(initial_size, rect, None, cfg!(windows));
                 let geometry = WindowGeometry {
                     revision: 1,
                     rtp_timestamp: None,
@@ -763,10 +793,7 @@ impl Owner {
                 Prepared::discard(*result).await;
             }
         });
-        let mut session = Session::new(view.clone(), viewer_initiated);
-        session.preparing = Some(task);
-        self.session = Some(session);
-        self.publish();
+        self.session.as_mut().expect("published source").preparing = Some(task);
         Ok(view)
     }
     async fn prepared(&mut self, id: String, result: Result<Prepared, String>) {
@@ -1187,8 +1214,11 @@ impl Owner {
                 return;
             }
         };
-        let (width, height) = resized.mode.pixels;
-        let target_fps = resized.mode.video_fps(resized.viewer.refresh_hz).min(resized.actual_hz);
+        let pixels = picture_size(resized.mode.pixels, resized.rect, Some(resized.viewer), cfg!(windows));
+        let (width, height) = pixels;
+        let target_fps = DisplayMode { pixels, ..resized.mode }
+            .video_fps(resized.viewer.refresh_hz)
+            .min(resized.actual_hz);
         tracing::info!(
             monitor_hz = resized.viewer.refresh_hz, display_hz = resized.actual_hz, target_fps,
             viewer_width = resized.viewer.width, viewer_height = resized.viewer.height,
@@ -1224,7 +1254,7 @@ impl Owner {
             self.resize_deadline = Some(tokio::time::Instant::now());
         }
     }
-    /// macOS may rearrange the desktop after the viewer size has settled.
+    /// The OS may rearrange the desktop after the viewer size has settled.
     /// The video is still the same display, but the cursor and all absolute
     /// input need the new desktop origin. Never inject into unverified bounds.
     async fn sync_display_bounds(&mut self) -> bool {
@@ -1259,7 +1289,7 @@ impl Owner {
         let peer = session.view.peer;
         session.drag.finish(Instant::now());
         let active = std::mem::take(&mut session.input_active);
-        let next = bounds.and_then(|rect| relocated_geometry(current, rect));
+        let next = bounds.and_then(|rect| relocated_geometry(current, rect, session.viewer));
         if let Some(next) = next {
             if let Err(error) = sender.resize(next) {
                 self.close(Some(error.to_string()), true).await;
@@ -1618,19 +1648,37 @@ fn changed_picture(current: WindowGeometry, rect: WindowRect, (width, height): (
     })
 }
 
+/// Windows reports physical pixels from its finite mode table. Fit those
+/// exact dimensions to the viewer, including after an external mode reset.
+/// On macOS the captured point size and Retina density stay independent.
+fn picture_size(requested: (u32, u32), rect: WindowRect, viewer: Option<ViewerSize>, physical: bool) -> (u32, u32) {
+    if physical {
+        encode_size((rect.width as u32, rect.height as u32), viewer)
+    } else {
+        requested
+    }
+}
+
 /// A pure translation does not change a single pixel. Its previous picture
 /// is already a valid anchor, even if the desktop remains completely idle.
 /// A change of logical size must wait for a newly anchored picture.
-fn relocated_geometry(current: WindowGeometry, rect: WindowRect) -> Option<WindowGeometry> {
+fn relocated_geometry(current: WindowGeometry, rect: WindowRect, viewer: Option<ViewerSize>) -> Option<WindowGeometry> {
     if !rect.valid() || current.rect == rect {
         return None;
     }
     let translation = current.rect.width == rect.width && current.rect.height == rect.height;
+    let (width, height) = picture_size(
+        (current.width, current.height),
+        rect,
+        viewer,
+        cfg!(windows) && !translation,
+    );
     Some(WindowGeometry {
         revision: current.revision + 1,
         rect,
         rtp_timestamp: if translation { current.rtp_timestamp } else { None },
-        ..current
+        width,
+        height,
     })
 }
 
@@ -1999,7 +2047,7 @@ mod tests {
         };
         assert!(input_admitted(&view, 0, local, view.peer, &input));
         for (x, y) in [(0., 956.), (-2560., -80.), (0., -1440.)] {
-            let moved = relocated_geometry(view.geometry, WindowRect { x, y, ..rect }).unwrap();
+            let moved = relocated_geometry(view.geometry, WindowRect { x, y, ..rect }, None).unwrap();
             assert_eq!(moved.rtp_timestamp, view.geometry.rtp_timestamp);
             assert_eq!((moved.width, moved.height), (2560, 1440));
             assert!(geometry_newer(view.geometry, moved));
@@ -2008,9 +2056,9 @@ mod tests {
             assert!(!input_admitted(&view, 0, local, view.peer, &input));
             input.geometry_revision = moved.revision;
             assert!(input_admitted(&view, 0, local, view.peer, &input));
-            assert_eq!(relocated_geometry(moved, moved.rect), None);
+            assert_eq!(relocated_geometry(moved, moved.rect, None), None);
         }
-        assert!(relocated_geometry(view.geometry, WindowRect { x: f64::NAN, ..rect }).is_none());
+        assert!(relocated_geometry(view.geometry, WindowRect { x: f64::NAN, ..rect }, None).is_none());
         let resized = relocated_geometry(
             view.geometry,
             WindowRect {
@@ -2018,9 +2066,55 @@ mod tests {
                 height: 720.,
                 ..rect
             },
+            None,
         )
         .unwrap();
         assert_eq!(resized.rtp_timestamp, None);
+    }
+
+    #[test]
+    fn windows_uses_verified_pixels_after_a_mode_reset_and_respects_the_level_budget() {
+        let (view, _) = fixture();
+        let rect = WindowRect {
+            width: 1920.,
+            height: 1080.,
+            x: -1920.,
+            y: 40.,
+        };
+        let viewer = ViewerSize {
+            width: 2560,
+            height: 1600,
+            scale: 2.,
+            refresh_hz: 144,
+        };
+        let mode = viewer.display_mode(true);
+        assert_eq!(picture_size(mode.pixels, rect, Some(viewer), true), (2560, 1440));
+        assert_eq!(picture_size(mode.pixels, rect, Some(viewer), false), mode.pixels);
+        assert_eq!(picture_size(mode.pixels, rect, None, true), (1920, 1080));
+        let large = ViewerSize {
+            width: 3840,
+            height: 2400,
+            ..viewer
+        };
+        let pixels = picture_size(mode.pixels, rect, Some(large), true);
+        assert_eq!(pixels, (3840, 2160));
+        assert_eq!(DisplayMode { pixels, ..mode }.video_fps(large.refresh_hz), 60);
+        let current = WindowGeometry {
+            rect: WindowRect {
+                width: 2560.,
+                height: 1600.,
+                ..rect
+            },
+            width: 2560,
+            height: 1600,
+            ..view.geometry
+        };
+        let next = relocated_geometry(current, rect, Some(viewer)).unwrap();
+        assert_eq!(next.rtp_timestamp, None);
+        assert_eq!(
+            (next.width, next.height),
+            if cfg!(windows) { (2560, 1440) } else { (2560, 1600) }
+        );
     }
 
     #[test]

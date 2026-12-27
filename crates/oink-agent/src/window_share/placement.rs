@@ -1,4 +1,4 @@
-//! A fullscreen viewer can enlarge its Mac display into a paired computer's
+//! A fullscreen viewer can enlarge an extended display into a paired computer's
 //! space. Resolve that collision on the dedicated display before the layout
 //! observer gets a chance to translate a whole computer.
 use crate::node::Node;
@@ -54,8 +54,8 @@ impl Placement {
             return;
         };
         if next != origin(current) {
-            // The backend revalidates the snapshot and writes in another
-            // process. Moving it from its owning Quartz process can deadlock.
+            // Both backends revalidate the snapshot. On macOS a separate
+            // process writes it to avoid blocking the owning Quartz process.
             if let Err(error) = backend.apply_native_origins(&native, &origins) {
                 tracing::warn!(%error, "could not place the extended display clear of paired screens");
                 return;
@@ -259,6 +259,56 @@ mod tests {
         }
         layout.sync_device(MAC, &mac(WINDOWED)[..2]);
         assert_eq!(transforms(&layout), initial);
+    }
+
+    #[test]
+    fn windows_density_change_moves_only_the_leased_display_clear_of_the_mac() {
+        use oink_display::arrangement::overlaps;
+
+        const KEY: &str = r"\\?\DISPLAY#TEST001#5&abc&0&UID7#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let mut windows = [
+            display("main", Rect::new(0., 0., 1920., 1080.)),
+            display("left", Rect::new(-1280., -120., 1280., 1024.)),
+            display("extension", Rect::new(1920., -300., 1280., 720.)),
+        ];
+        windows[2].key = KEY.into();
+        let mut layout = Layout::auto(&[
+            (WIN, windows.to_vec()),
+            (MAC, vec![display("viewer", Rect::new(0., 0., 1440., 900.))]),
+        ]);
+        let scale = 1. / 2048.;
+        layout.place_device(WIN, Point::default(), scale, true);
+        layout.place_device(MAC, Point::new(1920. * scale, 600. * scale), 1.5 * scale, true);
+        let transforms = [WIN, MAC].map(|id| layout.device_transform(id));
+        let viewer = Rect::new(1920., 600., 2160., 1350.);
+        assert!(!overlaps(windows[2].bounds, viewer));
+
+        // The viewer retains 1280 x 720 points but reports twice the density.
+        windows[2].bounds = Rect::new(1920., -300., 2560., 1440.);
+        assert!(overlaps(windows[2].bounds, viewer));
+        let mut native = NativeConfiguration {
+            displays: windows
+                .iter()
+                .map(|d| NativeDisplay {
+                    key: d.key.clone(),
+                    bounds: d.bounds,
+                    primary: d.is_primary,
+                    mirror_of: None,
+                    mode: String::new(),
+                })
+                .collect(),
+        };
+        native.canonicalize();
+        let preferred = Point::new(1920., -300.);
+        let origins = plan(&layout, WIN, &native, KEY, preferred).unwrap();
+        let placed = native.with_origins(&origins).unwrap();
+        for physical in native.sources().filter(|d| d.key != KEY) {
+            assert!(placed.displays.contains(physical));
+        }
+        windows[2].bounds = placed.sources().find(|d| d.key == KEY).unwrap().bounds;
+        assert!(!overlaps(windows[2].bounds, viewer));
+        layout.sync_device(WIN, &windows);
+        assert_eq!([WIN, MAC].map(|id| layout.device_transform(id)), transforms);
     }
 
     #[test]

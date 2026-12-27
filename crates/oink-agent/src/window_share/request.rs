@@ -11,12 +11,13 @@ pub(super) const REVOKED: &str = "display_request_revoked: the source stopped sh
 pub(super) const PAUSED: &str = "display_source_paused: resume screen sharing on the source computer";
 pub(super) const INTERRUPTED: &str = "display_request_interrupted: the direct connection was interrupted";
 pub(super) const TIMEOUT: &str = "display_request_timeout: the display did not connect in time";
+#[cfg(any(not(windows), test))]
 const RECORDING: &str = "screen_recording_permission_required: allow Meldow to record the screen on the Mac";
 
 /// Read-only: a peer's request can never make macOS ask for the permission.
 #[cfg(target_os = "macos")]
 pub(crate) use oink_video::access as recording;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) mod recording {
     pub(crate) fn allowed() -> bool {
         false
@@ -28,31 +29,36 @@ pub(crate) mod recording {
 
 /// The switch may have been turned on since the last answer. Look once more
 /// before a refusal. Call this off the async workers: it can start a process.
+#[cfg(not(windows))]
 fn recording_allowed() -> bool {
     recording::allowed() || recording::refresh()
 }
 
-fn preflight(allowed: bool, recording: impl FnOnce() -> bool) -> Result<(), String> {
+fn preflight(allowed: bool, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if !allowed {
         return Err(REVOKED.into());
     }
-    if !recording() {
-        return Err(RECORDING.into());
-    }
-    Ok(())
+    check()
 }
 
-/// The person at the Mac needs no grant of their own, only the system's
-/// permission to record.
-pub(super) fn verify_local_source() -> Result<(), String> {
-    preflight(true, recording_allowed)
+/// A click on the source needs no peer grant. Both initiation paths
+/// require the same locally authorized system configuration.
+pub(super) fn verify_local_source(_node: &Node) -> Result<(), String> {
+    #[cfg(windows)]
+    return crate::display_driver::verify_source(_node);
+    #[cfg(not(windows))]
+    if !recording_allowed() {
+        return Err(RECORDING.into());
+    }
+    #[cfg(not(windows))]
+    Ok(())
 }
 
 pub(super) fn verify_remote_source(node: &Node, peer: DeviceId) -> Result<(), String> {
     if source_paused(node) {
         return Err(PAUSED.into());
     }
-    preflight(node.allows_display_request(peer), recording_allowed)
+    preflight(node.allows_display_request(peer), || verify_local_source(node))
 }
 
 pub(super) fn source_paused(node: &Node) -> bool {
@@ -190,6 +196,8 @@ impl Owner {
             INTERRUPTED
         } else if source_paused(&self.node) {
             PAUSED
+        } else if !self.streams.source_supported() {
+            crate::display_driver::UNSUPPORTED
         } else if !self.node.allows_display_request(peer) {
             DENIED
         } else if self.session.is_some() {
@@ -258,8 +266,14 @@ mod tests {
             preflight(false, || panic!("access withdrawn before preflight")),
             Err(REVOKED.into())
         );
-        assert_eq!(preflight(true, || false), Err(RECORDING.into()));
-        assert_eq!(preflight(true, || true), Ok(()));
+        for failure in [
+            RECORDING,
+            crate::display_driver::FAILED,
+            crate::display_driver::UNCONFIRMED,
+        ] {
+            assert_eq!(preflight(true, || Err(failure.into())), Err(failure.into()));
+        }
+        assert_eq!(preflight(true, || Ok(())), Ok(()));
     }
 
     #[test]

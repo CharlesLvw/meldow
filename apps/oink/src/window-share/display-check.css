@@ -12,4 +12,6 @@
 .display-check li + li { margin-top: 7px; }
 .display-check li::marker { color: var(--ok-text); font-weight: 600; }
 .display-check p { margin: 0; }
+.display-check summary { color: var(--ok-accent-text); cursor: pointer; }
+.display-check details p { margin-top: 6px; }
 .display-check p[role="status"] { color: var(--ok-accent-text); font-weight: 550; }

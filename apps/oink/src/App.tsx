@@ -61,6 +61,7 @@ import type { SectionId } from './settings/schema';
 import { problemText, tr, useLanguage } from './i18n';
 import { version } from './version';
 import { useDisplayWorkspace } from './window-share/useDisplayWorkspace';
+import { DisplaySourceSetup } from './window-share/DisplaySourceSetup';
 import './settings/settings.css';
 import { distinguishDevices } from './workspace/labels';
 import { DisplayAction, SharingMenu, UnavailableDisplays, WorkspaceHeading, WorkspaceInspector } from './workspace/Workspace';
@@ -772,6 +773,7 @@ export function App() {
         {view === 'main' && <UpgradeDialog container={winEl} covered={onboarding || !state.overview}/>}
         {view === 'main' && <CreateProfileDialog open={createOpen} state={profiles} container={winEl} onClose={() => setCreateOpen(false)} onSubmit={createProfile}/>}
         <FileProviderDialog {...fileProvider.dialog} container={winEl}/>
+        {view === 'main' && display.driverPrompt && <DisplaySourceSetup {...display.driverPrompt} container={winEl}/>}
         <QuitDialog pendingOperations={[...controlTargets.values()].reduce((count,actions)=>count+actions.length,0)} open={quitAsk} container={winEl} onCancel={() => setQuitAsk(false)} onQuit={() => { void shell.quit().catch(fail); }}/>
         <LeaveDialog device={devices.find(d => d.id === leaveId) ?? null} container={winEl} onCancel={() => setLeaveId(null)} onConfirm={() => { const d = devices.find(d => d.id === leaveId); if (d)
             void (d.group === 'self' ? api.leaveGroup() : api.removeMember(d.id)).then(() => setLeaveId(null)).catch(fail); }}/>

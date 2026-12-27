@@ -12,6 +12,7 @@ const harness = vi.hoisted(() => ({
   refresh: vi.fn(async () => {}),
   query: vi.fn(async () => {}),
   grant: vi.fn(),
+  driver: vi.fn(),
   errors: vi.fn(),
   prompts: vi.fn(),
   hints: vi.fn(),
@@ -29,7 +30,7 @@ vi.mock('../api/store', () => ({ agent: {
 } }));
 vi.mock('../api/client', async original => {
   const actual = await original<typeof import('../api/client')>();
-  return { ...actual, api: { ...actual.api, requestPermission: harness.grant },
+  return { ...actual, api: { ...actual.api, requestPermission: harness.grant, displayDriverStatus: harness.driver },
     shell: { ...actual.shell, openNotificationSettings: harness.notifications } };
 });
 vi.mock('./api', () => ({ windowShare: harness.share }));
@@ -82,6 +83,7 @@ beforeEach(() => {
   s.stop.mockResolvedValue(null);
   s.access.mockResolvedValue([]);
   harness.grant.mockResolvedValue(null);
+  harness.driver.mockResolvedValue({ state: 'installed', confirmed: true });
 });
 afterEach(cleanup);
 
@@ -240,6 +242,7 @@ it('a Windows source can start a session without a Mac permission or notificatio
   const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win), recording('Denied')));
   await waitFor(() => expect(result.current.status.get(mac)?.give).toEqual(available));
   await act(async () => { result.current.start(mac, 'give'); });
+  expect(harness.driver).toHaveBeenCalledOnce();
   expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(mac);
   emit({ ...session(), peer: mac });
   expect(harness.prompts).not.toHaveBeenCalled();
@@ -259,6 +262,43 @@ it('a Mac peer can offer both directions and a second start cannot race an activ
   emit({ ...session(), peer: third, state: 'closed' });
   await act(async () => { result.current.start(third, 'show'); });
   expect(harness.share.request).toHaveBeenCalledExactlyOnceWith(third);
+});
+
+it.each(['emergency', 'pause', 'incoming', 'unmount'] as const)('discards a late driver reply after %s', async reason => {
+  let finish!: (status: { state: string; confirmed: boolean }) => void;
+  harness.driver.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }]);
+  const { result, rerender, unmount } = renderHook(({ paused }) =>
+    useDisplayWorkspace(true, 'win', cards(win).map(d => ({ ...d, paused: d.id === mac && paused }))),
+    { initialProps: { paused: false } });
+  await waitFor(() => expect(result.current.status.get(mac)?.give).toEqual(available));
+  act(() => { result.current.start(mac, 'give'); result.current.start(mac, 'give'); });
+  expect(harness.driver).toHaveBeenCalledOnce();
+  if (reason === 'emergency') {
+    act(() => { for (const listener of harness.listeners) listener({ type: 'emergency_stop' }); });
+  } else if (reason === 'pause') rerender({ paused: true });
+  else if (reason === 'incoming') emit(session('viewer'));
+  else unmount();
+  await act(async () => { finish({ state: 'installed', confirmed: true }); });
+  expect(harness.share.start).not.toHaveBeenCalled();
+  if (reason !== 'unmount') expect(result.current.pending).toBeNull();
+});
+
+it('skips Windows setup for unsupported directions, paused devices and old peers', async () => {
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: update, show: available },
+    { peer: third, give: hidden, show: available }]);
+  const { result, rerender } = renderHook(({ paused }) =>
+    useDisplayWorkspace(true, 'win', cards(win).map(d => ({ ...d, paused: d.id === win && paused }))),
+    { initialProps: { paused: false } });
+  await waitFor(() => expect(result.current.status.get(mac)?.give).toEqual(update));
+  await act(async () => { result.current.start(mac, 'give'); result.current.start(third, 'give'); });
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }, rows[2]]);
+  rerender({ paused: true });
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(result.current.status.get(mac)?.give).toEqual(available);
+  await act(async () => { result.current.start(mac, 'give'); });
+  expect(harness.driver).not.toHaveBeenCalled();
+  expect(harness.share.start).not.toHaveBeenCalled();
 });
 
 it.each([

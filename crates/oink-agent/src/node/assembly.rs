@@ -431,6 +431,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 oink_foundation::window_share::FLEXIBLE_VIDEO_CAPABILITY,
                 oink_foundation::window_share::REFRESH_CAPABILITY,
                 oink_foundation::window_share::MAC_VIEWER_CAPABILITY,
+                oink_foundation::window_share::WINDOWS_SOURCE_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
                 "oink.wallpaper/1",
@@ -460,9 +461,8 @@ mod tests {
     fn display_directions_are_optional_and_require_companions() {
         let user = application_profile();
         let prelogin = offer_profile(Profile::Prelogin.components());
-        assert!(user.capabilities.iter().any(|id| id == MAC_VIEWER_CAPABILITY));
-        assert!(!user.capabilities.iter().any(|id| id == WINDOWS_SOURCE_CAPABILITY));
         for capability in [MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY] {
+            assert!(user.capabilities.iter().any(|id| id == capability));
             assert!(oink_protocol::v1::registry::CAPABILITIES.contains(&capability));
             assert!(!oink_protocol::v1::registry::BASELINE.contains(&capability));
             assert!(!prelogin.capabilities.iter().any(|id| id == capability));

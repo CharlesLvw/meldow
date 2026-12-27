@@ -39,19 +39,30 @@ pub(crate) fn attach(node: &Node) {
         crate::api::LiveViews::default(),
     );
     #[cfg(target_os = "macos")]
-    node.subscribe_views(
-        Arc::new(|event: &ApiEvent| {
-            if let ApiEvent::DeviceCards(view) = event {
-                macos::update_status_icon(view);
-            }
-            if opens_window(event)
-                && let Err(error) = deliver_ui(event.clone())
-            {
-                tracing::error!(%error, "could not open UI");
-            }
-        }),
-        crate::api::LiveViews::default(),
-    );
+    {
+        let runtime = node.inner.rt.clone();
+        node.subscribe_views(
+            Arc::new(move |event: &ApiEvent| {
+                if let ApiEvent::DeviceCards(view) = event {
+                    macos::update_status_icon(view);
+                }
+                if let ApiEvent::WindowShare { session } = event
+                    && viewer_offer(session)
+                {
+                    // LaunchServices must not block the signaling owner.
+                    runtime.spawn_blocking(wake_viewer);
+                }
+                if opens_window(event)
+                    && let Err(error) = deliver_ui(event.clone())
+                {
+                    tracing::error!(%error, "could not open UI");
+                }
+            }),
+            crate::api::LiveViews::default(),
+        );
+        // The network can accept an offer before this subscription is live.
+        node.inner.rt.spawn_blocking(wake_viewer);
+    }
 }
 
 pub(crate) fn node() -> ApiResult<Node> {
@@ -89,6 +100,33 @@ fn shows_on_start(launch: Launch, login_marker: bool) -> bool {
 #[cfg(any(target_os = "macos", all(test, debug_assertions)))]
 fn opens_window(event: &ApiEvent) -> bool {
     matches!(event, ApiEvent::ShowWindow) || matches!(event, ApiEvent::EmergencyStop(stop) if stop.local)
+}
+
+#[cfg(any(target_os = "macos", all(test, debug_assertions)))]
+fn viewer_offer(session: &oink_foundation::window_share::WindowSession) -> bool {
+    use oink_foundation::window_share::{WindowDirection, WindowState, valid_session_id};
+    session.display
+        && session.direction == WindowDirection::Viewer
+        && session.state == WindowState::Connecting
+        && session.error.is_none()
+        && valid_session_id(&session.id)
+        && session
+            .offer_sdp
+            .as_deref()
+            .is_some_and(crate::window_share::wire::valid_sdp)
+}
+
+/// Login can leave just the menu bar backend running. Look up the current
+/// offer again so cancellation while the worker was queued wins.
+#[cfg(target_os = "macos")]
+fn wake_viewer() {
+    let Ok(node) = node() else { return };
+    if let Some(handle) = node.inner.window_share.get()
+        && let Some(session) = handle.sessions().into_iter().find(viewer_offer)
+        && let Err(error) = deliver_ui(ApiEvent::WindowShare { session })
+    {
+        tracing::error!(%error, "could not start the display viewer");
+    }
 }
 
 /// Claim ownership before creating any backend. A duplicate only asks the existing
@@ -145,7 +183,11 @@ impl UiDelivery {
 
     fn request(&mut self, event: ApiEvent, running: bool) -> bool {
         if !self.ready || !running {
-            self.pending = Some(event);
+            // The UI reads current sessions as it subscribes. Queuing an
+            // offer here could revive a closed viewer or lose a panel click.
+            if !matches!(event, ApiEvent::WindowShare { .. }) {
+                self.pending = Some(event);
+            }
             false
         } else {
             true
@@ -272,10 +314,10 @@ fn ui_launch_command(
     // data responsibility. Directly executing Contents/MacOS inherits the
     // parent's responsibility and can attribute WebKit permissions to that app
     // (observed with a worktree dev bundle on macOS 26.6.2).
-    // Only panel starts use -g/--background. Passing -g for a user-requested main
+    // Panel and viewer starts use -g/--background. Passing -g for a user-requested main
     // window leaves Regular UI inactive behind the previous app on macOS 26.6.2.
     // A foreground launch lets LaunchServices transfer activation to the helper;
-    // panel starts retain LSUIElement/Accessory without creating a normal window.
+    // background starts leave opening the requested surface to the UI.
     let mut home = std::ffi::OsString::from("MELDOW_HOME=");
     home.push(data_dir);
     let mut command = std::process::Command::new("/usr/bin/open");
@@ -384,7 +426,83 @@ pub fn set_status_icon_visible(visible: bool) {
 #[cfg(all(test, debug_assertions))]
 mod startup_tests {
     use super::*;
+    use oink_foundation::window_share::{
+        WindowDirection, WindowGeometry, WindowInfo, WindowRect, WindowSession, WindowState,
+    };
     use std::sync::Arc;
+
+    fn incoming_display() -> WindowSession {
+        let rect = WindowRect {
+            x: 1600.,
+            y: 0.,
+            width: 1600.,
+            height: 900.,
+        };
+        WindowSession {
+            id: "a".repeat(32),
+            peer: oink_foundation::DeviceId([2; 32]),
+            source_window: WindowInfo {
+                id: 1,
+                pid: 1,
+                app_name: "Meldow".into(),
+                title: "Extended display".into(),
+                rect,
+            },
+            geometry: WindowGeometry {
+                revision: 1,
+                rtp_timestamp: None,
+                rect,
+                width: 1600,
+                height: 900,
+            },
+            direction: WindowDirection::Viewer,
+            state: WindowState::Connecting,
+            offer_sdp: Some("v=0\r\n".into()),
+            error: None,
+            display: true,
+            source_display_key: None,
+        }
+    }
+
+    #[test]
+    fn only_an_incoming_offer_wakes_the_display_viewer() {
+        let mut session = incoming_display();
+        assert!(viewer_offer(&session));
+        for state in [WindowState::Ready, WindowState::Closed, WindowState::Failed] {
+            session.state = state;
+            assert!(!viewer_offer(&session));
+        }
+        session.state = WindowState::Connecting;
+        session.direction = WindowDirection::Source;
+        assert!(!viewer_offer(&session));
+        session.direction = WindowDirection::Viewer;
+        session.offer_sdp = None;
+        assert!(!viewer_offer(&session));
+        session.offer_sdp = Some("invalid".into());
+        assert!(!viewer_offer(&session));
+    }
+
+    #[test]
+    fn waking_the_viewer_does_not_foreground_main_or_replay_an_old_offer() {
+        let offer = ApiEvent::WindowShare {
+            session: incoming_display(),
+        };
+        assert!(!opens_window(&offer));
+        let mut ui = UiDelivery::default();
+        assert!(!ui.request(offer.clone(), false));
+        assert!(ui.pending.is_none());
+        assert!(!ui.request(ApiEvent::ShowWindow, false));
+        assert!(!ui.request(offer.clone(), true));
+        assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
+        assert!(ui.ready().is_none());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!ui.should_launch(&offer, true));
+            assert!(ui.should_launch(&offer, false));
+            ui.starting = Some(std::time::Instant::now());
+            assert!(!ui.should_launch(&offer, false));
+        }
+    }
 
     #[test]
     fn first_panel_click_waits_for_subscription_and_is_consumed_once() {
@@ -442,7 +560,7 @@ mod startup_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_panel_launches_suppress_launchservices_activation() {
+    fn background_launches_suppress_launchservices_activation() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("Meldow.app");
         for foreground in [false, true] {

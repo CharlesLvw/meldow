@@ -12,8 +12,8 @@ pub(crate) struct ExtendedScreen {
     display: Option<VirtualDisplay>,
     key: Option<String>,
     placement: Placement,
-    // Remember the request separately from the effective rate: if macOS
-    // falls back, the same ViewerSize must not cause repeated mode switches.
+    // A native mode can differ from the request. Repeating the same
+    // ViewerSize must not cause repeated mode switches.
     requested: (DisplayMode, u32),
 }
 
@@ -52,8 +52,8 @@ fn native_key(_: u32) -> Option<String> {
 pub(super) const IDENTITY_LOST: &str = "extended_display_identity_lost: the virtual display changed or disconnected";
 
 fn initial_key(mut read: impl FnMut() -> Option<String>, mut wait: impl FnMut()) -> Option<String> {
-    // CoreGraphics can enumerate a newly created display one or two callbacks
-    // after its handle becomes available. Keep the retry on the blocking thread.
+    // A native display may acquire its inventory key after its handle
+    // becomes available. Keep the retry on the blocking thread.
     for _ in 0..5 {
         if let Some(key) = read() {
             return Some(key);
@@ -70,11 +70,26 @@ fn binding_matches(expected: Option<&str>, current: impl FnOnce() -> Option<Stri
 impl ExtendedScreen {
     /// Creates an empty display at `points` and returns it with its global
     /// rectangle. Nothing is left behind on failure.
-    pub(crate) fn open(node: &Node, peer: DeviceId, points: (u32, u32)) -> Result<(Self, WindowRect), String> {
-        // Keep the default Quartz origin out of the shared layout until
+    pub(crate) fn open(
+        node: &Node,
+        _peer: DeviceId,
+        points: (u32, u32),
+        active: &impl Fn() -> Result<(), String>,
+    ) -> Result<(Self, WindowRect), String> {
+        // Keep the default native origin out of the shared layout until
         // the dedicated display has a collision-free position.
         let _observation = lock(&node.inner.profiles.native.observation_gate);
-        let display = VirtualDisplay::create(display_serial(peer), points).map_err(|e| e.to_string())?;
+        active()?;
+        #[cfg(windows)]
+        let display = {
+            let lease = crate::display_driver::acquire(node, active)?;
+            VirtualDisplay::from_lease(lease, points).map_err(|error| {
+                tracing::warn!(%error, "could not verify the leased display");
+                crate::display_driver::FAILED.to_owned()
+            })?
+        };
+        #[cfg(not(windows))]
+        let display = VirtualDisplay::create(display_serial(_peer), points).map_err(|e| e.to_string())?;
         let mut screen = Self {
             placement: Placement::default(),
             key: initial_key(
@@ -93,8 +108,9 @@ impl ExtendedScreen {
         };
         #[cfg(windows)]
         if screen.key.is_none() {
-            return Err(IDENTITY_LOST.into());
+            return Err(crate::display_driver::FAILED.into());
         }
+        active()?;
         let bounds = screen.place(node, None)?;
         Ok((screen, bounds))
     }
@@ -109,6 +125,11 @@ impl ExtendedScreen {
     fn place(&mut self, node: &Node, before: Option<WindowRect>) -> Result<WindowRect, String> {
         self.verify_binding()?;
         let current = self.bounds()?;
+        // Distinct viewer sizes can map to one registered Windows mode.
+        // Leave an unchanged desktop and its saved placement alone.
+        if cfg!(windows) && before == Some(current) {
+            return Ok(current);
+        }
         let Some(key) = self.key.as_deref() else {
             return Ok(current);
         };
@@ -156,7 +177,9 @@ impl ExtendedScreen {
         let actual = display
             .resize_with_refresh(mode.points, mode.density, hz)
             .map_err(|e| e.to_string())?;
-        let rect = if self.requested.0.points != mode.points && active() {
+        // Windows uses physical pixels for native placement. A density
+        // switch can double the desktop while leaving points unchanged.
+        let rect = if (cfg!(windows) || self.requested.0.points != mode.points) && active() {
             self.place(node, Some(before))?
         } else {
             self.verify_binding()?;
@@ -168,9 +191,8 @@ impl ExtendedScreen {
 }
 
 impl Drop for ExtendedScreen {
-    /// Brings the windows on the display back to the main display first, so
-    /// they do not land wherever macOS puts a removed display's windows, then
-    /// removes the display.
+    /// Return windows while the dedicated display still belongs to the
+    /// session. The OS may leave them off screen after detachment.
     fn drop(&mut self) {
         // With no UUID we still own the retained VirtualDisplay. Native
         // return_plan checks its vendor, model, active, mirror and overlap
@@ -210,6 +232,23 @@ mod tests {
         assert!(binding_matches(Some("current"), || Some("current".into())));
         assert!(!binding_matches(Some("current"), || None));
         assert!(!binding_matches(Some("current"), || Some("replacement".into())));
+    }
+
+    #[test]
+    fn a_late_windows_monitor_key_is_bound_to_its_exact_instance() {
+        const KEY: &str = r"\\?\DISPLAY#TEST001#5&abc&0&UID7#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let mut reads = 0;
+        let key = initial_key(
+            || {
+                reads += 1;
+                (reads == 6).then(|| KEY.to_owned())
+            },
+            || {},
+        );
+        assert_eq!(key.as_deref(), Some(KEY));
+        assert!(binding_matches(key.as_deref(), || Some(KEY.to_owned())));
+        assert!(!binding_matches(key.as_deref(), || Some(KEY.replace("UID7", "UID8"))));
+        assert!(!binding_matches(key.as_deref(), || None));
     }
 
     #[test]

@@ -461,6 +461,7 @@ pub(crate) fn permission_items(node: &Node) -> Vec<PermissionItem> {
                     }
                 }
                 // The preflight never asks, and reports no reason for a refusal.
+                #[cfg(target_os = "macos")]
                 PermissionKind::ScreenRecording if node.inner.native_services => {
                     if crate::window_share::recording::allowed() {
                         PermissionState::Granted
@@ -902,7 +903,7 @@ impl AgentApi for Node {
             .window_share
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
-            .start(peer.0)
+            .start(self, peer.0)
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())

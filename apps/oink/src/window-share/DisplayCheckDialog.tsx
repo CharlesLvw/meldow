@@ -8,8 +8,9 @@ import './display-check.css';
 
 /** The real monitor's native prompt owns both the Keep button and the
  * timeout. Opening this explanation alone must never change any display. */
-export function DisplayCheckDialog({ container, onClose }: {
+export function DisplayCheckDialog({ container, peerName, onClose }: {
   container: HTMLElement | null;
+  peerName?: string;
   onClose: (confirmed: boolean) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -46,6 +47,7 @@ export function DisplayCheckDialog({ container, onClose }: {
       <Button variant="accent" disabled={busy} loading={busy} onClick={() => void start()}>{tr('开始检查')}</Button>
     </>}>
     <section className="display-check">
+      {peerName && <p>{tr('点击“保留”后，本机桌面将扩展到「{0}」。', peerName)}</p>}
       {busy && <p role="status">{tr('请在这台电脑的主屏上确认。看不见提示时，请等待自动恢复。')}</p>}
       <h3>{tr('如果原有屏幕变黑')}</h3>
       <ol>
@@ -55,6 +57,11 @@ export function DisplayCheckDialog({ container, onClose }: {
         <li>{tr('如果重启后仍然黑屏，请进入 Windows 安全模式，在“设备管理器 › 显示适配器”中卸载 Virtual Display Driver，然后重启。')}</li>
       </ol>
       <p>{tr('升级显卡或芯片组驱动的主版本前，请先卸载虚拟显示器驱动。')}</p>
+      <details>
+        <summary>{tr('在 Windows 上使用扩展屏')}</summary>
+        <p>{tr('首次使用需安装驱动。每次连接虚拟显示器可能需要几秒。锁屏和管理员确认界面不会显示在另一台电脑上。')}</p>
+        <p>{tr('分辨率由驱动提供，窗口比例不同时画面会留黑边。可在 Windows 显示设置中调整文字和应用的缩放比例。')}</p>
+      </details>
     </section>
   </Dialog>;
 }

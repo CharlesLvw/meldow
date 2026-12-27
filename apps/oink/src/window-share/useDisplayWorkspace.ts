@@ -5,7 +5,9 @@ import { agent } from '../api/store';
 import type { PermissionItem } from '../api/types';
 import type { Device } from '../devices/types';
 import { problemText, tr } from '../i18n';
+import { displayDriverDescription, driverChange } from '../settings/DisplayDriver';
 import { windowShare, type DisplayAccess } from './api';
+import type { DisplayDriverPrompt } from './DisplaySourceSetup';
 import { needsScreenRecording, shareErrorText } from './errors';
 import { displayIssue, type DisplayDirection, type DisplayDirections } from './extendScreen';
 import type { WindowSession } from './types';
@@ -70,6 +72,8 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   const [lookup, setLookup] = useState<'checking' | 'unavailable' | 'ready'>('checking');
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<string | null>(null);
+  const [driverPrompt, setDriverPrompt] = useState<DisplayDriverPrompt | null>(null);
+  const preparing = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
   const revision = useRef(0);
   const saveInFlight = useRef(false);
@@ -88,6 +92,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     const changed = new Set<string>();
     let loading = true;
     const unsubscribe = agent.onEvent(event => {
+      if (event.type === 'emergency_stop') preparing.current?.abort();
       if (event.type !== 'window_share') return;
       const session = event.data.session;
       if (!session.display) return;
@@ -114,7 +119,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
         return next;
       });
     }).catch(() => {}).finally(() => { loading = false; });
-    return () => { active = false; unsubscribe(); };
+    return () => { active = false; unsubscribe(); preparing.current?.abort(); };
   }, [enabled, localDeviceId, platform]);
 
   const sessions = [...live.values()];
@@ -179,6 +184,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     };
   }, [enabled, peers, localDeviceId]);
 
+  const windowsSource = platform === 'win' && [...status.values()].some(row => row.give.state !== 'not_offered');
   useEffect(() => {
     const current = ++revision.current;
     if (!enabled || !memberIds) { setGrants([]); return; }
@@ -186,7 +192,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       if (current === revision.current) setGrants(value ?? []);
     }).catch(() => { if (current === revision.current) setGrants([]); });
     return () => { revision.current++; };
-  }, [enabled, memberIds, peers, localDeviceId]);
+  }, [enabled, memberIds, peers, localDeviceId, windowsSource]);
 
   const setAccess = (row: DisplayAccess) => {
     if (saveInFlight.current) return;
@@ -203,8 +209,45 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     }).finally(() => { saveInFlight.current = false; setSaving(null); });
   };
 
+  // A native permission prompt may outlive the peer, a pause, or the
+  // workspace itself. Its late completion must never start a new session.
+  useEffect(() => {
+    const check = preparing.current;
+    if (!check || check.signal.aborted || !pending) return;
+    const peer = devices.find(device => device.id === pending && device.group === 'online');
+    const give = status.get(pending)?.give;
+    if (!peer || peer.paused || devices.some(d => d.group === 'self' && d.paused)
+      || live.size || lookup === 'unavailable' || (give && give.state !== 'available')) {
+      check.abort();
+      toast.info({ title: shareErrorText('display_request_interrupted') });
+    }
+  }, [pending, devices, status, live, lookup]);
+
+  const prepareSource = async (peerName: string) => {
+    const check = new AbortController();
+    preparing.current = check;
+    try {
+      const driver = await api.displayDriverStatus();
+      if (check.signal.aborted) return false;
+      if (driver.state === 'installed' && driver.confirmed) return true;
+      const operation = driver.state === 'installed' ? 'check' : driverChange(driver);
+      if (!operation) {
+        toast.warning({ title: tr('无法开启扩展屏'),
+          description: displayDriverDescription(driver) || shareErrorText('display_source_hardware_unsupported') });
+        return false;
+      }
+      return await new Promise<boolean>(resolve => {
+        check.signal.addEventListener('abort', () => resolve(false), { once: true });
+        setDriverPrompt({ operation, peerName, onClose: resolve });
+      });
+    } finally {
+      preparing.current = null;
+      setDriverPrompt(null);
+    }
+  };
+
   const start = (id: string, direction: DisplayDirection) => {
-    if (starting.current) return;
+    if (!enabled || starting.current) return;
     if (sessions.length) {
       toast.info({ title: tr('已有扩展屏正在使用，请先停止当前扩展。') });
       return;
@@ -212,7 +255,8 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     const peer = devices.find(device => device.id === id && device.group === 'online');
     const availability = status.get(id)?.[direction];
     if (!peer || !availability || availability.state === 'not_offered') return;
-    const issue = displayIssue(peer.paused ? { state: 'action_required', reason: 'paused' } : availability, peer.name);
+    const paused = peer.paused || devices.some(d => d.group === 'self' && d.paused);
+    const issue = displayIssue(paused ? { state: 'action_required', reason: 'paused' } : availability, peer.name);
     if (issue) {
       toast.info({ id: 'extend-unavailable', title: issue });
       return;
@@ -221,8 +265,11 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     if (give && needsRecording) { askScreenRecording(); return; }
     starting.current = true;
     setPending(id);
-    const open = give ? windowShare.start : windowShare.request;
-    void open(id).catch(error => {
+    const open = async () => {
+      if (give && platform === 'win' && !(await prepareSource(peer.name))) return;
+      await (give ? windowShare.start(id) : windowShare.request(id));
+    };
+    void open().catch(error => {
       if (give && platform === 'mac' && needsScreenRecording(failure(error))) askScreenRecording();
       else toast.danger({ title: tr('无法开启扩展屏'), description: describe(error) });
     }).finally(() => { starting.current = false; setPending(null); });
@@ -232,6 +279,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
   };
   const active = new Set(sessions.map(s => s.peer));
-  return { status, lookup, active, start, stop, grants, saving, setAccess, pending,
+  return { status, lookup, active, start, stop, grants, saving, setAccess, pending, driverPrompt,
     live: { localDeviceId, sessions } } as const;
 }
