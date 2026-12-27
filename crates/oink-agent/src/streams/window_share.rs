@@ -5,13 +5,15 @@ use super::{
     machine::{Admit, InboundOrdinal},
 };
 use crate::{
+    agent_api::parse_os,
+    api::{DisplayAvailability, DisplayDirections, DisplayReason, Os},
     config_module::ConfigModule,
     window_share::wire::{self, Action},
 };
-use oink_foundation::DeviceId;
+use oink_foundation::{DeviceId, window_share as display};
 use oink_network::link::{
-    InboundLow, InboundStream, LinkId, LinkLayer, LinkLost, PostError, QueueSpec, RecvStream, SendStream, StreamClosed,
-    StreamDir, StreamId,
+    InboundLow, InboundStream, LinkEntry, LinkId, LinkLayer, LinkLost, LinkPath, LinkState, PostError, QueueSpec,
+    RecvStream, SendStream, StreamClosed, StreamDir, StreamId,
 };
 use oink_protocol::{
     frame::{StreamCode, StreamKind, StreamTag},
@@ -20,6 +22,95 @@ use oink_protocol::{
 use std::{collections::HashMap, sync::Arc};
 
 pub const KINDS: &[StreamKind] = &[StreamKind::WindowShare];
+
+/// A release must opt in to an unverified direction. Both ends of a
+/// connection negotiate the same capability IDs, whichever one initiates.
+#[derive(Clone, Copy)]
+struct DisplayPolicy {
+    test_build: bool,
+    windows_source: bool,
+}
+
+fn policy() -> DisplayPolicy {
+    DisplayPolicy {
+        test_build: env!("OINK_RELEASE_VERSION").ends_with("-test"),
+        windows_source: false,
+    }
+}
+
+impl DisplayPolicy {
+    fn offered(self, source: Os, viewer: Os) -> bool {
+        match (source, viewer) {
+            (Os::Macos, Os::Windows) => true,
+            (Os::Macos, Os::Macos) => self.test_build,
+            (Os::Windows, Os::Windows | Os::Macos) => self.test_build && self.windows_source,
+            _ => false,
+        }
+    }
+
+    fn supports(self, source: Os, viewer: Os, agreement: &v1::admission::Agreement) -> bool {
+        self.offered(source, viewer)
+            && agreement.contains(display::CAPABILITY)
+            && agreement.contains(display::DISPLAY_CAPABILITY)
+            && (viewer != Os::Macos || agreement.contains(display::MAC_VIEWER_CAPABILITY))
+            && (source != Os::Windows || agreement.contains(display::WINDOWS_SOURCE_CAPABILITY))
+    }
+
+    fn availability(
+        self,
+        source: Os,
+        viewer: Os,
+        link: Option<&LinkEntry>,
+        paused: bool,
+        request: bool,
+    ) -> DisplayAvailability {
+        use DisplayAvailability::{ActionRequired, Available, NotOffered};
+        if !self.offered(source, viewer) {
+            return NotOffered;
+        }
+        if paused {
+            return ActionRequired {
+                reason: DisplayReason::Paused,
+            };
+        }
+        let Some(link) = link else {
+            return ActionRequired {
+                reason: DisplayReason::Unavailable,
+            };
+        };
+        if !self.supports(source, viewer, &link.agreement)
+            || (request && !link.agreement.contains(display::DISPLAY_REQUEST_CAPABILITY))
+        {
+            return ActionRequired {
+                reason: DisplayReason::UpdateRequired,
+            };
+        }
+        if link.path != LinkPath::Direct || link.remote_address.is_none() {
+            return ActionRequired {
+                reason: DisplayReason::DirectRequired,
+            };
+        }
+        Available
+    }
+}
+
+/// Offline grants follow the build's supported roles. A grant alone can
+/// never substitute for negotiation on the current direct connection.
+pub(crate) fn direction_offered(source: Os, viewer: Os) -> bool {
+    policy().offered(source, viewer)
+}
+
+fn key_permitted(source: Os, key: &str, agreement: &v1::admission::Agreement) -> bool {
+    agreement.contains(display::DISPLAY_KEY_CAPABILITY)
+        && match source {
+            Os::Windows => {
+                agreement.contains(display::WINDOWS_SOURCE_CAPABILITY) && display::valid_windows_display_key(key)
+            }
+            Os::Macos => !display::valid_windows_display_key(key) && display::valid_source_display_key(key),
+            _ => false,
+        }
+}
+
 #[derive(Debug)]
 struct Peer {
     link: LinkId,
@@ -30,6 +121,7 @@ struct Peer {
 }
 #[derive(Debug)]
 pub(crate) struct WindowStreams {
+    local: Os,
     links: LinkLayer,
     config: ConfigModule,
     peers: HashMap<DeviceId, Peer>,
@@ -38,8 +130,9 @@ pub(crate) struct WindowStreams {
     paused: bool,
 }
 impl WindowStreams {
-    pub fn new(links: LinkLayer, config: ConfigModule) -> Self {
+    pub fn new(links: LinkLayer, config: ConfigModule, local: Os) -> Self {
         Self {
+            local,
             paused: config.applied().paused,
             links,
             config,
@@ -86,41 +179,87 @@ impl WindowStreams {
                 .by_peer(peer)
                 .is_some_and(|link| link.path == oink_network::link::LinkPath::Direct && link.remote_address.is_some())
     }
+    fn peer_os(&self, peer: DeviceId) -> Os {
+        self.config
+            .members()
+            .members
+            .iter()
+            .find(|m| !m.is_self && m.device == peer && m.online)
+            .map_or(Os::Other, |m| parse_os(&m.os))
+    }
+
+    fn current<'a>(&self, links: &'a oink_network::link::LinkTable, peer: DeviceId) -> Option<&'a LinkEntry> {
+        let state = self.peers.get(&peer)?;
+        links
+            .by_peer(peer)
+            .filter(|l| l.link == state.link && l.state == LinkState::Ready)
+    }
+
+    /// Both button states are derived from one link snapshot. Retain an
+    /// explicit reason even for an old or temporarily unavailable peer.
+    pub fn display_directions(&self) -> Vec<DisplayDirections> {
+        let local = self.local;
+        let links = self.links.links();
+        self.config
+            .members()
+            .members
+            .iter()
+            .filter(|m| !m.is_self && m.online)
+            .map(|member| {
+                let remote = parse_os(&member.os);
+                let link = self.current(&links, member.device);
+                DisplayDirections {
+                    peer: member.device.into(),
+                    give: policy().availability(local, remote, link, self.paused, false),
+                    show: policy().availability(remote, local, link, self.paused, true),
+                }
+            })
+            .collect()
+    }
+
+    fn direction_supported(&self, peer: DeviceId, sending: bool) -> bool {
+        let local = self.local;
+        let remote = self.peer_os(peer);
+        let (source, viewer) = if sending { (local, remote) } else { (remote, local) };
+        self.current(&self.links.links(), peer)
+            .is_some_and(|link| policy().supports(source, viewer, &link.agreement))
+    }
+
+    pub fn can_give(&self, peer: DeviceId) -> bool {
+        self.direction_supported(peer, true)
+    }
+    pub fn can_show(&self, peer: DeviceId) -> bool {
+        self.direction_supported(peer, false)
+    }
     pub fn display_source(&self, peer: DeviceId) -> bool {
-        cfg!(windows)
-            && self.display_request(peer)
-            && self
-                .config
-                .members()
-                .members
-                .iter()
-                .any(|m| !m.is_self && m.device == peer && m.online && m.os == "macos")
+        self.display_request(peer) && self.can_show(peer)
     }
-    pub fn display_sources(&self) -> Vec<DeviceId> {
-        self.peers.keys().copied().filter(|p| self.display_source(*p)).collect()
-    }
-    fn permits(&self, peer: DeviceId, action: &Action) -> bool {
+
+    fn permits(&self, peer: DeviceId, action: &Action, outbound: bool) -> bool {
         match action {
+            // Deliver a disallowed incoming offer or request to its owner so
+            // that it can send Close rather than leaving the peer waiting.
+            Action::Offer { .. } if outbound => self.can_give(peer),
+            Action::RequestDisplay { .. } if outbound => self.display_source(peer),
             Action::RequestDisplay { .. } => self.display_request(peer),
             Action::Geometry {
-                source_display_key: Some(_),
+                source_display_key: Some(key),
                 ..
-            } => self.display_key(peer),
+            } => {
+                let source = if outbound { self.local } else { self.peer_os(peer) };
+                self.direction_supported(peer, outbound)
+                    && self
+                        .current(&self.links.links(), peer)
+                        .is_some_and(|link| key_permitted(source, key, &link.agreement))
+            }
             _ => true,
         }
     }
     pub fn flexible_video(&self, peer: DeviceId) -> bool {
         self.agreed(peer, oink_foundation::window_share::FLEXIBLE_VIDEO_CAPABILITY)
     }
-    /// Peers that can show this Mac's extended display.
-    pub fn display_peers(&self) -> Vec<DeviceId> {
-        if self.paused {
-            return Vec::new();
-        }
-        self.peers.keys().copied().filter(|p| self.extends(*p)).collect()
-    }
     pub fn send(&mut self, peer: DeviceId, action: &Action) -> Result<(), PostError> {
-        if self.paused || !self.supported(peer) || !self.permits(peer, action) {
+        if self.paused || !self.supported(peer) || !self.permits(peer, action, true) {
             return Err(PostError::Closed);
         }
         let bytes = v1::frame::encode(
@@ -193,7 +332,7 @@ impl WindowStreams {
         }
         // Optional fields live inside the opaque W0 record, outside the v1
         // decoder. Check its negotiated extensions on this exact live link.
-        delivered.retain(|(peer, action)| self.permits(*peer, action));
+        delivered.retain(|(peer, action)| self.permits(*peer, action, false));
         delivered
     }
     pub fn take_closed(&mut self) -> Vec<DeviceId> {
@@ -298,5 +437,119 @@ impl Drop for WindowStreams {
                 self.links.close_stream(stream, StreamCode::Cancelled);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Os::{Linux, Macos, Other, Windows};
+    use display::{
+        CAPABILITY, DISPLAY_CAPABILITY, DISPLAY_KEY_CAPABILITY, MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY,
+    };
+    use v1::admission::Agreement;
+
+    #[test]
+    fn every_platform_pair_requires_its_own_negotiated_roles_and_build() {
+        let ids = [
+            CAPABILITY,
+            DISPLAY_CAPABILITY,
+            MAC_VIEWER_CAPABILITY,
+            WINDOWS_SOURCE_CAPABILITY,
+        ];
+        for mask in 0..16 {
+            let agreement = Agreement::new(
+                ids.iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask & (1 << index) != 0)
+                    .map(|(_, id)| id.to_string()),
+            )
+            .unwrap();
+            for test_build in [false, true] {
+                for windows_source in [false, true] {
+                    let policy = DisplayPolicy {
+                        test_build,
+                        windows_source,
+                    };
+                    for source in [Macos, Windows, Linux, Other] {
+                        for viewer in [Macos, Windows, Linux, Other] {
+                            let required = match (source, viewer) {
+                                (Macos, Windows) => 3,
+                                (Macos, Macos) if test_build => 7,
+                                (Windows, Macos) if windows_source && test_build => 15,
+                                (Windows, Windows) if windows_source && test_build => 11,
+                                _ => 16,
+                            };
+                            assert_eq!(
+                                policy.supports(source, viewer, &agreement),
+                                mask & required == required,
+                                "{source:?} to {viewer:?}, mask {mask}, test {test_build}, source {windows_source}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_display_key_capability_alone_never_allows_a_windows_path() {
+        let path = r"\\?\DISPLAY#TEST#1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let uuid = "12345678-90AB-CDEF-0123-456789ABCDEF";
+        let old = Agreement::new([DISPLAY_KEY_CAPABILITY.into()]).unwrap();
+        let new = Agreement::new([DISPLAY_KEY_CAPABILITY.into(), WINDOWS_SOURCE_CAPABILITY.into()]).unwrap();
+        assert!(key_permitted(Macos, uuid, &old));
+        assert!(!key_permitted(Windows, path, &old));
+        assert!(!key_permitted(Macos, path, &new));
+        assert!(!key_permitted(Windows, uuid, &new));
+        assert!(key_permitted(Windows, path, &new));
+        assert!(!key_permitted(Windows, path, &Agreement::default()));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn paired_viewer_can_request_but_never_start_capture_without_consent() {
+        use crate::api::{AgentApi, DisplayAvailability::Available};
+        use crate::snapshot_tests::{Displays, active, pair, start_with_clip, until};
+        crate::test_watchdog::run(module_path!(), "paired display directions", Some(6), async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut source_net = oink_test_support::network_config(dir.path().join("source"), "source", 0);
+            let mut viewer_net = oink_test_support::network_config(dir.path().join("viewer"), "viewer", 0);
+            source_net.os = "macos".into();
+            viewer_net.os = "windows".into();
+            let source = start_with_clip(&source_net, &Displays::new("desktop"), None).await;
+            let viewer = start_with_clip(&viewer_net, &Displays::new("client"), None).await;
+            pair(&source, &viewer).await;
+            active(&source, &viewer).await;
+            until("both sides have the direct display direction", || {
+                source
+                    .window_share_directions()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.peer.0 == viewer.id() && row.give == Available)
+                    && viewer
+                        .window_share_directions()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row.peer.0 == source.id() && row.show == Available)
+            })
+            .await;
+            let grants = source.window_display_access().unwrap();
+            assert!(grants.iter().any(|grant| grant.peer.0 == viewer.id() && !grant.allowed));
+            let request = viewer.window_share_request(source.id().into()).unwrap();
+            until("the source rejects the request over the control stream", || {
+                viewer.window_share_sessions().unwrap().iter().any(|session| {
+                    session.id == request.id
+                        && session
+                            .error
+                            .as_deref()
+                            .is_some_and(|reason| reason.starts_with("display_request_denied"))
+                })
+            })
+            .await;
+            assert!(source.window_share_sessions().unwrap().is_empty());
+            source.shutdown().await;
+            viewer.shutdown().await;
+        });
     }
 }

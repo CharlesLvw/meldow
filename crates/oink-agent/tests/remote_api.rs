@@ -790,6 +790,11 @@ fn remote_api_calls_subscribes_and_sees_stop() {
     let server = rt.block_on(Server::start(node.clone())).unwrap();
 
     let remote = RemoteApi::new(&dir);
+    // No peers yet. The local service and UI must agree on an empty list,
+    // including the two legacy queries still used by older clients.
+    assert!(remote.window_share_directions().unwrap().is_empty());
+    assert!(remote.window_share_peers().unwrap().is_empty());
+    assert!(remote.window_share_sources().unwrap().is_empty());
     // Receive history is an authenticated local query, independent of UI demand.
     let quality = remote.audio_quality().unwrap();
     assert!(quality.sources.is_empty());

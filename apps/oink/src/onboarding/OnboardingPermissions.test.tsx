@@ -202,7 +202,7 @@ it('waits for Screen Recording, which the extended display needs', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const { view, props } = fixture(); props.perms = { ...granted, screen: 'not_granted' };
   const { rerender } = render(view());
-  expect(description('Screen Recording')).toBe('Extend this Mac’s desktop to a Windows PC');
+  expect(description('Screen Recording')).toBe('Extend this Mac’s desktop to another computer');
   // Every listed grant counts: the page does not move on while this one is open.
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   expect(props.onDone).not.toHaveBeenCalled();

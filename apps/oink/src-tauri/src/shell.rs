@@ -290,10 +290,12 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
 fn viewer_title(window: &str, source: &str) -> String {
     const SUFFIX: &str = " — Meldow";
     // Identifying the source comes first when several displays are open.
-    let mut title: String = format!("{source} · {window}")
-        .chars()
-        .take(160 - SUFFIX.chars().count())
-        .collect();
+    let title = if source.trim().is_empty() {
+        window.to_owned()
+    } else {
+        format!("{source} · {window}")
+    };
+    let mut title: String = title.chars().take(160 - SUFFIX.chars().count()).collect();
     title.push_str(SUFFIX);
     title
 }
@@ -326,7 +328,11 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         crate::app_icon::dock(app, true);
         app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
     }
-    let title = viewer_title(&session.source_window.title, &session.source_window.app_name);
+    let title = if session.display {
+        extended_display_title(&session.source_window.app_name, oink_agent::config::UiLanguage::Auto)
+    } else {
+        viewer_title(&session.source_window.title, &session.source_window.app_name)
+    };
     let width = (session.geometry.width as f64).clamp(480.0, 1280.0);
     let height =
         (width * session.geometry.height as f64 / session.geometry.width.max(1) as f64 + 44.0).clamp(320.0, 900.0);
@@ -715,10 +721,13 @@ fn extended_display_titles_use_the_viewing_devices_language() {
         (UiLanguage::English, "Extended display"),
         (UiLanguage::SimplifiedChinese, "扩展屏"),
     ] {
-        assert_eq!(
-            extended_display_title("工作室 Mac", language),
-            format!("工作室 Mac · {label} — Meldow")
-        );
+        for source in ["工作室 Mac", "Office PC"] {
+            assert_eq!(
+                extended_display_title(source, language),
+                format!("{source} · {label} — Meldow")
+            );
+        }
+        assert_eq!(extended_display_title("  ", language), format!("{label} — Meldow"));
     }
     assert_eq!(
         extended_display_title("Studio", UiLanguage::Auto),

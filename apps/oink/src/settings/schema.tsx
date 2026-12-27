@@ -248,7 +248,7 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'perm-screen', get label() {
                     return tr('屏幕录制');
                 }, get desc() {
-                    return tr('将这台 Mac 的桌面扩展到 Windows 电脑');
+                    return tr('将这台 Mac 的桌面扩展到另一台电脑');
                 }, get keywords() { return tr('权限 扩展屏 屏幕 录屏 隐私'); } },
             { id: 'perm-files', get label() {
                     return tr('文件提供服务');

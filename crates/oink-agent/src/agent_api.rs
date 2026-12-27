@@ -857,6 +857,14 @@ impl AgentApi for Node {
     ) -> ApiResult<Vec<DisplayAccess>> {
         self.change_display_access(peer, &scope, allowed)
     }
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.display_directions())
+            .unwrap_or_default())
+    }
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(self
             .inner

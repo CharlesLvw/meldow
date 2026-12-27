@@ -1,6 +1,6 @@
 import { tr, problemText } from '../i18n';
 import { useRef, type MouseEvent, type ReactNode } from 'react';
-import { Tooltip } from 'oink-ui';
+import { DropdownMenu, MenuItem, Tooltip } from 'oink-ui';
 import { Badge, CursorMark, GameMark, Glyph, OsLogo, PauseMark, Signal, SignalMark } from './icons';
 import type { BadgeName, GlyphName } from './icons';
 import type { Device, DeviceGroup, DevicePermission } from './types';
@@ -11,7 +11,7 @@ import type { SpeakerAction, MicrophoneAction } from './VolumeRow';
 import { PermissionHint, type PermissionHintKind } from '../permissions/PermissionHint';
 import './devices.css';
 import { useCardLatency } from './useCardLatency';
-import { extendScreenLabel, type ExtendScreenStatus } from '../window-share/extendScreen';
+import { displayIssue, extendScreenLabel, offeredDirections, type DisplayDirection, type DisplayDirections } from '../window-share/extendScreen';
 type Tone = 'accent' | 'muted' | 'good' | 'bad' | 'warn';
 interface Indicator {
     glyph: GlyphName;
@@ -271,29 +271,34 @@ const GROUPS: Array<{
             return tr('离线');
         } },
 ];
-/** One entry per participating device, with the actual direction of the desktop. */
 export interface ExtendScreenEntry {
-    role?: 'source' | 'viewer';
-    status?: ExtendScreenStatus;
+    status?: DisplayDirections;
     active: boolean;
-    onStart: () => void;
+    onStart: (direction: DisplayDirection) => void;
     onStop: () => void;
 }
-function ExtendScreenButton({ entry, viewer, paused, tabbable }: { entry: ExtendScreenEntry; viewer: string; paused: boolean; tabbable: boolean }) {
-    const label = entry.active ? tr('停止扩展屏') : extendScreenLabel(entry.status, entry.role === 'viewer' ? viewer : undefined);
-    const disabled = !entry.active && (paused || entry.status !== 'supported');
-    const detail = !disabled && !entry.active
-        ? entry.role === 'viewer' ? tr('在本机显示这台 Mac 的扩展桌面，键鼠操作会回传到该桌面。')
-        : tr('当前只有 Mac 能提供扩展桌面。拖入的窗口会显示在「{0}」上。', viewer)
+function ExtendScreenButton({ entry, name, tabbable }: { entry: ExtendScreenEntry; name: string; tabbable: boolean }) {
+    const directions = offeredDirections(entry.status);
+    if (!entry.active && !directions.length) return null;
+    const choose = !entry.active && directions.length > 1;
+    const first = directions[0];
+    const label = entry.active ? tr('停止扩展屏') : choose ? tr('选择与「{0}」的扩展屏方向', name) : extendScreenLabel(first, name);
+    const detail = !entry.active && !choose && entry.status
+        ? displayIssue(entry.status[first], name) ?? (first === 'show' ? tr('键鼠操作会回传到「{0}」的扩展桌面。', name)
+            : tr('将窗口拖到扩展屏，即可在「{0}」上使用。', name))
         : undefined;
-    return <Tooltip interactive={false} content={detail ? <>{label}<br/>{detail}</> : label}>
-      <button type="button" className="dev__extend ok-focusable" aria-label={label} aria-pressed={entry.active}
-        aria-description={detail}
-        aria-disabled={disabled || undefined} data-active={entry.active || undefined} tabIndex={tabbable ? undefined : -1}
-        onClick={() => { if (disabled) return; if (entry.active) entry.onStop(); else entry.onStart(); }}>
-        <svg viewBox="0 0 16 16" aria-hidden><rect x="1.5" y="3" width="9" height="7" rx="1"/><path d="M4 13h4M6 10v3"/><path d="M12.5 5.5v5M10 8h5"/></svg>
-      </button>
-    </Tooltip>;
+    const button = <button type="button" className="dev__extend ok-focusable" aria-label={label}
+      aria-pressed={choose ? undefined : entry.active} aria-description={detail} title={choose ? label : undefined}
+      data-active={entry.active || undefined} tabIndex={tabbable ? undefined : -1}
+      onClick={choose ? undefined : entry.active ? entry.onStop : () => entry.onStart(first)}>
+      <svg viewBox="0 0 16 16" aria-hidden><rect x="1.5" y="3" width="9" height="7" rx="1"/><path d="M4 13h4M6 10v3"/><path d={entry.active ? 'M10 8h5' : 'M12.5 5.5v5M10 8h5'}/></svg>
+    </button>;
+    if (choose) return <DropdownMenu placement="bottom-start" matchTriggerWidth={false} trigger={button}>
+      {directions.map(direction => <MenuItem key={direction} onSelect={() => entry.onStart(direction)}>
+        {extendScreenLabel(direction, name)}
+      </MenuItem>)}
+    </DropdownMenu>;
+    return <Tooltip interactive={false} content={detail ? <>{label}<br/>{detail}</> : label}>{button}</Tooltip>;
 }
 function AccessibilityIndicator({ local, onGrant, tabbable }: { local: boolean; onGrant?: () => void; tabbable: boolean }) {
     const glyph = <svg viewBox="0 0 16 16" aria-hidden><circle cx="8" cy="8" r="5.5"/><path d="m4.1 4.1 7.8 7.8"/></svg>;
@@ -314,12 +319,11 @@ export interface DeviceListProps {
     onGrantAccessibility?: () => void;
     onGrantPermission?: (id: string, kind: DevicePermission) => void;
     growIds?: ReadonlySet<string>;
-    /** Actions for online peers that can participate in this role. */
+    /** Direction choices come from the backend for each connected peer. */
     extendScreen?: {
-        role?: 'source' | 'viewer';
-        status: ReadonlyMap<string, ExtendScreenStatus>;
+        status: ReadonlyMap<string, DisplayDirections>;
         active: ReadonlySet<string>;
-        onStart: (id: string) => void;
+        onStart: (id: string, direction: DisplayDirection) => void;
         onStop: (id: string) => void;
     };
     /** Hidden screens per device id (a device whose sharing is off counts all of its screens). */
@@ -329,14 +333,14 @@ export interface DeviceListProps {
 }
 export function DeviceList({ devices, selectedId, onSelect, onToggle, onSpeaker, onMicrophone, onPause, onGrantAccessibility, onGrantPermission, growIds, extendScreen, hiddenScreens, collapsed, now = Date.now() }: DeviceListProps) {
     const exit = devices.find(d => d.group !== 'offline' && d.speaker.mode === 'exit');
-    // Offered on online peers that support it or are already extended; an older
-    // Meldow on Windows shows a disabled entry that says it must update.
     const extendEntry = (d: Device): ExtendScreenEntry | undefined => {
         if (!extendScreen || d.group !== 'online') return undefined;
-        const status = extendScreen.status.get(d.id);
-        const active = extendScreen.active.has(d.id);
-        if (!active && status !== 'supported' && !(status === 'unsupported' && d.os === (extendScreen.role === 'viewer' ? 'mac' : 'win'))) return undefined;
-        return { role: extendScreen.role, status, active, onStart: () => extendScreen.onStart(d.id), onStop: () => extendScreen.onStop(d.id) };
+        return {
+            status: extendScreen.status.get(d.id),
+            active: extendScreen.active.has(d.id),
+            onStart: direction => extendScreen.onStart(d.id, direction),
+            onStop: () => extendScreen.onStop(d.id),
+        };
     };
     return (<div className="devs" data-collapsed={collapsed ? '' : undefined} role="group" aria-label={tr('设备')}>
       {GROUPS.map((g) => {
@@ -408,7 +412,7 @@ export function DeviceItem({ d, now, selected, collapsed, exitName = null, onSel
                 : d.group !== 'offline' && (d.cursor === 'local' || d.cursor === 'locked') && <CursorMark locked={d.cursor === 'locked'} tooltip={!collapsed}/>}
       </span>
       <span className="dev__text">
-        <span className="dev__title"><span className="dev__name">{d.name}</span>{d.accessibilityMissing ? <AccessibilityIndicator local={d.group === 'self'} onGrant={onGrantAccessibility} tabbable={!collapsed}/> : hiddenScreens > 0 && <Tooltip interactive={false} content={tr('{0} 块屏幕已隐藏', hiddenScreens)}><span className="dev__hidden" role="img" aria-label={tr('{0} 块屏幕已隐藏', hiddenScreens)}><svg viewBox="0 0 16 16" aria-hidden><path d="M2 8s2.3-4.2 6-4.2S14 8 14 8s-2.3 4.2-6 4.2S2 8 2 8Z"/><circle cx="8" cy="8" r="1.8"/><path d="M3 3l10 10"/></svg></span></Tooltip>}{extend && <ExtendScreenButton entry={extend} viewer={d.name} paused={!!d.paused} tabbable={!collapsed}/>}</span>
+        <span className="dev__title"><span className="dev__name">{d.name}</span>{d.accessibilityMissing ? <AccessibilityIndicator local={d.group === 'self'} onGrant={onGrantAccessibility} tabbable={!collapsed}/> : hiddenScreens > 0 && <Tooltip interactive={false} content={tr('{0} 块屏幕已隐藏', hiddenScreens)}><span className="dev__hidden" role="img" aria-label={tr('{0} 块屏幕已隐藏', hiddenScreens)}><svg viewBox="0 0 16 16" aria-hidden><path d="M2 8s2.3-4.2 6-4.2S14 8 14 8s-2.3 4.2-6 4.2S2 8 2 8Z"/><circle cx="8" cy="8" r="1.8"/><path d="M3 3l10 10"/></svg></span></Tooltip>}{extend && <ExtendScreenButton entry={extend} name={d.name} tabbable={!collapsed}/>}</span>
         <MetaLine onGrantPermission={onGrantPermission} onSelect={selected ? () => {} : onSelect} onSpeaker={onSpeaker} onMicrophone={onMicrophone} d={d} now={now} onToggle={onToggle} interactive={!collapsed} tabbable exitName={exitName}/>
       </span>
       <Connection d={d}/>

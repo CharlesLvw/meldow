@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    /// Windows asks the paired Mac for a blank extended display. The source
+    /// The viewer requests a blank extended display. The source
     /// selects and owns the screen and decides whether access is permitted.
     RequestDisplay {
         id: String,
@@ -137,8 +137,13 @@ mod tests {
         let legacy = serde_json::to_value(action(None)).unwrap();
         assert!(legacy.get("source_display_key").is_none());
         assert_eq!(serde_json::from_value::<Action>(legacy).unwrap(), action(None));
-        let modern = action(Some("12345678-90aB-Cdef-0123-456789ABCDEF"));
-        assert_eq!(decode(encode(&modern).unwrap()).unwrap(), modern);
+        for key in [
+            "12345678-90aB-Cdef-0123-456789ABCDEF",
+            r"\\?\DISPLAY#TEST001#5&abc&0&UID7#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+        ] {
+            let modern = action(Some(key));
+            assert_eq!(decode(encode(&modern).unwrap()).unwrap(), modern);
+        }
         for invalid in [
             "",
             "42",
@@ -147,8 +152,16 @@ mod tests {
             "00000000-0000-0000-0000-000000000000",
             "12345678-90ab-cdef-0123-456789ABCDEG",
             "0123456789abcdef0123456789abcdef",
+            r"\\.\DISPLAY1",
+            r"\\?\DISPLAY#",
+            r"\\?\ROOT#DISPLAY#0001",
+            "\\\\?\\DISPLAY#TEST001\0",
         ] {
-            assert!(encode(&action(Some(invalid))).is_err());
+            let malformed = action(Some(invalid));
+            assert!(encode(&malformed).is_err());
+            let payload = serde_json::to_vec(&malformed).unwrap();
+            let record = dto::WindowShareRecord::from_raw([(1, RawValue::Bytes(payload))].into()).unwrap();
+            assert!(decode(Message::WindowShareRecord(record)).is_err());
         }
     }
 

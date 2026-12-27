@@ -1,13 +1,14 @@
-//! Windows may initiate a session, but only the Mac creates a display, starts
-//! capture and authorizes the return input path. Requests carry no screen ID.
+//! A viewer can ask for a display. Only the source chooses the display,
+//! starts capture and authorizes return input. Requests carry no screen ID.
 use super::*;
 
 pub(super) const UNSUPPORTED: &str =
-    "display_request_unsupported: select a connected Mac that supports display requests";
+    "display_request_unsupported: select a connected computer that supports display requests";
 pub(super) const BUSY: &str = "display_request_busy: another display session is already active";
-pub(super) const DENIED: &str = "display_request_denied: allow this viewer in the Mac's display sharing settings";
-pub(super) const REVOKED: &str = "display_request_revoked: the Mac stopped sharing with this viewer";
-pub(super) const PAUSED: &str = "display_source_paused: resume screen sharing on the Mac";
+pub(super) const DENIED: &str =
+    "display_request_denied: allow this viewer in the source computer's display sharing settings";
+pub(super) const REVOKED: &str = "display_request_revoked: the source stopped sharing with this viewer";
+pub(super) const PAUSED: &str = "display_source_paused: resume screen sharing on the source computer";
 pub(super) const INTERRUPTED: &str = "display_request_interrupted: the direct connection was interrupted";
 pub(super) const TIMEOUT: &str = "display_request_timeout: the display did not connect in time";
 const RECORDING: &str = "screen_recording_permission_required: allow Meldow to record the screen on the Mac";
@@ -98,13 +99,17 @@ fn source_error(
 }
 
 impl Handle {
-    /// Only direct, negotiated Mac sources appear on a Windows viewer.
+    /// Only direct, negotiated sources can be asked for a display.
     pub fn display_sources(&self) -> Vec<DeviceId> {
-        lock(&self.sources).clone()
+        lock(&self.directions)
+            .iter()
+            .filter(|row| row.show == DisplayAvailability::Available)
+            .map(|row| row.peer.0)
+            .collect()
     }
 
     pub fn request_display(&self, peer: DeviceId) -> ApiResult<WindowSession> {
-        if !cfg!(windows) || !self.display_sources().contains(&peer) {
+        if !self.display_sources().contains(&peer) {
             return Err(ApiError::Unsupported {
                 message: UNSUPPORTED.into(),
             });
@@ -179,7 +184,7 @@ impl Owner {
         {
             return;
         }
-        let reason = if !cfg!(target_os = "macos") || !self.streams.display_request(peer) {
+        let reason = if !self.streams.can_give(peer) || !self.streams.display_request(peer) {
             UNSUPPORTED
         } else if self.retired.contains(&id) {
             INTERRUPTED
@@ -288,8 +293,7 @@ mod tests {
         let handle = Handle {
             tx,
             snapshot: Default::default(),
-            peers: Default::default(),
-            sources: Default::default(),
+            directions: Default::default(),
             input: Default::default(),
             surface_generation: Default::default(),
             surface_gate: Default::default(),

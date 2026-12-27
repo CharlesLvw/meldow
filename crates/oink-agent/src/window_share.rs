@@ -1,7 +1,6 @@
 //! One owner for capture, paired signaling, viewer state and terminal input.
-//! A Mac source shares one extended display per device: it starts empty, any
+//! A source shares one extended display per device: it starts empty, any
 //! number of windows move on and off it, and only stopping the share ends it.
-//! A viewer also shows a single window from a Mac running the first release.
 //! The first release permits one share per device; identities remain session scoped.
 mod layout_restore;
 mod placement;
@@ -10,7 +9,7 @@ mod screen;
 mod snapshot;
 pub(crate) mod wire;
 use crate::{
-    api::{ApiError, ApiEvent, ApiResult},
+    api::{ApiError, ApiEvent, ApiResult, DisplayAvailability, DisplayDirections},
     node::{Node, lock},
     streams::{StreamModule, window_share::WindowStreams},
     threads::input::InputCommand,
@@ -99,18 +98,19 @@ fn state_error(message: impl Into<String>) -> ApiError {
         message: message.into(),
     }
 }
+const UNSUPPORTED: &str =
+    "extended_display_unsupported: update Meldow on the paired device to use this display direction";
+
 fn unsupported() -> ApiError {
     ApiError::Unsupported {
-        message:
-            "extended_display_unsupported: the paired device must update Meldow to show this Mac's extended display"
-                .into(),
+        message: UNSUPPORTED.into(),
     }
 }
 
 /// Describes the extended display in the offer's window slot: a viewer of the
 /// first release never receives it, as those peers lack the display capability.
 fn display_window(peer: DeviceId, name: &str, rect: WindowRect) -> WindowInfo {
-    let mut app_name = if name.trim().is_empty() { "Mac" } else { name }.to_string();
+    let mut app_name = if name.trim().is_empty() { "Meldow" } else { name }.to_string();
     while app_name.len() > 1024 {
         app_name.pop();
     }
@@ -201,8 +201,7 @@ enum Command {
 pub(crate) struct Handle {
     tx: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
-    peers: Arc<Mutex<Vec<DeviceId>>>,
-    sources: Arc<Mutex<Vec<DeviceId>>>,
+    directions: Arc<Mutex<Vec<DisplayDirections>>>,
     input: std::sync::Weak<crate::threads::input::InputThread>,
     surface_generation: Arc<std::sync::atomic::AtomicU64>,
     surface_gate: Arc<Mutex<()>>,
@@ -223,9 +222,16 @@ impl Handle {
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|_| unavailable("Window sharing timed out"))?
     }
-    /// Peers that can show this Mac's extended display.
+    pub fn display_directions(&self) -> Vec<DisplayDirections> {
+        lock(&self.directions).clone()
+    }
+    /// Keep the original local API for clients asking about just one role.
     pub fn display_peers(&self) -> Vec<DeviceId> {
-        lock(&self.peers).clone()
+        lock(&self.directions)
+            .iter()
+            .filter(|row| row.give == DisplayAvailability::Available)
+            .map(|row| row.peer.0)
+            .collect()
     }
     /// Opens an empty extended display shown on `peer`.
     pub fn start(&self, peer: DeviceId) -> ApiResult<WindowSession> {
@@ -509,6 +515,22 @@ struct Owner {
     update_wake: Arc<tokio::sync::Notify>,
     resize_deadline: Option<tokio::time::Instant>,
 }
+/// An offer must pass this check before it can replace a pending request or
+/// create a viewer. Ignore the busy condition only for the exact live session.
+fn offer_rejection(current: Option<&Session>, peer: DeviceId, id: &str, supported: bool) -> Option<Action> {
+    let reason = if !supported {
+        UNSUPPORTED
+    } else if current.is_some_and(|s| s.view.id != id || s.view.peer != peer) {
+        "Another share is already open"
+    } else {
+        return None;
+    };
+    Some(Action::Close {
+        id: id.into(),
+        reason: Some(reason.into()),
+    })
+}
+
 impl Owner {
     async fn post_viewer_input(&mut self, peer: DeviceId, input: WindowInput) {
         if self.streams.send(peer, &Action::Input { input }).is_err() {
@@ -594,18 +616,13 @@ impl Owner {
         }
     }
     async fn begin(&mut self, peer: DeviceId, request_id: Option<String>) -> ApiResult<WindowSession> {
-        if !cfg!(target_os = "macos") {
-            return Err(ApiError::Unsupported {
-                message: "Extended displays require macOS".into(),
-            });
-        }
         if request::source_paused(&self.node) {
             return Err(state_error(request::PAUSED));
         }
         if self.session.is_some() {
             return Err(state_error("Stop the active extended display first"));
         }
-        if !self.streams.extends(peer) {
+        if !self.streams.can_give(peer) {
             return Err(unsupported());
         }
         let media_peer_address = self
@@ -982,6 +999,17 @@ impl Owner {
             if self.retired.contains(&id) {
                 return;
             }
+            if let Some(reply) = offer_rejection(self.session.as_ref(), peer, &id, self.streams.can_show(peer)) {
+                let _ = self.streams.send(peer, &reply);
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.pending_offer() && s.view.id == id && s.view.peer == peer)
+                {
+                    self.close(Some(UNSUPPORTED.into()), false).await;
+                }
+                return;
+            }
             if self
                 .session
                 .as_ref()
@@ -996,16 +1024,6 @@ impl Owner {
                 }
                 return;
             }
-            if self.session.is_some() {
-                let _ = self.streams.send(
-                    peer,
-                    &Action::Close {
-                        id,
-                        reason: Some("Another share is already open".into()),
-                    },
-                );
-                return;
-            }
             let view = WindowSession {
                 id,
                 peer,
@@ -1015,7 +1033,7 @@ impl Owner {
                 state: WindowState::Connecting,
                 offer_sdp: Some(sdp),
                 error: None,
-                display: self.streams.extends(peer),
+                display: true,
                 source_display_key: None,
             };
             self.session = Some(Session::new(view, false));
@@ -1427,10 +1445,14 @@ impl Owner {
     }
 }
 
-pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle, tokio::task::JoinHandle<()>)> {
+pub(crate) fn start(
+    node: Node,
+    mut port: ModulePort,
+    local_os: crate::api::Os,
+) -> anyhow::Result<(Handle, tokio::task::JoinHandle<()>)> {
     let group = node.link_config()?;
     let input = node.input_thread()?;
-    let streams = WindowStreams::new(node.links()?, group.clone());
+    let streams = WindowStreams::new(node.links()?, group.clone(), local_os);
     let wake = streams.wake();
     let (tx, mut commands) = mpsc::channel(64);
     let (out, mut inputs) = mpsc::channel(256);
@@ -1439,8 +1461,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
     let handle = Handle {
         tx,
         snapshot: Default::default(),
-        peers: Default::default(),
-        sources: Default::default(),
+        directions: Default::default(),
         input: Arc::downgrade(&input),
         surface_generation: Default::default(),
         surface_gate: Default::default(),
@@ -1513,8 +1534,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             } else {
                 owner.streams.pause_changed(false);
             }
-            *lock(&owner.handle.peers) = owner.streams.display_peers();
-            *lock(&owner.handle.sources) = owner.streams.display_sources();
+            *lock(&owner.handle.directions) = owner.streams.display_directions();
             for peer in owner.streams.take_closed() {
                 if owner.session.as_ref().is_some_and(|s| s.view.peer == peer) {
                     owner.close(Some(request::INTERRUPTED.into()), false).await;
@@ -1556,8 +1576,7 @@ pub(crate) fn start(node: Node, mut port: ModulePort) -> anyhow::Result<(Handle,
             }
         }
         owner.close(None, true).await;
-        lock(&owner.handle.peers).clear();
-        lock(&owner.handle.sources).clear();
+        lock(&owner.handle.directions).clear();
     });
     Ok((handle, task))
 }
@@ -1646,6 +1665,30 @@ fn drag_blocks_input(dnd_active: bool, event: &WindowInputEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_unsupported_offer_closes_only_the_proposed_session_before_creating_a_viewer() {
+        let (view, _) = fixture();
+        let peer = view.peer;
+        let id = view.id.clone();
+        let rejected = Action::Close {
+            id: id.clone(),
+            reason: Some(UNSUPPORTED.into()),
+        };
+        assert_eq!(offer_rejection(None, peer, &id, false), Some(rejected.clone()));
+        let current = Session::new(view, false);
+        assert_eq!(offer_rejection(Some(&current), peer, &id, false), Some(rejected));
+        assert_eq!(offer_rejection(Some(&current), peer, &id, true), None);
+        assert_eq!(offer_rejection(None, peer, &id, true), None);
+        let other = "b".repeat(32);
+        assert_eq!(
+            offer_rejection(Some(&current), peer, &other, true),
+            Some(Action::Close {
+                id: other,
+                reason: Some("Another share is already open".into())
+            })
+        );
+    }
+
     fn fixture() -> (WindowSession, WindowInput) {
         let id = "0123456789abcdef0123456789abcdef".to_string();
         let rect = WindowRect {
@@ -2009,7 +2052,7 @@ mod tests {
         assert!(window.valid());
         assert_eq!(window.app_name, "Studio Mac");
         assert_eq!(window.id, screen::display_serial(peer));
-        assert_eq!(display_window(peer, " ", rect).app_name, "Mac");
+        assert_eq!(display_window(peer, " ", rect).app_name, "Meldow");
         let long = display_window(peer, &"名".repeat(400), rect);
         assert!(long.valid() && long.app_name.len() <= 1024);
     }

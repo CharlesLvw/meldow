@@ -22,9 +22,9 @@ export interface WindowSession {
   state: 'connecting' | 'ready' | 'closed' | 'failed';
   offer_sdp: string | null;
   error: string | null;
-  /** The source Mac's whole extended display; false for one window from an older Mac. */
+  /** True for a whole extended display, false for a legacy window share. */
   display: boolean;
-  /** System display UUID on the desktop source, valid for this live session only. */
+  /** Native display key on the desktop source, valid for this live session only. */
   source_display_key?: string | null;
 }
 export interface ViewerBounds {
@@ -33,7 +33,7 @@ export interface ViewerBounds {
   viewport_height: number;
   geometry_revision: number;
   media_ready: boolean;
-  /** The whole picture area in CSS pixels; the Mac's extended display follows it. */
+  /** The whole picture area in CSS pixels; the source uses it to choose a display mode. */
   stage_width: number;
   stage_height: number;
   /** Bottom controls covering the stage in full screen, in CSS pixels. */

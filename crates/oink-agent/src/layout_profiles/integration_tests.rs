@@ -109,8 +109,13 @@ impl DisplayBackend for Displays {
     }
 }
 async fn start(dir: &std::path::Path, displays: Arc<Displays>) -> Node {
+    start_on(dir, displays, std::env::consts::OS).await
+}
+async fn start_on(dir: &std::path::Path, displays: Arc<Displays>, os: &str) -> Node {
+    let mut net = oink_test_support::network_config(dir.into(), "profiles-fixture", 0);
+    net.os = os.into();
     let node = Node::start(NodeOptions {
-        net: oink_test_support::network_config(dir.into(), "profiles-fixture", 0),
+        net,
         input: Arc::new(oink_test_support::input::FakeInput::new()),
         displays: displays.displays().unwrap(),
         display_backend: Some(displays),

@@ -23,7 +23,7 @@ const PERMS: Array<{ id: PermissionId; label: MessageKey; desc: MessageKey }> = 
   { id: 'network', label: '本地网络', desc: '用于发现和连接局域网设备' },
   { id: 'audio', label: '系统音频录制', desc: '将这台 Mac 的系统声音转发到音频出口' },
   { id: 'accessibility', label: '键鼠控制', desc: '在这台 Mac 和组内设备之间共用键鼠' },
-  { id: 'screen', label: '屏幕录制', desc: '将这台 Mac 的桌面扩展到 Windows 电脑' },
+  { id: 'screen', label: '屏幕录制', desc: '将这台 Mac 的桌面扩展到另一台电脑' },
   { id: 'files', label: '文件提供服务', desc: '接收从组内设备粘贴或拖入的文件' },
 ];
 const ORDER = PERMS.map(p => p.id);

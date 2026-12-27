@@ -242,7 +242,8 @@ impl Node {
             tasks.push(crate::layout_profiles::sync::start(self.clone(), profiles_port));
         }
         if let Some(port) = window_share_port {
-            let (handle, task) = crate::window_share::start(self.clone(), port)?;
+            let (handle, task) =
+                crate::window_share::start(self.clone(), port, crate::agent_api::parse_os(&self.inner.network.os))?;
             self.inner
                 .window_share
                 .set(handle)
@@ -367,6 +368,8 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::DISPLAY_CAPABILITY,
             oink_foundation::window_share::FLEXIBLE_VIDEO_CAPABILITY,
             oink_foundation::window_share::REFRESH_CAPABILITY,
+            oink_foundation::window_share::MAC_VIEWER_CAPABILITY,
+            oink_foundation::window_share::WINDOWS_SOURCE_CAPABILITY,
             oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
             oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
             "oink.wallpaper/1",
@@ -423,6 +426,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 oink_foundation::window_share::DISPLAY_CAPABILITY,
                 oink_foundation::window_share::FLEXIBLE_VIDEO_CAPABILITY,
                 oink_foundation::window_share::REFRESH_CAPABILITY,
+                oink_foundation::window_share::MAC_VIEWER_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
                 "oink.wallpaper/1",
@@ -441,4 +445,23 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
     profile.formats = oink_clipboard::negotiation::formats();
     profile.audio = oink_audio::negotiation::audio();
     profile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oink_foundation::window_share::{MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY};
+
+    #[test]
+    fn display_directions_are_optional_and_require_companions() {
+        let user = application_profile();
+        let prelogin = offer_profile(Profile::Prelogin.components());
+        assert!(user.capabilities.iter().any(|id| id == MAC_VIEWER_CAPABILITY));
+        assert!(!user.capabilities.iter().any(|id| id == WINDOWS_SOURCE_CAPABILITY));
+        for capability in [MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY] {
+            assert!(oink_protocol::v1::registry::CAPABILITIES.contains(&capability));
+            assert!(!oink_protocol::v1::registry::BASELINE.contains(&capability));
+            assert!(!prelogin.capabilities.iter().any(|id| id == capability));
+        }
+    }
 }

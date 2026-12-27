@@ -2,9 +2,10 @@
 //! Display names, addresses and reconnecting transport links are never credentials.
 use super::{invalid, parse_os, unavailable};
 use crate::{
-    api::{ApiResult, DeviceKey, DisplayAccess, Os},
+    api::{ApiResult, DeviceKey, DisplayAccess},
     config_module::{MemberInfo, MemberTable},
     node::{Node, lock},
+    streams::window_share::direction_offered,
 };
 use oink_foundation::{DeviceId, GroupId};
 
@@ -25,7 +26,7 @@ fn rows(group: GroupId, local: DeviceId, table: &MemberTable, saved: &[String]) 
     table
         .members
         .iter()
-        .filter(|m| !m.is_self && m.device != local && parse_os(&m.os) == Os::Windows)
+        .filter(|m| !m.is_self && m.device != local && direction_offered(parse_os(&source.os), parse_os(&m.os)))
         .map(|viewer| {
             let scope = scope(group, source, viewer);
             DisplayAccess {
@@ -53,9 +54,6 @@ fn edit(entries: &mut [DisplayAccess], peer: DeviceKey, expected: &str, allowed:
 
 impl Node {
     pub(super) fn display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
-        if !cfg!(target_os = "macos") {
-            return Ok(vec![]);
-        }
         let config = self.link_config()?;
         let table = config.members();
         let state = config.applied();
@@ -88,7 +86,7 @@ impl Node {
     /// The stream owner also requires a live authenticated direct connection
     /// and the negotiated source/viewer capability before and during capture.
     pub(crate) fn allows_display_request(&self, peer: DeviceId) -> bool {
-        if !cfg!(target_os = "macos") || peer == self.id() {
+        if peer == self.id() {
             return false;
         }
         let Ok(config) = self.link_config() else { return false };
@@ -100,11 +98,9 @@ impl Node {
         let Some(source) = table.members.iter().find(|m| m.is_self && m.device == self.id()) else {
             return false;
         };
-        let Some(viewer) = table
-            .members
-            .iter()
-            .find(|m| m.device == peer && !m.is_self && m.online && parse_os(&m.os) == Os::Windows)
-        else {
+        let Some(viewer) = table.members.iter().find(|m| {
+            m.device == peer && !m.is_self && m.online && direction_offered(parse_os(&source.os), parse_os(&m.os))
+        }) else {
             return false;
         };
         let key = scope(state.group, source, viewer);
