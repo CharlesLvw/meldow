@@ -1,7 +1,7 @@
 //! Shows an extended display without the page's video element: frames go from
 //! the network receiver straight to the GPU decoder and a picture window on
-//! top of the page. Nothing buffers them on the way. Windows only; elsewhere,
-//! and whenever this cannot start, the page's own WebRTC receiver shows the stream.
+//! top of the page. If native presentation cannot start, the page's own WebRTC
+//! receiver shows the stream.
 
 use oink_foundation::window_share::WindowGeometry;
 use oink_present::{CursorBitmap, CursorOverlay, Event, Frame, Presenter, Rect, Stats, Window};
@@ -23,7 +23,7 @@ static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// Whether a new session may try native presentation.
 /// `MELDOW_VIEWER_NATIVE=0` keeps every session on the page's receiver.
 pub(crate) fn allowed() -> bool {
-    cfg!(windows)
+    cfg!(any(target_os = "macos", windows))
         && !UNAVAILABLE.load(Ordering::Relaxed)
         && std::env::var_os("MELDOW_VIEWER_NATIVE").is_none_or(|value| value != "0")
 }

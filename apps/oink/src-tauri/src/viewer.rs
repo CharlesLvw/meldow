@@ -1,4 +1,7 @@
 //! A native viewer owns exactly one remote session and a narrow IPC surface.
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
 use crate::native_viewer::{self, NativeViewer};
 use oink_agent::api::{AgentApi, ApiError};
 use oink_foundation::window_share::{
@@ -40,7 +43,6 @@ struct Entry {
     /// A native start is in flight; a second attach must not start another.
     native_starting: bool,
     /// Dropping the sender stops edge detection on exit or window destruction.
-    #[cfg(windows)]
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -239,7 +241,6 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     display_watch: None,
                     native: None,
                     native_starting: false,
-                    #[cfg(windows)]
                     toolbar_watch: None,
                 },
             );
@@ -296,14 +297,13 @@ pub(crate) async fn viewer_attach(
 fn native_parent(window: &WebviewWindow) -> Option<isize> {
     window.hwnd().ok().map(|hwnd| hwnd.0 as isize)
 }
-#[cfg(not(windows))]
-fn native_parent(_: &WebviewWindow) -> Option<isize> {
-    None
+#[cfg(target_os = "macos")]
+fn native_parent(window: &WebviewWindow) -> Option<isize> {
+    window.ns_window().ok().map(|parent| parent as isize)
 }
 
 /// EnumDisplaySettings uses 0/1 for a driver default. Leave the rate
 /// unspecified in that case and cap faster panels at the wire limit.
-#[cfg(any(windows, test))]
 fn monitor_hz(frequency: u32) -> u32 {
     if frequency < 30 {
         0
@@ -480,13 +480,16 @@ async fn start_native(
     current: &WindowSession,
 ) -> anyhow::Result<NativeViewer> {
     use anyhow::Context;
-    let parent = native_parent(window).context("the viewer has no native window")?;
+    let window = window.clone();
     let offer = current.offer_sdp.as_deref().context("the session has no offer")?;
     // The picture window belongs to the viewer window's thread; everything
     // after it must run elsewhere so that thread keeps answering messages.
     let (created, picture) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let _ = created.send(oink_present::Window::create(parent));
+        let picture = native_parent(&window)
+            .context("the viewer has no native window")
+            .and_then(oink_present::Window::create);
+        let _ = created.send(picture);
     })?;
     let picture = picture.await.context("the viewer window closed")??;
     let (native, answer) = NativeViewer::start(app, label, picture, current.geometry, offer).await?;
@@ -803,6 +806,24 @@ fn screen_rect(bounds: ContentBounds, origin: (f64, f64), size: (f64, f64)) -> O
     rect.valid().then_some(rect)
 }
 
+/// The renderer and the toolbar clip both use physical client pixels. Only
+/// input routing uses desktop points on macOS.
+fn presentation_bounds(bounds: ContentBounds, client: (u32, u32)) -> Option<(oink_present::Rect, Option<i32>)> {
+    let size = (f64::from(client.0), f64::from(client.1));
+    let rect = screen_rect(bounds, (0., 0.), size)?;
+    let toolbar = (bounds.overlay_height > 0.)
+        .then(|| (size.1 * (1. - bounds.overlay_height / bounds.viewport_height)).round() as i32);
+    Some((
+        oink_present::Rect {
+            x: rect.x.round() as i32,
+            y: rect.y.round() as i32,
+            width: rect.width.round() as i32,
+            height: rect.height.round() as i32,
+        },
+        toolbar,
+    ))
+}
+
 /// Called on the native event loop: browser geometry is never trusted as a screen coordinate.
 pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     let Some(window) = app.get_webview_window(label) else {
@@ -811,13 +832,11 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     let visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
     let scale = window.scale_factor().unwrap_or(1.0);
     let focused = visible && window.is_focused().unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    let measured_hz = macos::display_hz(&window);
     let client = window.inner_size().ok();
     let native_geometry = window.inner_position().ok().zip(client).map(|(position, size)| {
-        let scale = if cfg!(target_os = "macos") {
-            window.scale_factor().unwrap_or(1.0)
-        } else {
-            1.0
-        };
+        let scale = if cfg!(target_os = "macos") { scale } else { 1.0 };
         (
             (position.x as f64 / scale, position.y as f64 / scale),
             (size.width as f64 / scale, size.height as f64 / scale),
@@ -829,6 +848,13 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         let Some(entry) = entries.get_mut(label) else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if let Some(hz) = measured_hz
+            && hz != entry.refresh_hz
+        {
+            entry.refresh_hz = hz;
+            tracing::info!(view = %label, refresh_hz = hz, "viewer monitor refresh changed");
+        }
         let Some(bounds) = entry.bounds else {
             return;
         };
@@ -844,20 +870,11 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             let shown = visible
                 && !entry.closing
                 && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready);
-            native.place(
-                native_geometry
-                    .and_then(|(_, size)| screen_rect(bounds, (0., 0.), size))
-                    .map(|rect| oink_present::Rect {
-                        x: rect.x.round() as i32,
-                        y: rect.y.round() as i32,
-                        width: rect.width.round() as i32,
-                        height: rect.height.round() as i32,
-                    }),
-                shown,
-                client.filter(|_| bounds.overlay_height > 0.).map(|size| {
-                    (f64::from(size.height) * (1. - bounds.overlay_height / bounds.viewport_height)).round() as i32
-                }),
-            );
+            let placement = native_geometry
+                .and(client)
+                .and_then(|size| presentation_bounds(bounds, (size.width, size.height)));
+            let (area, toolbar_top) = placement.unzip();
+            native.place(area, shown, toolbar_top.flatten());
         }
         let ready = measured.is_some()
             && !entry.closing
@@ -1258,6 +1275,28 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn retina_scales_picture_and_toolbar_together_while_input_stays_in_points() {
+        let area = ContentBounds {
+            overlay_height: 44.,
+            ..bounds()
+        };
+        let (video, toolbar) = presentation_bounds(area, (1280, 960)).unwrap();
+        assert_eq!(
+            video,
+            oink_present::Rect {
+                x: 40,
+                y: 100,
+                width: 1200,
+                height: 800
+            }
+        );
+        assert_eq!(toolbar, Some(872));
+        let input = screen_rect(area, (-640., 0.), (640., 480.)).unwrap();
+        assert_eq!((input.x, input.y, input.width, input.height), (-620., 50., 600., 400.));
+        assert_eq!(presentation_bounds(bounds(), (1280, 960)), Some((video, None)));
+        assert_eq!(presentation_bounds(area, (0, 0)), None);
     }
     #[test]
     fn dpi_and_negative_monitor_origin_apply_to_content_only() {
