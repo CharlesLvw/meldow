@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { OinkProvider } from 'oink-ui';
+import type { DisplayAvailability } from '../window-share/extendScreen';
 import { setLanguage } from '../i18n';
 import { DeviceItem, DeviceList } from './DeviceList';
 import { SideContextMenu } from './DeviceMenu';
@@ -179,40 +180,47 @@ describe('hidden screens mark', () => {
 
 describe('extended display entry', () => {
   const online: Device = { ...device, unknown: false, group: 'online', screen: 'shared' };
-  const list = (d: Device, status: 'supported' | 'unsupported' | 'checking', active = false) => {
+  const available = { state: 'available' } as const;
+  const hidden = { state: 'not_offered' } as const;
+  const list = (d: Device, give: DisplayAvailability, show: DisplayAvailability, active = false) => {
     const onStart = vi.fn(), onStop = vi.fn();
+    const status = new Map([[d.id, { peer: d.id, give, show }]]);
     render(<OinkProvider><DeviceList devices={[d]} selectedId={null} onSelect={() => {}} collapsed={false} now={0}
-      extendScreen={{ status: new Map([[d.id, status]]), active: new Set(active ? [d.id] : []), onStart, onStop }}/></OinkProvider>);
+      extendScreen={{ status, active: new Set(active ? [d.id] : []), onStart, onStop }}/></OinkProvider>);
     return { onStart, onStop };
   };
-  it('opens and stops the extended display from the device card without a menu', () => {
-    const { onStart } = list(online, 'supported');
-    fireEvent.click(screen.getByRole('button', { name: 'Open extended display' }));
-    expect(onStart).toHaveBeenCalledExactlyOnceWith('remote');
+  it('opens and stops an extended display directly for a single direction', () => {
+    const { onStart } = list(online, available, hidden);
+    fireEvent.click(screen.getByRole('button', { name: 'Extend this desktop to Remote' }));
+    expect(onStart).toHaveBeenCalledExactlyOnceWith('remote', 'give');
     cleanup();
-    const { onStop } = list(online, 'supported', true);
+    const { onStop } = list(online, hidden, hidden, true);
     fireEvent.click(screen.getByRole('button', { name: 'Stop extended display' }));
     expect(onStop).toHaveBeenCalledExactlyOnceWith('remote');
   });
-  it.each(['en','zh-Hans'])('names the viewing device and current Mac requirement in %s', language => {
+  it.each(['en','zh-Hans'])('names the viewing device without assuming a sender OS in %s', language => {
     setLanguage(language);
-    list({ ...online, name: 'Studio {1}' }, 'supported');
+    list({ ...online, name: 'Studio {1}' }, available, hidden);
     const description = document.querySelector('.dev__extend')?.getAttribute('aria-description');
     expect(description).toContain('Studio {1}');
-    expect(description).toContain('Mac');
+    expect(description).not.toContain('Mac');
   });
-  it('tells an older Meldow on Windows to update and offers nothing to other unsupported peers', () => {
-    const { onStart } = list(online, 'unsupported');
-    const button = screen.getByRole('button', { name: 'Open extended display (update Meldow on the viewing device)' });
-    expect(button.getAttribute('aria-disabled')).toBe('true');
+  it('keeps the update action clickable and hides excluded directions', () => {
+    const { onStart } = list(online, { state: 'action_required', reason: 'update_required' }, hidden);
+    const button = screen.getByRole('button', { name: 'Extend this desktop to Remote' });
+    expect(button.getAttribute('aria-description')).toContain('Update Meldow on Remote');
     fireEvent.click(button);
-    expect(onStart).not.toHaveBeenCalled();
+    expect(onStart).toHaveBeenCalledExactlyOnceWith('remote', 'give');
     cleanup();
-    list({ ...online, os: 'mac' }, 'unsupported');
-    expect(screen.queryByRole('button', { name: /extended display/ })).toBeNull();
-    cleanup();
-    list(online, 'checking');
-    expect(screen.queryByRole('button', { name: /extended display/ })).toBeNull();
+    list(online, hidden, hidden);
+    expect(document.querySelector('.dev__extend')).toBeNull();
+  });
+  it('lets a single card choose between sending and receiving', async () => {
+    const { onStart } = list(online, available, available);
+    fireEvent.click(screen.getByRole('button', { name: 'Choose the display direction for Remote' }));
+    expect(await screen.findByRole('menuitem', { name: 'Extend this desktop to Remote' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Show Remote’s extended desktop here' }));
+    expect(onStart).toHaveBeenCalledExactlyOnceWith('remote', 'show');
   });
 });
 

@@ -1,5 +1,6 @@
 import { call } from '../api/client';
 import { transport } from '../api/transport';
+import type { DisplayDirections } from './extendScreen';
 import type { PresentedRate } from './presented';
 import type { NativeStatus, ViewerBounds, WindowSession } from './types';
 
@@ -9,9 +10,7 @@ export const windowShare = {
   access: () => call<DisplayAccess[]>('window_display_access'),
   setAccess: (peer: string, scope: string, allowed: boolean) =>
     call<DisplayAccess[]>('set_window_display_access', { peer, scope, allowed }),
-  /** Paired devices that can show this Mac's extended display. */
-  peers: () => call<string[]>('window_share_peers'),
-  sources: () => call<string[]>('window_share_sources'),
+  directions: () => call<DisplayDirections[]>('window_share_directions'),
   request: (peer: string) => call<WindowSession>('window_share_request', { peer }),
   /** Opens an empty extended display shown on `peer`. */
   start: (peer: string) => call<WindowSession>('window_share_start', { peer }),

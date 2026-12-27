@@ -5,18 +5,12 @@ import { agent } from '../api/store';
 import type { PermissionItem } from '../api/types';
 import type { Device } from '../devices/types';
 import { problemText, tr } from '../i18n';
+import { displayDriverDescription, driverChange } from '../settings/DisplayDriver';
 import { windowShare, type DisplayAccess } from './api';
+import type { DisplayDriverPrompt } from './DisplaySourceSetup';
 import { needsScreenRecording, shareErrorText } from './errors';
-import type { ExtendScreenStatus } from './extendScreen';
+import { displayIssue, type DisplayDirection, type DisplayDirections } from './extendScreen';
 import type { WindowSession } from './types';
-
-// Choose the direction by platform at the boundary. The rest of the workspace
-// follows source/viewer roles and the actual session supplied by the backend.
-export function displayRole(local: 'mac' | 'win', peer: Device['os']) {
-  if (local === 'mac' && peer === 'win') return 'source';
-  if (local === 'win' && peer === 'mac') return 'viewer';
-  return null;
-}
 
 function describe(error: unknown) {
   if (error instanceof ApiFailure && error.detail) return shareErrorText(error.detail);
@@ -74,21 +68,20 @@ function isLive(session: WindowSession) {
 export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', devices: readonly Device[],
   permissions: readonly PermissionItem[] = []) {
   const [live, setLive] = useState<ReadonlyMap<string, WindowSession>>(new Map());
-  const [status, setStatus] = useState<ReadonlyMap<string, ExtendScreenStatus>>(new Map());
+  const [status, setStatus] = useState<ReadonlyMap<string, DisplayDirections>>(new Map());
+  const [lookup, setLookup] = useState<'checking' | 'unavailable' | 'ready'>('checking');
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<string | null>(null);
+  const [driverPrompt, setDriverPrompt] = useState<DisplayDriverPrompt | null>(null);
+  const preparing = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
   const revision = useRef(0);
   const saveInFlight = useRef(false);
   const starting = useRef(false);
   const localDeviceId = devices.find(d => d.group === 'self')?.id;
-  const candidates = devices.filter(d => d.group === 'online' && displayRole(platform, d.os));
-  const peers = candidates.map(d => d.id).sort().join(',');
-  const memberIds = devices.filter(d => d.group !== 'self' && displayRole(platform, d.os)).map(d => d.id).sort().join(',');
-  const role: 'source' | 'viewer' = platform === 'mac' ? 'source' : 'viewer';
-  // Known before a session is attempted, so the click can say what is missing
-  // even while no viewer is connected. The backend checks again on start.
-  const needsRecording = role === 'source' && permissions.some(p =>
+  const peers = devices.filter(d => d.group === 'online').map(d => d.id).sort().join(',');
+  const memberIds = devices.filter(d => d.group !== 'self').map(d => d.id).sort().join(',');
+  const needsRecording = platform === 'mac' && permissions.some(p =>
     p.kind === 'screen_recording' && ['NotGranted', 'NotDetermined', 'Denied'].includes(p.state));
 
   useEffect(() => {
@@ -99,6 +92,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     const changed = new Set<string>();
     let loading = true;
     const unsubscribe = agent.onEvent(event => {
+      if (event.type === 'emergency_stop') preparing.current?.abort();
       if (event.type !== 'window_share') return;
       const session = event.data.session;
       if (!session.display) return;
@@ -110,7 +104,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
         return next;
       });
       if (session.state !== 'failed') return;
-      if (session.direction === 'source' && needsScreenRecording(session.error)) askScreenRecording();
+      if (platform === 'mac' && session.direction === 'source' && needsScreenRecording(session.error)) askScreenRecording();
       else toast.danger({
         title: tr('扩展屏已中断'),
         description: session.error ? shareErrorText(session.error) : tr('窗口连接已中断'),
@@ -125,11 +119,11 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
         return next;
       });
     }).catch(() => {}).finally(() => { loading = false; });
-    return () => { active = false; unsubscribe(); };
-  }, [enabled, localDeviceId]);
+    return () => { active = false; unsubscribe(); preparing.current?.abort(); };
+  }, [enabled, localDeviceId, platform]);
 
   const sessions = [...live.values()];
-  const sharing = sessions.some(s => s.direction === 'source' && s.state === 'ready');
+  const sharing = platform === 'mac' && sessions.some(s => s.direction === 'source' && s.state === 'ready');
   useEffect(() => { if (sharing) explainNotifications(); }, [sharing]);
   // Updating a video frame must not cause a new profile query. Binding, closing
   // or replacing a display, on the other hand, can change native editability.
@@ -143,35 +137,62 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   }, [enabled, binding]);
 
   useEffect(() => {
-    if (!enabled) return;
-    const ids = peers ? peers.split(',') : [];
+    setStatus(new Map());
+    if (!enabled || !peers) { setLookup('ready'); return; }
+    const ids = peers.split(',');
     let active = true;
     let request = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 250;
     const refresh = () => {
+      clearTimeout(timer);
       const current = ++request;
-      if (!ids.length) { setStatus(new Map()); return; }
-      const read = role === 'source' ? windowShare.peers : windowShare.sources;
-      void read().then(supported => {
-        if (active && current === request) setStatus(new Map(ids.map(id => [id, supported.includes(id) ? 'supported' : 'unsupported'])));
-      }).catch(() => { if (active && current === request) setStatus(new Map(ids.map(id => [id, 'unavailable']))); });
+      const retry = () => {
+        timer = setTimeout(refresh, delay);
+        delay = Math.min(delay * 2, 5000);
+      };
+      void windowShare.directions().then(rows => {
+        if (!active || current !== request) return;
+        const next = new Map(rows.map(row => [row.peer, row]));
+        setStatus(next);
+        // The device can appear in the group before its new link has agreed
+        // capabilities. Re-read that snapshot even if no further event arrives.
+        const incomplete = ids.some(id => !next.has(id));
+        const transient = rows.some(row => [row.give, row.show].some(
+          state => state.state === 'action_required' && state.reason === 'unavailable'));
+        setLookup(incomplete ? 'checking' : 'ready');
+        if (incomplete || transient) retry();
+      }).catch(() => {
+        if (!active || current !== request) return;
+        setStatus(new Map());
+        setLookup('unavailable');
+        retry();
+      });
     };
-    setStatus(new Map(ids.map(id => [id, 'checking'])));
+    setLookup('checking');
     refresh();
     // A reconnected device can retain the same ID with a new capability set.
     const off = agent.onEvent(event => {
       if (event.type === 'group' || event.type === 'pause') refresh();
     });
-    return () => { active = false; off(); };
-  }, [enabled, role, peers]);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      window.removeEventListener('focus', refresh);
+      off();
+    };
+  }, [enabled, peers, localDeviceId]);
 
+  const windowsSource = platform === 'win' && [...status.values()].some(row => row.give.state !== 'not_offered');
   useEffect(() => {
     const current = ++revision.current;
-    if (!enabled || role !== 'source' || !memberIds) { setGrants([]); return; }
+    if (!enabled || !memberIds) { setGrants([]); return; }
     void windowShare.access().then(value => {
       if (current === revision.current) setGrants(value ?? []);
     }).catch(() => { if (current === revision.current) setGrants([]); });
     return () => { revision.current++; };
-  }, [enabled, role, memberIds, peers, localDeviceId]);
+  }, [enabled, memberIds, peers, localDeviceId, windowsSource]);
 
   const setAccess = (row: DisplayAccess) => {
     if (saveInFlight.current) return;
@@ -188,15 +209,68 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     }).finally(() => { saveInFlight.current = false; setSaving(null); });
   };
 
-  const start = (id: string) => {
-    if (starting.current || sessions.some(s => s.peer === id)) return;
-    if (needsRecording) { askScreenRecording(); return; }
-    if (status.get(id) !== 'supported') return;
+  // A native permission prompt may outlive the peer, a pause, or the
+  // workspace itself. Its late completion must never start a new session.
+  useEffect(() => {
+    const check = preparing.current;
+    if (!check || check.signal.aborted || !pending) return;
+    const peer = devices.find(device => device.id === pending && device.group === 'online');
+    const give = status.get(pending)?.give;
+    if (!peer || peer.paused || devices.some(d => d.group === 'self' && d.paused)
+      || live.size || lookup === 'unavailable' || (give && give.state !== 'available')) {
+      check.abort();
+      toast.info({ title: shareErrorText('display_request_interrupted') });
+    }
+  }, [pending, devices, status, live, lookup]);
+
+  const prepareSource = async (peerName: string) => {
+    const check = new AbortController();
+    preparing.current = check;
+    try {
+      const driver = await api.displayDriverStatus();
+      if (check.signal.aborted) return false;
+      if (driver.state === 'installed' && driver.confirmed) return true;
+      const operation = driver.state === 'installed' ? 'check' : driverChange(driver);
+      if (!operation) {
+        toast.warning({ title: tr('无法开启扩展屏'),
+          description: displayDriverDescription(driver) || shareErrorText('display_source_hardware_unsupported') });
+        return false;
+      }
+      return await new Promise<boolean>(resolve => {
+        check.signal.addEventListener('abort', () => resolve(false), { once: true });
+        setDriverPrompt({ operation, peerName, onClose: resolve });
+      });
+    } finally {
+      preparing.current = null;
+      setDriverPrompt(null);
+    }
+  };
+
+  const start = (id: string, direction: DisplayDirection) => {
+    if (!enabled || starting.current) return;
+    if (sessions.length) {
+      toast.info({ title: tr('已有扩展屏正在使用，请先停止当前扩展。') });
+      return;
+    }
+    const peer = devices.find(device => device.id === id && device.group === 'online');
+    const availability = status.get(id)?.[direction];
+    if (!peer || !availability || availability.state === 'not_offered') return;
+    const paused = peer.paused || devices.some(d => d.group === 'self' && d.paused);
+    const issue = displayIssue(paused ? { state: 'action_required', reason: 'paused' } : availability, peer.name);
+    if (issue) {
+      toast.info({ id: 'extend-unavailable', title: issue });
+      return;
+    }
+    const give = direction === 'give';
+    if (give && needsRecording) { askScreenRecording(); return; }
     starting.current = true;
     setPending(id);
-    const open = role === 'source' ? windowShare.start : windowShare.request;
-    void open(id).catch(error => {
-      if (role === 'source' && needsScreenRecording(failure(error))) askScreenRecording();
+    const open = async () => {
+      if (give && platform === 'win' && !(await prepareSource(peer.name))) return;
+      await (give ? windowShare.start(id) : windowShare.request(id));
+    };
+    void open().catch(error => {
+      if (give && platform === 'mac' && needsScreenRecording(failure(error))) askScreenRecording();
       else toast.danger({ title: tr('无法开启扩展屏'), description: describe(error) });
     }).finally(() => { starting.current = false; setPending(null); });
   };
@@ -205,6 +279,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
   };
   const active = new Set(sessions.map(s => s.peer));
-  return { role, status, active, start, stop, grants, saving, setAccess, pending, needsRecording,
+  return { status, lookup, active, start, stop, grants, saving, setAccess, pending, driverPrompt,
     live: { localDeviceId, sessions } } as const;
 }

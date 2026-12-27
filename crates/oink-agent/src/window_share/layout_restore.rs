@@ -1,5 +1,5 @@
 //! Puts the viewing peer back where it was in the shared layout after the
-//! extended display, which Oink publishes like any new Mac screen, pushed it aside.
+//! extended display, which Oink publishes like any new screen, pushed it aside.
 use crate::{layout_sync::Source, node::Node};
 use oink_display::layout::{Layout, ScreenId};
 use oink_foundation::{DeviceId, Point};

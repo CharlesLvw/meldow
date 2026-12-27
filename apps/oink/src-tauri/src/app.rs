@@ -510,6 +510,8 @@ pub fn run() {
     };
     #[cfg(target_os = "macos")]
     let _visibility_observers = crate::live_views::watch_application(app.handle());
+    #[cfg(target_os = "macos")]
+    let _viewer_observers = crate::viewer::macos::watch_displays(app.handle());
     app.run(|handle, event| {
         if let tauri::RunEvent::WindowEvent {
             event: tauri::WindowEvent::ThemeChanged(theme),

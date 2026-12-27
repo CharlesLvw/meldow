@@ -77,6 +77,7 @@ export function ViewerApp() {
     let stopped = false;
     let unlisten: (() => void) | undefined;
     let unlistenNative: (() => void) | undefined;
+    let unlistenFullscreen: (() => void) | undefined;
     let unlistenToolbar: (() => void) | undefined;
     let pending: WindowSession | null = null;
     const stopReveal = revealWhenReady(() => { void shell.ready(); });
@@ -99,6 +100,14 @@ export function ViewerApp() {
         if (!stopped) setControls(event.payload);
       });
       if (stopped) { unlistenToolbar(); return; }
+      // AppKit also lets the user enter and exit full screen using the system controls.
+      unlistenFullscreen = await listen<boolean>('viewer-fullscreen', event => {
+        if (!stopped) {
+          setFullscreen(event.payload);
+          setControls(false);
+        }
+      });
+      if (stopped) { unlistenFullscreen(); return; }
       const attached = await viewer.attach();
       if (stopped) return;
       setLanguage(attached.language);
@@ -109,7 +118,7 @@ export function ViewerApp() {
       setSession(current => retainInitialOffer(current,
         pending ? retainInitialOffer(attached.session, pending) : attached.session));
     })().catch(() => { if (!stopped) setError(tr('无法打开共享窗口')); });
-    return () => { stopped = true; stopReveal(); unlisten?.(); unlistenNative?.(); unlistenToolbar?.(); };
+    return () => { stopped = true; stopReveal(); unlisten?.(); unlistenNative?.(); unlistenToolbar?.(); unlistenFullscreen?.(); };
   }, []);
 
   const changeFullscreen = useCallback((next: boolean) => {

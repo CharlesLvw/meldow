@@ -32,6 +32,26 @@ class Bridge022(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, 'Unexpected Meldow MSI payload'):
                 B.verify_file_table(tables(extra))
 
+    def test_display_driver_is_an_exact_single_test_only_archive(self):
+        fixture = tables()
+        fixture['Directory'].append(['Video', 'INSTALLFOLDER', 'DISPLA~1|DisplayDriver'])
+        fixture['Component'].append(['VideoComponent', '', 'Video'])
+        row = ['Archive', 'VideoComponent', 'VIRTUA~1.ZIP|VirtualDisplayDriver-x64.Driver.Only.zip']
+        with self.assertRaisesRegex(RuntimeError, 'wrong number'):
+            B.verify_file_table(fixture, display_driver=True)
+        fixture['File'].append(row)
+        self.assertEqual(B.verify_file_table(fixture, display_driver=True).count(B.DISPLAY_DRIVER), 1)
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected'):
+            B.verify_file_table(fixture)
+        for name in ('DisplayDriver.ps1', 'MttVDD.dll', 'other.zip', row[2]):
+            fixture['File'].append(['Extra', 'VideoComponent', name])
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, 'Unexpected'):
+                B.verify_file_table(fixture, display_driver=True)
+            fixture['File'].pop()
+        row[1] = 'Audio'
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected'):
+            B.verify_file_table(fixture, display_driver=True)
+
     def test_only_current_executables_and_metadata_are_admitted(self):
         identity = json.loads((Path(__file__).resolve().parents[1] / 'identity.json').read_text())
         expected = {identity['binaries'][role] + '.exe' for role in

@@ -1,21 +1,23 @@
-//! Windows may initiate a session, but only the Mac creates a display, starts
-//! capture and authorizes the return input path. Requests carry no screen ID.
+//! A viewer can ask for a display. Only the source chooses the display,
+//! starts capture and authorizes return input. Requests carry no screen ID.
 use super::*;
 
 pub(super) const UNSUPPORTED: &str =
-    "display_request_unsupported: select a connected Mac that supports display requests";
+    "display_request_unsupported: select a connected computer that supports display requests";
 pub(super) const BUSY: &str = "display_request_busy: another display session is already active";
-pub(super) const DENIED: &str = "display_request_denied: allow this viewer in the Mac's display sharing settings";
-pub(super) const REVOKED: &str = "display_request_revoked: the Mac stopped sharing with this viewer";
-pub(super) const PAUSED: &str = "display_source_paused: resume screen sharing on the Mac";
+pub(super) const DENIED: &str =
+    "display_request_denied: allow this viewer in the source computer's display sharing settings";
+pub(super) const REVOKED: &str = "display_request_revoked: the source stopped sharing with this viewer";
+pub(super) const PAUSED: &str = "display_source_paused: resume screen sharing on the source computer";
 pub(super) const INTERRUPTED: &str = "display_request_interrupted: the direct connection was interrupted";
 pub(super) const TIMEOUT: &str = "display_request_timeout: the display did not connect in time";
+#[cfg(any(not(windows), test))]
 const RECORDING: &str = "screen_recording_permission_required: allow Meldow to record the screen on the Mac";
 
 /// Read-only: a peer's request can never make macOS ask for the permission.
 #[cfg(target_os = "macos")]
 pub(crate) use oink_video::access as recording;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) mod recording {
     pub(crate) fn allowed() -> bool {
         false
@@ -27,31 +29,36 @@ pub(crate) mod recording {
 
 /// The switch may have been turned on since the last answer. Look once more
 /// before a refusal. Call this off the async workers: it can start a process.
+#[cfg(not(windows))]
 fn recording_allowed() -> bool {
     recording::allowed() || recording::refresh()
 }
 
-fn preflight(allowed: bool, recording: impl FnOnce() -> bool) -> Result<(), String> {
+fn preflight(allowed: bool, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if !allowed {
         return Err(REVOKED.into());
     }
-    if !recording() {
-        return Err(RECORDING.into());
-    }
-    Ok(())
+    check()
 }
 
-/// The person at the Mac needs no grant of their own, only the system's
-/// permission to record.
-pub(super) fn verify_local_source() -> Result<(), String> {
-    preflight(true, recording_allowed)
+/// A click on the source needs no peer grant. Both initiation paths
+/// require the same locally authorized system configuration.
+pub(super) fn verify_local_source(_node: &Node) -> Result<(), String> {
+    #[cfg(windows)]
+    return crate::display_driver::verify_source(_node);
+    #[cfg(not(windows))]
+    if !recording_allowed() {
+        return Err(RECORDING.into());
+    }
+    #[cfg(not(windows))]
+    Ok(())
 }
 
 pub(super) fn verify_remote_source(node: &Node, peer: DeviceId) -> Result<(), String> {
     if source_paused(node) {
         return Err(PAUSED.into());
     }
-    preflight(node.allows_display_request(peer), recording_allowed)
+    preflight(node.allows_display_request(peer), || verify_local_source(node))
 }
 
 pub(super) fn source_paused(node: &Node) -> bool {
@@ -98,13 +105,17 @@ fn source_error(
 }
 
 impl Handle {
-    /// Only direct, negotiated Mac sources appear on a Windows viewer.
+    /// Only direct, negotiated sources can be asked for a display.
     pub fn display_sources(&self) -> Vec<DeviceId> {
-        lock(&self.sources).clone()
+        lock(&self.directions)
+            .iter()
+            .filter(|row| row.show == DisplayAvailability::Available)
+            .map(|row| row.peer.0)
+            .collect()
     }
 
     pub fn request_display(&self, peer: DeviceId) -> ApiResult<WindowSession> {
-        if !cfg!(windows) || !self.display_sources().contains(&peer) {
+        if !self.display_sources().contains(&peer) {
             return Err(ApiError::Unsupported {
                 message: UNSUPPORTED.into(),
             });
@@ -179,12 +190,14 @@ impl Owner {
         {
             return;
         }
-        let reason = if !cfg!(target_os = "macos") || !self.streams.display_request(peer) {
+        let reason = if !self.streams.can_give(peer) || !self.streams.display_request(peer) {
             UNSUPPORTED
         } else if self.retired.contains(&id) {
             INTERRUPTED
         } else if source_paused(&self.node) {
             PAUSED
+        } else if !self.streams.source_supported() {
+            crate::display_driver::UNSUPPORTED
         } else if !self.node.allows_display_request(peer) {
             DENIED
         } else if self.session.is_some() {
@@ -253,8 +266,14 @@ mod tests {
             preflight(false, || panic!("access withdrawn before preflight")),
             Err(REVOKED.into())
         );
-        assert_eq!(preflight(true, || false), Err(RECORDING.into()));
-        assert_eq!(preflight(true, || true), Ok(()));
+        for failure in [
+            RECORDING,
+            crate::display_driver::FAILED,
+            crate::display_driver::UNCONFIRMED,
+        ] {
+            assert_eq!(preflight(true, || Err(failure.into())), Err(failure.into()));
+        }
+        assert_eq!(preflight(true, || Ok(())), Ok(()));
     }
 
     #[test]
@@ -288,8 +307,7 @@ mod tests {
         let handle = Handle {
             tx,
             snapshot: Default::default(),
-            peers: Default::default(),
-            sources: Default::default(),
+            directions: Default::default(),
             input: Default::default(),
             surface_generation: Default::default(),
             surface_gate: Default::default(),

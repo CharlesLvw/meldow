@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// The W0 lane and its window-session messages, as first released.
 pub const CAPABILITY: &str = "oink.window-share/1";
-/// Sessions that show a Mac extended display: larger pictures, viewer sizes,
+/// Sessions that show an extended display: larger pictures, viewer sizes,
 /// no single source window. A peer with only [`CAPABILITY`] cannot take part.
 pub const DISPLAY_CAPABILITY: &str = "oink.display-extension/1";
 pub const MAX_SDP_BYTES: usize = 8 * 1024;
@@ -19,8 +19,12 @@ pub const FLEXIBLE_VIDEO_CAPABILITY: &str = "oink.display-geometry/1";
 pub const REFRESH_CAPABILITY: &str = "oink.display-refresh/1";
 /// The source may identify its virtual display in the acknowledged geometry.
 pub const DISPLAY_KEY_CAPABILITY: &str = "meldow.display-key/1";
-/// A Windows viewer may ask an authorized Mac source to open a display.
+/// A viewer may ask an authorized source to open a display.
 pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
+/// Both ends support a viewer on macOS.
+pub const MAC_VIEWER_CAPABILITY: &str = "meldow.display-viewer-macos/1";
+/// Both ends support a Windows source and its display device path.
+pub const WINDOWS_SOURCE_CAPABILITY: &str = "meldow.display-source-windows/1";
 pub const DEFAULT_VIDEO_FPS: u32 = 60;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -35,8 +39,20 @@ pub fn valid_session_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Exact CFUUID spelling is retained for matching the owner's DisplayInfo.key.
+/// An opaque monitor interface path from QueryDisplayConfig. Keep it exactly
+/// as enumerated for comparison with the owner's display inventory.
+pub fn valid_windows_display_key(key: &str) -> bool {
+    key.len() <= 256
+        && key
+            .strip_prefix(r"\\?\DISPLAY#")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| (b' '..=b'~').contains(&byte)))
+}
+
+/// The owner identifies its display by a macOS CFUUID or a Windows monitor path.
 pub fn valid_source_display_key(key: &str) -> bool {
+    if valid_windows_display_key(key) {
+        return true;
+    }
     key.len() == 36
         && key != "00000000-0000-0000-0000-000000000000"
         && key.bytes().enumerate().all(|(i, b)| match i {
@@ -258,7 +274,7 @@ pub struct WindowSession {
     pub state: WindowState,
     pub offer_sdp: Option<String>,
     pub error: Option<String>,
-    /// The session shows the source Mac's extended display rather than one window.
+    /// The session shows the source computer's extended display.
     #[serde(default)]
     pub display: bool,
     /// Owned by this device for Source sessions, by `peer` for Viewer sessions.
@@ -383,6 +399,30 @@ impl WindowInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_display_keys_preserve_the_native_identities_and_bound_device_paths() {
+        let uuid = "12345678-90aB-Cdef-0123-456789ABCDEF";
+        assert!(valid_source_display_key(uuid));
+        assert!(!valid_windows_display_key(uuid));
+        let prefix = r"\\?\DISPLAY#";
+        let full = format!("{prefix}{}", "A".repeat(256 - prefix.len()));
+        assert!(valid_windows_display_key(&full));
+        assert!(!valid_source_display_key(&format!("{full}X")));
+        for invalid in [
+            "00000000-0000-0000-0000-000000000000",
+            "12345678-90ab-cdef-0123-456789ABCDEG",
+            r"\\.\DISPLAY1",
+            r"\\?\ROOT#DISPLAY#0000",
+            prefix,
+            r"\\?\DISPLAY#非ASCII",
+        ] {
+            assert!(!valid_source_display_key(invalid));
+        }
+        for control in ['\0', '\n', '\r', '\t', '\x1f', '\x7f'] {
+            assert!(!valid_source_display_key(&format!("{prefix}TEST{control}")));
+        }
+    }
+
     #[test]
     fn normalized_scroll_units_and_optional_raw_steps_roundtrip_without_notch_conversion() {
         let event = WindowInputEvent::Scroll {

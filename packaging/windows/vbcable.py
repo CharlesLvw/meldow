@@ -62,9 +62,9 @@ def verify_cleanup(tables):
         raise RuntimeError('MSI microphone cleanup must be SYSTEM commit-only on standalone uninstall')
 
 
-def cleanup_header(script):
+def cleanup_header(script, symbol='MICROPHONE_CLEANUP'):
     """Keep the same installer inside InstallerCA, independent of installed files."""
     payload = ("$Action='uninstall';$Cleanup=$true;\n" + script).encode('utf-8')
     chunks = [''.join(f'\\x{value:02x}' for value in payload[offset:offset+512])
               for offset in range(0, len(payload), 512)]
-    return '#pragma once\ninline constexpr char MICROPHONE_CLEANUP[] =\n' + ''.join('"' + chunk + '"\n' for chunk in chunks) + ';\n'
+    return f'#pragma once\ninline constexpr char {symbol}[] =\n' + ''.join('"' + chunk + '"\n' for chunk in chunks) + ';\n'

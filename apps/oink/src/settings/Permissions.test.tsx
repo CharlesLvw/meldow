@@ -476,7 +476,7 @@ it('lists Screen Recording for the extended display on the Mac only', async () =
   const row = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-item="perm-screen"]');
   const { container } = render(view(initial, '', onGrant, vi.fn()));
   expect(row(container)!.querySelector('.ok-row__label')?.textContent).toBe('Screen Recording');
-  expect(row(container)!.querySelector('.ok-row__desc')?.textContent).toBe('Extend this Mac’s desktop to a Windows PC');
+  expect(row(container)!.querySelector('.ok-row__desc')?.textContent).toBe('Extend this Mac’s desktop to another computer');
   fireEvent.click(within(row(container)!).getByRole('button', { name: 'Grant permission' }));
   await waitFor(() => expect(onGrant).toHaveBeenCalledExactlyOnceWith('screen'));
   // The permission section, and this row with it, belongs to the Mac.

@@ -631,6 +631,11 @@ export interface AudioQuality { revision: number; sampled_at_ms: number; sources
 export type ReceivedFilesCleanup = "never" | "days7" | "days30";
 export interface ReceivedFilesUsage { materialized_bytes:number; incomplete:boolean; time_basis:"received"|"last_used"; cleanup:ReceivedFilesCleanup }
 
+export interface DisplayDriverStatus {
+  state: 'unsupported' | 'not_installed' | 'installed' | 'unmanaged' | 'version_mismatch' | 'not_loaded' | 'cancelled' | 'error';
+  confirmed: boolean;
+}
+
 export interface MicrophonePluginStatus {
   state: 'unsupported'|'not_installed'|'unmanaged'|'installed'|'version_mismatch'|'not_loaded'|'error';
   operation:'idle'|'installing'|'uninstalling';

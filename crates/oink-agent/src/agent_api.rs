@@ -461,6 +461,7 @@ pub(crate) fn permission_items(node: &Node) -> Vec<PermissionItem> {
                     }
                 }
                 // The preflight never asks, and reports no reason for a refusal.
+                #[cfg(target_os = "macos")]
                 PermissionKind::ScreenRecording if node.inner.native_services => {
                     if crate::window_share::recording::allowed() {
                         PermissionState::Granted
@@ -846,6 +847,15 @@ fn check_size(s: Size) -> ApiResult<()> {
 }
 
 impl AgentApi for Node {
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(crate::display_driver::Operation::Status)
+    }
+    fn change_display_driver(&self, change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(change.into())
+    }
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(crate::display_driver::Operation::Confirm)
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         self.display_access()
     }
@@ -856,6 +866,14 @@ impl AgentApi for Node {
         allowed: bool,
     ) -> ApiResult<Vec<DisplayAccess>> {
         self.change_display_access(peer, &scope, allowed)
+    }
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.display_directions())
+            .unwrap_or_default())
     }
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(self
@@ -885,7 +903,7 @@ impl AgentApi for Node {
             .window_share
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
-            .start(peer.0)
+            .start(self, peer.0)
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())

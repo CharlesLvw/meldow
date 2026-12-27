@@ -423,6 +423,18 @@ impl RemoteApi {
 }
 
 impl AgentApi for RemoteApi {
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.call(Request::ConfirmDisplayDriver)
+    }
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.call(Request::DisplayDriverStatus)
+    }
+    fn change_display_driver(&self, change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        self.call(match change {
+            oink_vdisplay::Change::Install => Request::InstallDisplayDriver,
+            oink_vdisplay::Change::Uninstall => Request::UninstallDisplayDriver,
+        })
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         self.call(Request::WindowDisplayAccess)
     }
@@ -433,6 +445,9 @@ impl AgentApi for RemoteApi {
         allowed: bool,
     ) -> ApiResult<Vec<DisplayAccess>> {
         self.call(Request::SetWindowDisplayAccess { peer, scope, allowed })
+    }
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        self.call(Request::WindowShareDirections)
     }
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         self.call(Request::WindowSharePeers)

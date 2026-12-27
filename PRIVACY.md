@@ -8,6 +8,10 @@ Meldow keeps its device identity, trusted group, preferences and workspace layou
 
 Group members use authenticated, encrypted connections. A connection may pass through another device in the group. Based on the sharing settings and system permissions, participating devices can exchange keyboard and pointer events, clipboard content, files, audio or the selected window or extended desktop. Check the destination and stop sharing sensitive content before leaving a device unattended.
 
+When you extend a Windows desktop to another computer, Meldow captures only the virtual display. The contents of your physical displays stay on the Windows computer. The two computers exchange the video and input directly over an encrypted connection.
+
+The Windows installer for Meldow Test includes Virtual Display Driver, a third-party driver. Meldow installs it offline from that package only when you request it and approve the administrator prompt. It stores driver settings in `C:\VirtualDisplayDriver`. You can remove the driver in Settings. Uninstalling Meldow Test also removes the driver it installed.
+
 ## Local data
 
 Transferred files, on-demand file caches and local diagnostic logs can remain after a session. Check the receiving folder, cache and diagnostic settings on each device. Removing a device from a group does not delete copies already received.

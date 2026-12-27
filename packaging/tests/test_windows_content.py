@@ -24,6 +24,22 @@ BUILDER_SPEC.loader.exec_module(B)
 
 
 class MsiContent(unittest.TestCase):
+    def test_display_driver_archive_is_in_its_own_directory_in_the_installed_feature(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = 'DisplayDriver/VirtualDisplayDriver-x64.Driver.Only.zip'
+            manifest = root / 'notices.wxs'
+            B.write_notices(manifest, root, ['NOTICE', archive])
+            directory = ET.parse(manifest).find('.//{*}DirectoryRef[@Id="INSTALLFOLDER"]/{*}Directory[@Name="DisplayDriver"]')
+            component, = directory.findall('{*}Component')
+            file, = component.findall('{*}File')
+            self.assertEqual(Path(file.get('Source')), root / archive)
+            self.assertEqual(file.get('KeyPath'), 'yes')
+            group = ET.parse(manifest).find('.//{*}ComponentGroup[@Id="Notices"]')
+            self.assertIn(component.get('Id'), [ref.get('Id') for ref in group])
+            package = ET.parse(ROOT / 'packaging/windows/Package.wxs')
+            self.assertIsNotNone(package.find('.//{*}Feature/{*}ComponentGroupRef[@Id="Notices"]'))
+
     def test_numeric_upgrade_order_is_independent_of_beta_display_versions(self):
         builds = [1, 2, 3, 65535, 65536, 16777215, 16777216, 2147483647]
         versions = [tuple(map(int, B.windows_product_version(build).split('.'))) for build in builds]

@@ -377,7 +377,7 @@ impl Router {
         let Some(boot) = self.admitted_boots.get(&origin).copied() else {
             return false;
         };
-        // Retired releases belong to the consumed DOWN, never to Windows.
+        // Retired releases belong to the consumed DOWN, never to the viewer OS.
         match &event {
             WindowInputEvent::Key { code, pressed: false }
             | WindowInputEvent::ResolvedKey {
@@ -521,37 +521,30 @@ impl Router {
         self.emit_window_input(boot, event);
         true
     }
-    // Alt+Tab belongs to the Windows desktop. Alt DOWN was consumed when
-    // entering the remote content, so pass-through Tab would race the missing
-    // local modifier. Replay the complete local sequence through the existing
-    // ordered injection queue and retain its UP ownership in the source ledger.
-    fn window_local_alt_tab(&mut self, code: KeyCode, pressed: bool) -> bool {
-        if self.cfg.os != Os::Windows || code != KeyCode::keyboard(0x2b) || !pressed {
-            return false;
-        }
+    // A captured Alt (Windows) or Command (macOS) never reached the viewer OS.
+    // Release the source first, then replay the complete local switch chord in
+    // order. Its physical UPs will follow the injected DOWNs in the key ledger.
+    fn window_local_app_switch(&mut self, tab: KeyCode, switch: &[KeyCode]) -> bool {
         let origin = self.me();
         let Some(viewer) = &self.window_share.viewer else {
             return false;
         };
+        if !switch.iter().any(|key| viewer.keys.contains_key(&(origin, *key))) {
+            return false;
+        }
         let modifiers: Vec<_> = viewer
             .keys
             .keys()
             .filter_map(|(o, key)| (*o == origin && key.is_modifier()).then_some(*key))
             .collect();
-        if !modifiers
-            .iter()
-            .any(|key| matches!(*key, KeyCode::LEFT_ALT | KeyCode::RIGHT_ALT))
-        {
-            return false;
-        }
         self.release_window_viewer_input();
         for key in modifiers {
             self.window_share.key_debt.remove(&(origin, key));
             self.target_mapped_key(origin, key, key, true);
             self.keys.insert(key, vec![Target::LocalInjected]);
         }
-        self.target_mapped_key(origin, code, code, true);
-        self.keys.insert(code, vec![Target::LocalInjected]);
+        self.target_mapped_key(origin, tab, tab, true);
+        self.keys.insert(tab, vec![Target::LocalInjected]);
         true
     }
     pub(super) fn window_local_event(&mut self, ev: &CapturedEvent) -> bool {
@@ -561,23 +554,32 @@ impl Router {
                 if !pressed && self.window_share.key_debt.contains(&(origin, code)) {
                     return self.route_window_event(origin, WindowInputEvent::Key { code, pressed });
                 }
-                if self.window_local_alt_tab(code, pressed) {
-                    return true;
-                }
-                // An Alt pressed outside the viewer remains a Windows chord.
-                if self.cfg.os == Os::Windows
+                // A Tab repeat must retain the original DOWN's route and UP.
+                if pressed
                     && code == KeyCode::keyboard(0x2b)
-                    && [KeyCode::LEFT_ALT, KeyCode::RIGHT_ALT].iter().any(|alt| {
-                        self.keys.get(alt).is_some_and(|targets| {
+                    && !self.keys.contains_key(&code)
+                    && !self.window_share.key_debt.contains(&(origin, code))
+                {
+                    let switch: &[KeyCode] = match self.cfg.os {
+                        Os::Windows => &[KeyCode::LEFT_ALT, KeyCode::RIGHT_ALT],
+                        Os::MacOS => &[KeyCode::LEFT_GUI, KeyCode::RIGHT_GUI],
+                        Os::Other => &[],
+                    };
+                    if self.window_local_app_switch(code, switch) {
+                        return true;
+                    }
+                    // A modifier pressed before entering the picture stays local.
+                    if switch.iter().any(|key| {
+                        self.keys.get(key).is_some_and(|targets| {
                             targets
                                 .iter()
                                 .any(|target| matches!(target, Target::Local | Target::LocalInjected))
                         })
-                    })
-                {
-                    return false;
+                    }) {
+                        return false;
+                    }
                 }
-                // Original Oink global shortcuts remain source-owned.
+                // Global shortcuts remain source-owned.
                 if self.keys.contains_key(&code)
                     || (pressed && self.hotkeys.matching(code, self.window_local_hotkey_mods()).is_some())
                 {
@@ -1442,6 +1444,148 @@ mod tests {
         assert!(win.window_share.key_debt.is_empty());
         assert!(!win.out.iter().any(|o| matches!(o, Output::WindowInput { .. })));
     }
+    #[test]
+    fn window_share_mac_command_tab_releases_the_source_and_balances_local_keys_after_blur() {
+        let tab = KeyCode::keyboard(0x2b);
+        for command in [KeyCode::LEFT_GUI, KeyCode::RIGHT_GUI] {
+            let mut mac = router(MAC);
+            mac.set_window_share_surface(WIN, surface());
+            mac.out.clear();
+            let key = |code, pressed| local(InputEvent::Key { code, pressed });
+            assert_eq!(mac.on_local_event(&key(command, true), 1), Disposition::Swallow);
+            assert_eq!(mac.on_local_event(&key(tab, true), 2), Disposition::Swallow);
+            let mut windows = router(WIN);
+            windows.set_window_share_source(SESSION.into(), MAC, geometry());
+            windows.out.clear();
+            let mut local_keys = Vec::new();
+            for output in std::mem::take(&mut mac.out) {
+                match output {
+                    Output::WindowInput { peer, input } => {
+                        assert_eq!(peer, WIN);
+                        assert_eq!(input.origin, boot(MAC));
+                        windows.window_share_input(input);
+                    }
+                    Output::Inject(InjectEvent::Key { code, pressed }) => local_keys.push((code, pressed)),
+                    _ => {}
+                }
+            }
+            let mapped = windows.map_key(MAC, command);
+            assert_eq!(
+                windows.out,
+                vec![
+                    Output::Inject(InjectEvent::Key {
+                        code: mapped,
+                        pressed: true
+                    }),
+                    Output::Inject(InjectEvent::Key {
+                        code: mapped,
+                        pressed: false
+                    }),
+                ]
+            );
+            assert_eq!(local_keys, [(command, true), (tab, true)]);
+            assert!(windows.key_refs.is_empty());
+            mac.set_window_share_surface(
+                WIN,
+                WindowSurface {
+                    focused: false,
+                    ..surface()
+                },
+            );
+            assert_eq!(mac.on_local_event(&key(tab, false), 3), Disposition::Swallow);
+            assert_eq!(mac.on_local_event(&key(command, false), 4), Disposition::Swallow);
+            assert_eq!(
+                mac.out,
+                vec![
+                    Output::Inject(InjectEvent::Key {
+                        code: tab,
+                        pressed: false
+                    }),
+                    Output::Inject(InjectEvent::Key {
+                        code: command,
+                        pressed: false
+                    }),
+                ]
+            );
+            assert!(mac.keys.is_empty());
+            assert!(mac.key_refs.is_empty());
+            assert!(mac.window_share.key_debt.is_empty());
+        }
+    }
+
+    #[test]
+    fn window_share_mac_command_held_before_entry_keeps_tab_local() {
+        let mut mac = router(MAC);
+        let command = KeyCode::RIGHT_GUI;
+        let tab = KeyCode::keyboard(0x2b);
+        let key = |code, pressed| local(InputEvent::Key { code, pressed });
+        assert_eq!(mac.on_local_event(&key(command, true), 1), Disposition::Pass);
+        mac.set_window_share_surface(WIN, surface());
+        mac.out.clear();
+        assert_eq!(mac.on_local_event(&key(tab, true), 2), Disposition::Pass);
+        assert_eq!(mac.on_local_event(&key(tab, false), 3), Disposition::Pass);
+        assert_eq!(mac.on_local_event(&key(command, false), 4), Disposition::Pass);
+        assert!(
+            !mac.out
+                .iter()
+                .any(|o| matches!(o, Output::WindowInput { .. } | Output::Inject(_)))
+        );
+        assert!(mac.keys.is_empty());
+        assert!(mac.window_share.key_debt.is_empty());
+    }
+
+    #[test]
+    fn window_share_mac_option_tab_is_forwarded_to_the_source() {
+        let mut mac = router(MAC);
+        mac.set_window_share_surface(WIN, surface());
+        mac.out.clear();
+        let tab = KeyCode::keyboard(0x2b);
+        let option = KeyCode::LEFT_ALT;
+        for (code, pressed) in [(option, true), (tab, true), (tab, false), (option, false)] {
+            assert_eq!(
+                mac.on_local_event(&local(InputEvent::Key { code, pressed }), 1),
+                Disposition::Swallow
+            );
+            let mut events = mac.out.iter().filter_map(|output| match output {
+                Output::WindowInput { peer: WIN, input } => Some(&input.event),
+                _ => None,
+            });
+            assert_eq!(events.next(), Some(&WindowInputEvent::Key { code, pressed }));
+            assert!(events.next().is_none());
+            mac.out.clear();
+        }
+        assert!(mac.window_share.key_debt.is_empty());
+    }
+
+    #[test]
+    fn window_share_held_tab_cannot_be_reassigned_by_a_later_switch_modifier() {
+        let tab = KeyCode::keyboard(0x2b);
+        for (device, peer, modifier) in [(MAC, WIN, KeyCode::LEFT_GUI), (WIN, MAC, KeyCode::LEFT_ALT)] {
+            let mut viewer = router(device);
+            viewer.set_window_share_surface(peer, surface());
+            viewer.out.clear();
+            for (code, pressed) in [
+                (tab, true),
+                (modifier, true),
+                (tab, true),
+                (tab, false),
+                (modifier, false),
+            ] {
+                assert_eq!(
+                    viewer.on_local_event(&local(InputEvent::Key { code, pressed }), 1),
+                    Disposition::Swallow
+                );
+            }
+            assert!(viewer.out.iter().any(|output| matches!(output, Output::WindowInput {
+                input: WindowInput { event: WindowInputEvent::Repeat { code, n: 1 }, .. }, ..
+            } if *code == tab)));
+            assert!(!viewer.out.iter().any(|output| matches!(output, Output::Inject(_))));
+            assert!(viewer.keys.is_empty());
+            assert!(viewer.key_refs.is_empty());
+            assert!(viewer.window_share.key_debt.is_empty());
+        }
+    }
+
     #[test]
     fn window_share_reattachment_does_not_reuse_input_sequence() {
         let mut win = viewer();

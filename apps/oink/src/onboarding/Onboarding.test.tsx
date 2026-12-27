@@ -81,8 +81,8 @@ it.each([
 });
 
 it.each([
-  ['zh-Hans', '一套键鼠', 'Mac 桌面扩展到 Windows'],
-  ['en', 'one keyboard and mouse', 'Mac desktop to a Windows display'],
+  ['zh-Hans', '一套键鼠', '桌面扩展到另一台电脑'],
+  ['en', 'one keyboard and mouse', 'your desktop to another computer’s screen'],
 ] as const)('explains the direction of display extension in %s', (language, controls, extension) => {
   setLanguage(language);
   const { view } = fixture();

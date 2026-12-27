@@ -1,0 +1,17 @@
+.display-check {
+  display: grid;
+  gap: 10px;
+  text-align: start;
+  color: var(--ok-text-2);
+  font: 400 13.5px/1.5 var(--ok-font);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.display-check h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ok-text); }
+.display-check ol { margin: 0; padding-inline-start: 1.6em; list-style: decimal; }
+.display-check li + li { margin-top: 7px; }
+.display-check li::marker { color: var(--ok-text); font-weight: 600; }
+.display-check p { margin: 0; }
+.display-check summary { color: var(--ok-accent-text); cursor: pointer; }
+.display-check details p { margin-top: 6px; }
+.display-check p[role="status"] { color: var(--ok-accent-text); font-weight: 550; }

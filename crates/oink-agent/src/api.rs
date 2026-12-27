@@ -1818,9 +1818,48 @@ pub struct DisplayAccess {
     pub allowed: bool,
 }
 
+/// Both directions are relative to this computer. A viewer may ask to show
+/// a desktop even when its own desktop cannot be shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDirections {
+    pub peer: DeviceKey,
+    pub give: DisplayAvailability,
+    pub show: DisplayAvailability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DisplayAvailability {
+    Available,
+    ActionRequired { reason: DisplayReason },
+    NotOffered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayReason {
+    UpdateRequired,
+    DirectRequired,
+    Paused,
+    Unavailable,
+}
+
 /// 界面调用服务进程的接口。实现必须线程安全；命令可能阻塞（例如 `connect_by_ip` 等待网络），
 /// 界面在后台线程调用。
 pub trait AgentApi: Send + Sync {
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        Err(ApiError::Unsupported {
+            message: "Display check unavailable".into(),
+        })
+    }
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        Ok(oink_vdisplay::Status::default())
+    }
+    fn change_display_driver(&self, _change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        Err(ApiError::Unsupported {
+            message: "Display driver installation unavailable".into(),
+        })
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         Ok(Vec::new())
     }
@@ -1834,7 +1873,11 @@ pub trait AgentApi: Send + Sync {
             message: "Display requests unavailable".into(),
         })
     }
-    /// Paired devices that can show this Mac's extended display.
+    /// A single snapshot keeps both choices consistent across reconnects.
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        Ok(Vec::new())
+    }
+    /// Paired devices that can show this computer's extended display.
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(Vec::new())
     }
@@ -2192,12 +2235,17 @@ pub trait AgentApi: Send + Sync {
 #[serde(tag = "method", content = "params", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    DisplayDriverStatus,
+    ConfirmDisplayDriver,
+    InstallDisplayDriver,
+    UninstallDisplayDriver,
     WindowDisplayAccess,
     SetWindowDisplayAccess {
         peer: DeviceKey,
         scope: String,
         allowed: bool,
     },
+    WindowShareDirections,
     WindowSharePeers,
     WindowShareSources,
     WindowShareRequest {
@@ -2524,7 +2572,9 @@ pub enum Request {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum Reply {
+    DisplayDriver(oink_vdisplay::Status),
     WindowDisplayAccess(Vec<DisplayAccess>),
+    WindowShareDirections(Vec<DisplayDirections>),
     WindowSharePeers(Vec<DeviceKey>),
     WindowShareSession(oink_foundation::window_share::WindowSession),
     WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
@@ -2588,10 +2638,19 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
     use Request as R;
     let unit = |r: ApiResult<()>| r.map(|()| Reply::Unit);
     match req {
+        R::ConfirmDisplayDriver => api.confirm_display_driver().map(Reply::DisplayDriver),
+        R::DisplayDriverStatus => api.display_driver_status().map(Reply::DisplayDriver),
+        R::InstallDisplayDriver => api
+            .change_display_driver(oink_vdisplay::Change::Install)
+            .map(Reply::DisplayDriver),
+        R::UninstallDisplayDriver => api
+            .change_display_driver(oink_vdisplay::Change::Uninstall)
+            .map(Reply::DisplayDriver),
         R::WindowDisplayAccess => api.window_display_access().map(Reply::WindowDisplayAccess),
         R::SetWindowDisplayAccess { peer, scope, allowed } => api
             .set_window_display_access(peer, scope, allowed)
             .map(Reply::WindowDisplayAccess),
+        R::WindowShareDirections => api.window_share_directions().map(Reply::WindowShareDirections),
         R::WindowSharePeers => api.window_share_peers().map(Reply::WindowSharePeers),
         R::WindowShareSources => api.window_share_sources().map(Reply::WindowSharePeers),
         R::WindowShareRequest { peer } => api.window_share_request(peer).map(Reply::WindowShareSession),
@@ -2833,6 +2892,54 @@ pub fn parse_address(input: &str, default_port: u16) -> ApiResult<std::net::Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_share_directions_keep_independent_states_and_reasons_over_ipc() {
+        use DisplayAvailability::{ActionRequired, Available, NotOffered};
+        use serde_json::json;
+
+        for (request, method) in [
+            (Request::WindowShareDirections, "window_share_directions"),
+            (Request::WindowSharePeers, "window_share_peers"),
+            (Request::WindowShareSources, "window_share_sources"),
+        ] {
+            let value = json!({ "method": method });
+            assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        }
+
+        let peer = DeviceKey(DeviceId([0xab; 32]));
+        for (reason, label) in [
+            (DisplayReason::UpdateRequired, "update_required"),
+            (DisplayReason::DirectRequired, "direct_required"),
+            (DisplayReason::Paused, "paused"),
+            (DisplayReason::Unavailable, "unavailable"),
+        ] {
+            let rows = vec![
+                DisplayDirections {
+                    peer,
+                    give: Available,
+                    show: ActionRequired { reason },
+                },
+                DisplayDirections {
+                    peer: DeviceId([0xcd; 32]).into(),
+                    give: NotOffered,
+                    show: Available,
+                },
+            ];
+            let value = serde_json::to_value(Reply::WindowShareDirections(rows.clone())).unwrap();
+            assert_eq!(
+                value,
+                json!([
+                    {"peer": "ab".repeat(32), "give": {"state": "available"},
+                     "show": {"state": "action_required", "reason": label}},
+                    {"peer": "cd".repeat(32), "give": {"state": "not_offered"}, "show": {"state": "available"}}
+                ])
+            );
+            assert_eq!(serde_json::from_value::<Vec<DisplayDirections>>(value).unwrap(), rows);
+        }
+        assert!(serde_json::from_value::<DisplayAvailability>(json!({"state":"action_required"})).is_err());
+    }
+
     #[test]
     fn backend_startup_detail_survives_both_ipc_hops() {
         let error = ApiError::Unavailable {

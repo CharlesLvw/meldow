@@ -471,6 +471,14 @@ pub(crate) const DIAGNOSTICS_SAVE_TIMEOUT: Option<Duration> = None;
 /// while the backend is still staging. Both UI pooled calls and CLI use this.
 pub(crate) fn response_timeout(request: Option<&Request>, ordinary: Duration) -> Option<Duration> {
     match request {
+        // Driver changes include a local UAC decision, up to 110 seconds
+        // for the installer, and read-only checks on either side. A client
+        // timing out cannot cancel a privileged operation already in flight.
+        Some(Request::InstallDisplayDriver | Request::UninstallDisplayDriver) => {
+            Some(ordinary.max(Duration::from_secs(300)))
+        }
+        // The 15-second confirmation timer starts after the display attaches.
+        Some(Request::ConfirmDisplayDriver) => Some(ordinary.max(Duration::from_secs(90))),
         Some(Request::ExportDiagnostics { .. }) => DIAGNOSTICS_SAVE_TIMEOUT,
         Some(Request::Update {
             command: api::UpdateCommand::OpenLocal { .. },
@@ -614,6 +622,27 @@ pub fn open_stream(data_dir: &Path, timeout: Duration) -> anyhow::Result<LocalSt
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_driver_waits_cover_native_work_without_changing_ordinary_reads() {
+        for seconds in [30, 120] {
+            let ordinary = Duration::from_secs(seconds);
+            for change in [Request::InstallDisplayDriver, Request::UninstallDisplayDriver] {
+                assert_eq!(
+                    response_timeout(Some(&change), ordinary),
+                    Some(Duration::from_secs(300))
+                );
+            }
+            assert_eq!(
+                response_timeout(Some(&Request::ConfirmDisplayDriver), ordinary),
+                Some(Duration::from_secs(seconds.max(90)))
+            );
+            assert_eq!(
+                response_timeout(Some(&Request::DisplayDriverStatus), ordinary),
+                Some(ordinary)
+            );
+        }
+    }
 
     #[test]
     fn absent_stale_live_and_unreadable_endpoints_have_distinct_stop_results() {

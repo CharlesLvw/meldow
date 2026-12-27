@@ -9,10 +9,25 @@ it('explains actionable extended-display failures and keeps other errors verbati
   expect(shareErrorText('stale_extended_display: an earlier extended display is still registered; restart the Mac to clear it'))
     .toBe('The previous extended display was not closed properly. Restart the Mac, then share again.');
   expect(shareErrorText('extended_display_unsupported: the paired device must update Meldow to show this Mac\'s extended display'))
-    .toBe('Update Meldow on the viewing device to use extended displays.');
+    .toBe('Update Meldow on the other computer to use the extended display in this direction.');
   expect(shareErrorText('virtual_display_unavailable: this macOS version does not support extended displays'))
     .toBe('This version of macOS does not support extended-display sharing.');
   expect(shareErrorText('extended_display_not_dedicated: the extended display is mirrored or overlaps another screen'))
     .toBe('The extended display was mirrored or overlapped another screen, so capture stopped. Turn off mirroring in System Settings › Displays on the Mac, then open it again.');
   expect(shareErrorText('The paired connection closed')).toBe('The paired connection closed');
+});
+
+it.each(['en', 'zh-Hans'] as const)('translates source errors without assuming the sender is a Mac in %s', language => {
+  setLanguage(language);
+  for (const marker of ['display_request_denied', 'display_request_unsupported', 'display_driver_busy', 'display_driver_missing',
+    'display_driver_unmanaged', 'display_source_hardware_unsupported', 'display_first_use_unconfirmed', 'display_driver_failed']) {
+    const detail = shareErrorText(marker + ': backend detail');
+    expect(detail).not.toMatch(/Mac|backend detail/);
+    expect(detail).toMatch(language === 'en' ? /[a-z]/ : /[一-龥]/);
+  }
+  expect(shareErrorText('display_driver_missing: install or repair'))
+    .toMatch(language === 'en' ? /Settings .* Layout.*install, update or repair/ : /设置.*布局.*安装、更新或修复/);
+  expect(shareErrorText('display_request_denied: no grant'))
+    .toMatch(language === 'en' ? /right-click the viewing device.*Allow display requests and input/ : /右键点击接收画面的设备.*允许这台设备发起扩展屏并回传键鼠/);
+  setLanguage('en');
 });

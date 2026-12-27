@@ -10,6 +10,7 @@ const native = vi.hoisted(() => ({
   ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
+  screen: null as null | ((event: { payload: boolean }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
 }));
 vi.mock('./api', () => ({ viewer: native }));
@@ -19,6 +20,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (name: string, callback: (event: { payload: never }) => void) => {
     if (name === 'viewer-session') native.session = callback as (event: { payload: WindowSession }) => void;
     if (name === 'viewer-native') native.picture = callback as (event: { payload: NativeStatus }) => void;
+    if (name === 'viewer-fullscreen') native.screen = callback as (event: { payload: boolean }) => void;
     if (name === 'viewer-toolbar') native.toolbar = callback as (event: { payload: boolean }) => void;
     return native.unlisten;
   }),
@@ -64,6 +66,7 @@ beforeEach(() => {
   native.session = null;
   native.picture = null;
   native.toolbar = null;
+  native.screen = null;
   sequence = 0;
   native.attach.mockResolvedValue({ session: session(), language: 'en' });
   native.answer.mockImplementation(async () => {
@@ -187,6 +190,17 @@ it('reports the whole stage so the Mac extended display can match the picture ar
   await openViewer();
   const last = native.bounds.mock.calls.at(-1)?.[0];
   expect(last).toMatchObject({ stage_width: 1280, stage_height: 676 });
+});
+
+it('follows system full-screen transitions without toggling the window again', async () => {
+  const view = await openViewer();
+  act(() => native.screen?.({ payload: true }));
+  expect(view.container.querySelector('main')?.dataset.fullscreen).toBe('true');
+  act(() => native.toolbar?.({ payload: true }));
+  expect(view.getByRole('button', { name: 'Exit full screen' })).toBeTruthy();
+  act(() => native.screen?.({ payload: false }));
+  expect(view.getByRole('button', { name: 'Full screen' })).toBeTruthy();
+  expect(native.fullscreen).not.toHaveBeenCalled();
 });
 
 it('toggles native full screen from the toolbar', async () => {

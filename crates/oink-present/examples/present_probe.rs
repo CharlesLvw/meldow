@@ -1,22 +1,32 @@
-//! Decodes and presents the Mac encoder's fixture in a window of its own, with
-//! no Mac and no network: `cargo run -p oink-present --example present_probe`.
+//! Decodes and presents the Mac encoder's fixture in a window of its own, without
+//! a live sender: `cargo run -p oink-present --example present_probe`.
 //! Prints what was decoded and presented and how long each stage took, and
 //! exits with a failure if hardware decoding or presentation does not work.
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    eprintln!("present_probe runs on Windows only");
+    eprintln!("present_probe runs on Windows and macOS");
+}
+
+#[cfg(target_os = "macos")]
+#[path = "present_probe/macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    macos::run()
 }
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    probe::run()
+    windows_probe::run()
 }
 
 #[cfg(windows)]
-mod probe {
-    use anyhow::{Context, Result, bail, ensure};
-    use oink_present::{Event, Frame, Presenter, Rect, Window};
+mod windows_probe {
+    use super::fixture::{FRAME, check, frames};
+    use anyhow::{Context, Result, ensure};
+    use oink_present::{Frame, Presenter, Rect, Window};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -27,51 +37,6 @@ mod probe {
         WS_OVERLAPPEDWINDOW,
     };
     use windows::core::w;
-
-    const FIXTURE: &[u8] = include_bytes!("../../oink-video/tests/fixtures/extended-display-640x360.h264");
-    const FRAME: Duration = Duration::from_micros(16_667);
-    /// The fixture's sequence parameter set, and what the receiver turns it
-    /// into before decoding: the same picture, declared to need no reordering.
-    /// `oink-video` checks that its rewrite produces exactly these bytes.
-    const SPS: [u8; 10] = [0x27, 0x42, 0xc0, 0x1f, 0xab, 0x40, 0x50, 0x17, 0xfc, 0xa8];
-    const SPS_AS_RECEIVED: [u8; 15] = [
-        0x27, 0x42, 0xc0, 0x1f, 0xab, 0x40, 0x50, 0x17, 0xfc, 0xb0, 0x0d, 0xa0, 0x88, 0x46, 0xa0,
-    ];
-
-    /// The fixture's access units; each begins at an access unit delimiter.
-    /// `as_received` gives the keyframe the parameter set a session delivers.
-    fn frames(as_received: bool) -> Result<Vec<Vec<u8>>> {
-        let mut starts: Vec<usize> = FIXTURE
-            .windows(4)
-            .enumerate()
-            .filter(|(_, window)| *window == [0, 0, 0, 1])
-            .map(|(index, _)| index)
-            .collect();
-        starts.push(FIXTURE.len());
-        let mut frames: Vec<Vec<u8>> = Vec::new();
-        for pair in starts.windows(2) {
-            let nal = &FIXTURE[pair[0] + 4..pair[1]];
-            if nal[0] & 0x1f == 9 {
-                frames.push(Vec::new());
-            } else if let Some(frame) = frames.last_mut() {
-                frame.extend_from_slice(&[0, 0, 0, 1]);
-                frame.extend_from_slice(if as_received && nal == SPS {
-                    &SPS_AS_RECEIVED
-                } else {
-                    nal
-                });
-            }
-        }
-        ensure!(frames.len() == 60, "fixture has {} frames", frames.len());
-        let rewritten = frames[0]
-            .windows(SPS_AS_RECEIVED.len())
-            .any(|window| window == SPS_AS_RECEIVED);
-        ensure!(
-            rewritten == as_received,
-            "the fixture's parameter set is not the expected one"
-        );
-        Ok(frames)
-    }
 
     extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // SAFETY: default handling of this window's own messages.
@@ -199,7 +164,62 @@ mod probe {
         std::thread::sleep(Duration::from_millis(200));
         pump();
 
-        let events = events.lock().unwrap().clone();
+        check(name, sent, seconds, &stats, &events.lock().unwrap())
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+mod fixture {
+    use anyhow::{Result, bail, ensure};
+    use oink_present::{Event, Stats};
+    use std::time::Duration;
+
+    const FIXTURE: &[u8] = include_bytes!("../../oink-video/tests/fixtures/extended-display-640x360.h264");
+    pub(super) const FRAME: Duration = Duration::from_micros(16_667);
+    /// The fixture's sequence parameter set, and what the receiver turns it
+    /// into before decoding: the same picture, declared to need no reordering.
+    /// `oink-video` checks that its rewrite produces exactly these bytes.
+    const SPS: [u8; 10] = [0x27, 0x42, 0xc0, 0x1f, 0xab, 0x40, 0x50, 0x17, 0xfc, 0xa8];
+    const SPS_AS_RECEIVED: [u8; 15] = [
+        0x27, 0x42, 0xc0, 0x1f, 0xab, 0x40, 0x50, 0x17, 0xfc, 0xb0, 0x0d, 0xa0, 0x88, 0x46, 0xa0,
+    ];
+
+    /// The fixture's access units; each begins at an access unit delimiter.
+    /// `as_received` gives the keyframe the parameter set a session delivers.
+    pub(super) fn frames(as_received: bool) -> Result<Vec<Vec<u8>>> {
+        let mut starts: Vec<usize> = FIXTURE
+            .windows(4)
+            .enumerate()
+            .filter(|(_, window)| *window == [0, 0, 0, 1])
+            .map(|(index, _)| index)
+            .collect();
+        starts.push(FIXTURE.len());
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        for pair in starts.windows(2) {
+            let nal = &FIXTURE[pair[0] + 4..pair[1]];
+            if nal[0] & 0x1f == 9 {
+                frames.push(Vec::new());
+            } else if let Some(frame) = frames.last_mut() {
+                frame.extend_from_slice(&[0, 0, 0, 1]);
+                frame.extend_from_slice(if as_received && nal == SPS {
+                    &SPS_AS_RECEIVED
+                } else {
+                    nal
+                });
+            }
+        }
+        ensure!(frames.len() == 60, "fixture has {} frames", frames.len());
+        let rewritten = frames[0]
+            .windows(SPS_AS_RECEIVED.len())
+            .any(|window| window == SPS_AS_RECEIVED);
+        ensure!(
+            rewritten == as_received,
+            "the fixture's parameter set is not the expected one"
+        );
+        Ok(frames)
+    }
+
+    pub(super) fn check(name: &str, sent: u32, seconds: u64, stats: &Stats, events: &[Event]) -> Result<u64> {
         let presented: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -226,7 +246,7 @@ mod probe {
             stats.total.mean_ms(stats.presented),
             stats.total.max_ms(),
         );
-        for event in &events {
+        for event in events {
             match event {
                 Event::Failed(error) => bail!("{name}: presentation failed: {error}"),
                 Event::KeyframeNeeded => bail!("{name}: the decoder lost its place on a clean stream"),

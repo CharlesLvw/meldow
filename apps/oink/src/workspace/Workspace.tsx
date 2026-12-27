@@ -10,8 +10,8 @@ import type { Screen } from '../arrange/geometry';
 import { Glyph } from '../devices/icons';
 import type { Device } from '../devices/types';
 import { tr, useLanguage } from '../i18n';
-import { extendScreenLabel } from '../window-share/extendScreen';
-import { askScreenRecording, type useDisplayWorkspace } from '../window-share/useDisplayWorkspace';
+import { displayIssue, extendScreenLabel, offeredDirections } from '../window-share/extendScreen';
+import type { useDisplayWorkspace } from '../window-share/useDisplayWorkspace';
 import { deviceLabel, inventory, labels } from './labels';
 import './workspace.css';
 
@@ -28,46 +28,46 @@ function ExtendIcon({ stop = false }: { stop?: boolean }) {
 
 export function DisplayAction({ display, devices }: { display: Display; devices: Device[] }) {
   const copy = labels[useLanguage()];
-  const peers = devices.filter(d => d.group === 'online' && display.status.has(d.id));
   const current = devices.find(d => display.active.has(d.id));
-  const source = display.role === 'source';
-  const name = (d: Device) => deviceLabel(devices, d.id);
-  const label = source ? copy.extend : copy.show;
-  const disabled = (d: Device) => !!d.paused || display.status.get(d.id) !== 'supported';
   const busy = !!display.pending || display.live.sessions.some(s => s.state === 'connecting');
   if (current) {
-    const target = name(current);
+    const target = deviceLabel(devices, current.id);
     return <Tooltip interactive={false} content={copy.stop + ' · ' + target}>
       <button className="mw-extend" data-live="" type="button" onClick={() => display.stop(current.id)}
         aria-label={copy.stop + ' · ' + target}><ExtendIcon stop/>{busy ? copy.waiting : copy.stop}</button>
     </Tooltip>;
   }
-  if (peers.length > 1) {
+  const peers = devices.filter(d => d.group === 'online');
+  const actions = peers.flatMap(peer => {
+    const row = display.status.get(peer.id);
+    if (!row) return [];
+    const name = deviceLabel(devices, peer.id);
+    return offeredDirections(row).map(direction => ({
+      id: peer.id, direction, label: extendScreenLabel(direction, name), issue: displayIssue(row[direction], name),
+    }));
+  });
+  if (!actions.length && peers.length && display.lookup === 'ready') return null;
+  if (actions.length > 1) {
     return <DropdownMenu placement="bottom-end" matchTriggerWidth={false}
-      trigger={<button className="mw-extend" type="button" disabled={busy}><ExtendIcon/>{label}<Icon name="chevron-down"/></button>}>
-      <MenuLabel>{source ? copy.destination : copy.source}</MenuLabel>
-      {peers.map(d => <MenuItem key={d.id} icon={<ExtendIcon/>} disabled={disabled(d)}
-        onSelect={() => display.start(d.id)}>
-        {name(d)}{disabled(d) ? ' · ' + (d.paused ? copy.paused : extendScreenLabel(display.status.get(d.id), source ? undefined : name(d))) : ''}
+      trigger={<button className="mw-extend" type="button" disabled={busy}><ExtendIcon/>{busy ? copy.waiting : copy.extend}<Icon name="chevron-down"/></button>}>
+      {actions.map(action => <MenuItem key={action.id + action.direction} icon={<ExtendIcon/>}
+        onSelect={() => display.start(action.id, action.direction)}>
+        {action.label}
       </MenuItem>)}
     </DropdownMenu>;
   }
-  const target = peers[0];
-  const unavailable = !target || disabled(target);
-  const hint = !target ? (source ? copy.setup : copy.setupSource)
-    : target.paused ? copy.paused : extendScreenLabel(display.status.get(target.id), source ? undefined : name(target))
-      + (source ? ' · ' + name(target) : '');
-  // A click always answers. The permission comes first: it can be granted
-  // while no viewer is connected.
+  const target = actions[0];
+  const hint = target ? target.issue ?? target.label
+    : !peers.length ? copy.setup : display.lookup === 'checking' ? tr('正在检查扩展屏支持…')
+    : tr('暂时无法开启扩展屏，请检查两台电脑的连接后重试。');
   const press = () => {
-    if (busy) return;
-    if (display.needsRecording) askScreenRecording();
-    else if (unavailable) toast.info({ id: 'extend-unavailable', title: hint });
-    else display.start(target.id);
+    if (!target) toast.info({ id: 'extend-unavailable', title: hint });
+    else display.start(target.id, target.direction);
   };
   return <Tooltip interactive={false} content={hint}>
-    <button className="mw-extend" type="button" aria-disabled={busy || unavailable} onClick={press}>
-      <ExtendIcon/>{busy ? copy.waiting : label}
+    <button className="mw-extend" type="button" disabled={busy} aria-description={hint}
+      data-unavailable={!target || !!target.issue || undefined} onClick={press}>
+      <ExtendIcon/>{busy ? copy.waiting : target?.direction === 'show' ? copy.show : copy.extend}
     </button>
   </Tooltip>;
 }

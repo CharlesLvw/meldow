@@ -612,6 +612,10 @@ impl Node {
         for task in tasks {
             let _ = task.await;
         }
+        #[cfg(windows)]
+        if self.inner.native_services && crate::display_driver::enabled() {
+            let _ = tokio::task::spawn_blocking(oink_vdisplay::lease::shutdown).await;
+        }
         // All owner tasks have stopped, so no slider edit can race the final
         // flush. This covers ordinary quit and backend restart as well as update.
         if let Err(error) = lock(&self.inner.config).flush_deferred() {

@@ -1,3 +1,4 @@
+#define HAS_DISPLAY_DRIVER 1
 #include "UserDataCleanup.h"
 #include <cassert>
 #include <aclapi.h>
@@ -149,7 +150,41 @@ static void private_acl(const std::wstring& base) {
     }
     assert(RevertToSelf()); CloseHandle(impersonation);
 }
+// Exercise the same MSI cleanup against volatile, per-test keys only.
+static void display_receipt_survives_failed_removal() {
+    const auto path = L"Software\\MeldowCleanupTest-" + std::to_wstring(GetCurrentProcessId());
+    auto create = [](HKEY parent, const wchar_t* name) {
+        HKEY key = nullptr;
+        DWORD disposition = 0;
+        assert(RegCreateKeyExW(parent, name, 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+                               nullptr, &key, &disposition) == ERROR_SUCCESS && disposition == REG_CREATED_NEW_KEY);
+        return key;
+    };
+    const auto root = create(HKEY_CURRENT_USER, path.c_str());
+    const auto product = create(root, L"Product");
+    const auto driver = create(product, L"DisplayDriver");
+    const DWORD enabled = 1;
+    const auto bytes = reinterpret_cast<const BYTE*>(&enabled);
+    assert(RegSetValueExW(driver, L"Owned", 0, REG_DWORD, bytes, sizeof(enabled)) == ERROR_SUCCESS);
+    assert(RegSetValueExW(product, L"Preference", 0, REG_DWORD, bytes, sizeof(enabled)) == ERROR_SUCCESS);
+    RegCloseKey(driver);
+    RegCloseKey(create(product, L"Prelogin"));
+    assert(user_cleanup::machine_state(root, L"Product") == ERROR_BUSY);
+    HKEY remaining = nullptr;
+    assert(RegOpenKeyExW(product, L"DisplayDriver", 0, KEY_READ, &remaining) == ERROR_SUCCESS);
+    assert(RegQueryValueExW(remaining, L"Owned", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS);
+    RegCloseKey(remaining);
+    assert(RegOpenKeyExW(product, L"Prelogin", 0, KEY_READ, &remaining) == ERROR_FILE_NOT_FOUND);
+    assert(RegQueryValueExW(product, L"Preference", nullptr, nullptr, nullptr, nullptr) == ERROR_FILE_NOT_FOUND);
+    assert(RegDeleteTreeW(product, L"DisplayDriver") == ERROR_SUCCESS);
+    RegCloseKey(product);
+    assert(user_cleanup::machine_state(root, L"Product") == ERROR_SUCCESS);
+    assert(RegOpenKeyExW(root, L"Product", 0, KEY_READ, &remaining) == ERROR_FILE_NOT_FOUND);
+    RegCloseKey(root);
+    assert(RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str()) == ERROR_SUCCESS);
+}
 int wmain() {
+    display_receipt_survives_failed_removal();
     wchar_t temp[32768]; assert(GetTempPathW(32768, temp));
     HANDLE handle = CreateFileW(temp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
