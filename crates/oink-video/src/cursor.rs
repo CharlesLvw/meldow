@@ -16,7 +16,7 @@ pub struct CursorBitmap {
 }
 
 impl CursorBitmap {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         (1..=MAX_BITMAP_SIDE).contains(&self.width)
             && (1..=MAX_BITMAP_SIDE).contains(&self.height)
             && self.hot_x < self.width

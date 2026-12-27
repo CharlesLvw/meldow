@@ -83,7 +83,7 @@ fn unlocked_session() -> bool {
 
 /// Check only the worker's borrowed desktop. In particular, never open or
 /// switch to the desktop on which a UAC prompt or the lock screen is running.
-fn receiving_input() -> windows::core::Result<bool> {
+pub(super) fn receiving_input() -> windows::core::Result<bool> {
     let mut name = [0u16; 32];
     let mut input = BOOL::default();
     // SAFETY: GetThreadDesktop returns a borrowed handle belonging to this
@@ -129,10 +129,10 @@ fn same_name(wide: &[u16], expected: &str) -> bool {
             .all(|(&unit, byte)| u8::try_from(unit).is_ok_and(|c| c.eq_ignore_ascii_case(&byte)))
 }
 
-struct Dpi(DPI_AWARENESS_CONTEXT);
+pub(super) struct Dpi(DPI_AWARENESS_CONTEXT);
 
 impl Dpi {
-    fn enter() -> Result<Self> {
+    pub(super) fn enter() -> Result<Self> {
         // SAFETY: a predefined context for this thread only. A return value
         // of -1 is the valid DPI-unaware context, only NULL means failure.
         let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -249,6 +249,7 @@ pub(super) struct Desktop {
     context: ID3D11DeviceContext,
     device: ID3D11Device,
     have_picture: bool,
+    separate_pointer: bool,
 }
 
 impl Desktop {
@@ -328,6 +329,7 @@ impl Desktop {
             context,
             device,
             have_picture: false,
+            separate_pointer: false,
         })
     }
 
@@ -358,8 +360,19 @@ impl Desktop {
         self.check_surface().is_ok()
     }
 
+    fn publish_pointer(&self, separate: bool) {
+        if let Some(binding) = self.binding.upgrade() {
+            *binding.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                separate.then(|| super::CursorOutput {
+                    rect: super::rect(&self.source),
+                    monitor: self.output.Monitor.0 as usize,
+                    seen: std::time::Instant::now(),
+                });
+        }
+    }
+
     /// The returned texture remains the last picture until the next update.
-    /// A change of pointer position alone does not warrant another encode.
+    /// The worker tracks pointer changes separately from desktop changes.
     pub(super) fn next(&mut self, timeout_ms: u32) -> Result<Option<(ID3D11Texture2D, u32)>> {
         let _dpi = Dpi::enter()?;
         self.check_surface()?;
@@ -375,6 +388,7 @@ impl Desktop {
             if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 // A keyframe request may still reuse the previous image.
                 self.check_surface()?;
+                self.publish_pointer(self.separate_pointer);
                 return Ok(None);
             }
             return Err(error.into());
@@ -391,6 +405,13 @@ impl Desktop {
         if copy.as_ref().is_ok_and(Option::is_some) {
             self.have_picture = true;
         }
+        // Only a nonzero mouse timestamp carries a new visibility flag.
+        // Some adapters composite the desktop pointer into the image.
+        // Drawing the same cursor again would leave a second pointer behind.
+        if info.LastMouseUpdateTime != 0 {
+            self.separate_pointer = info.PointerPosition.Visible.as_bool();
+        }
+        self.publish_pointer(copy.is_ok() && self.separate_pointer);
         Ok(copy?.map(|texture| (texture, info.AccumulatedFrames.max(1))))
     }
 
@@ -412,6 +433,12 @@ impl Desktop {
         // and device. The copy is submitted before ReleaseFrame.
         unsafe { self.context.CopyResource(&self.picture, &image) };
         Ok(Some(self.picture.clone()))
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.publish_pointer(false);
     }
 }
 

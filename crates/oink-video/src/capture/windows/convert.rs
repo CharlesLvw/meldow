@@ -1,9 +1,12 @@
 //! Convert and scale an owned desktop texture before passing it to Media
 //! Foundation. Hardware encoders receive the NV12 surface itself. A software
 //! encoder can still use the video processor and read back just the NV12 data.
+mod overlay;
 mod pixels;
 
+use crate::cursor::{CursorSample, MAX_BITMAP_SIDE};
 use anyhow::{Context, Result, ensure};
+use overlay::Overlay;
 use std::{
     mem::ManuallyDrop,
     time::{Duration, Instant},
@@ -40,6 +43,7 @@ enum Path {
     Video {
         processor: Processor,
         readback: Option<Staging>,
+        composite: Option<Composite>,
     },
     Cpu {
         readback: Staging,
@@ -72,7 +76,11 @@ impl Path {
         } else {
             Some(Staging::new(device, output, DXGI_FORMAT_NV12)?)
         };
-        Ok(Self::Video { processor, readback })
+        Ok(Self::Video {
+            processor,
+            readback,
+            composite: None,
+        })
     }
 }
 
@@ -105,6 +113,21 @@ impl Converter {
     }
 
     pub(super) fn sample(&mut self, input: Option<&ID3D11Texture2D>) -> Result<IMFSample> {
+        self.convert(input, None)
+    }
+
+    pub(super) fn sample_with_cursor(
+        &mut self,
+        input: Option<&ID3D11Texture2D>,
+        cursor: Option<&CursorSample>,
+    ) -> Result<IMFSample> {
+        let Some(overlay) = cursor.and_then(|sample| Overlay::new(sample, self.source)) else {
+            return self.sample(input);
+        };
+        self.convert(input, Some(&overlay))
+    }
+
+    fn convert(&mut self, input: Option<&ID3D11Texture2D>, overlay: Option<&Overlay<'_>>) -> Result<IMFSample> {
         let Some(input) = input else {
             // Never blit or read back an earlier desktop while locked. Supply
             // a separate, initialized image that contains only video black.
@@ -132,15 +155,30 @@ impl Converter {
             "desktop texture changed during conversion"
         );
 
-        if let Path::Video { processor, readback } = &mut self.path {
-            let converted = processor.convert(input).and_then(|texture| {
+        if let Path::Video {
+            processor,
+            readback,
+            composite,
+        } = &mut self.path
+        {
+            let converted = (|| {
+                let picture = if let Some(overlay) = overlay {
+                    let scratch = match composite {
+                        Some(scratch) => scratch,
+                        None => composite.insert(Composite::new(&self.device, self.source)?),
+                    };
+                    scratch.draw(&self.context, input, overlay)?
+                } else {
+                    input
+                };
+                let texture = processor.convert(picture)?;
                 if let Some(staging) = readback {
                     staging.copy(&self.context, texture, &mut self.nv12)?;
                     memory_sample(&self.nv12)
                 } else {
                     surface_sample(texture)
                 }
-            });
+            })();
             match converted {
                 Err(error) if !self.hardware => {
                     tracing::warn!(%error, "video conversion failed, retrying in software");
@@ -154,6 +192,10 @@ impl Converter {
             anyhow::bail!("no desktop colour converter");
         };
         readback.copy(&self.context, input, bgra)?;
+        if let Some(overlay) = overlay {
+            let origin = overlay.y as usize * readback.row + overlay.x as usize * 4;
+            overlay.blend(&mut bgra[origin..], readback.row);
+        }
         scaler.convert(bgra, readback.row, &mut self.nv12)?;
         memory_sample(&self.nv12)
     }
@@ -347,6 +389,63 @@ impl Processor {
     }
 }
 
+/// The capture worker can reuse its most recent desktop for cursor-only
+/// updates. Always draw onto a fresh copy, never onto that cached desktop.
+struct Composite {
+    picture: ID3D11Texture2D,
+    tile: Staging,
+    pixels: Vec<u8>,
+}
+
+impl Composite {
+    fn new(device: &ID3D11Device, size: Size) -> Result<Self> {
+        let mut desc = description(size, DXGI_FORMAT_B8G8R8A8_UNORM);
+        desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+        let mut picture = None;
+        // SAFETY: a single GPU-only BGRA subresource, filled before use.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut picture))? };
+        let side = u32::from(MAX_BITMAP_SIDE);
+        let tile = Staging::new(device, (side, side), DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        Ok(Self {
+            picture: picture.context("no desktop composite texture")?,
+            pixels: vec![0; tile.row * tile.rows],
+            tile,
+        })
+    }
+
+    fn draw(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        input: &ID3D11Texture2D,
+        overlay: &Overlay<'_>,
+    ) -> Result<&ID3D11Texture2D> {
+        let region = D3D11_BOX {
+            left: overlay.x,
+            top: overlay.y,
+            front: 0,
+            right: overlay.x + overlay.width,
+            bottom: overlay.y + overlay.height,
+            back: 1,
+        };
+        // SAFETY: all three textures are single-sampled BGRA on this device.
+        // The clipped region fits both the source and the fixed-size tile.
+        unsafe {
+            context.CopySubresourceRegion(&self.tile.texture, 0, 0, 0, 0, input, 0, Some(&region));
+            context.CopyResource(&self.picture, input);
+        }
+        let pitch = overlay.width as usize * 4;
+        let pixels = &mut self.pixels[..pitch * overlay.height as usize];
+        self.tile.read(context, pixels, pitch)?;
+        overlay.blend(pixels, pitch);
+        // SAFETY: only the initialized rows in the clipped region are sent
+        // back. UpdateSubresource copies them before returning.
+        unsafe {
+            context.UpdateSubresource(&self.picture, 0, Some(&region), pixels.as_ptr().cast(), pitch as u32, 0);
+        }
+        Ok(&self.picture)
+    }
+}
+
 struct Staging {
     texture: ID3D11Texture2D,
     row: usize,
@@ -376,13 +475,23 @@ impl Staging {
 
     fn copy(&self, context: &ID3D11DeviceContext, source: &ID3D11Texture2D, packed: &mut [u8]) -> Result<()> {
         ensure!(packed.len() == self.row * self.rows, "unexpected readback buffer size");
+        // SAFETY: the staging texture has the source's device, format and dimensions.
+        unsafe { context.CopyResource(&self.texture, source) };
+        self.read(context, packed, self.row)
+    }
+
+    fn read(&self, context: &ID3D11DeviceContext, packed: &mut [u8], row_bytes: usize) -> Result<()> {
+        ensure!(
+            (1..=self.row).contains(&row_bytes)
+                && packed.len().is_multiple_of(row_bytes)
+                && packed.len() / row_bytes <= self.rows,
+            "invalid desktop readback region"
+        );
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let deadline = Instant::now() + Duration::from_millis(350);
-        // SAFETY: the staging texture has the source's device, format and
-        // dimensions. A successful map covers row_pitch * rows, including the
-        // UV plane of NV12. Copy only visible bytes, never row padding.
+        // SAFETY: a successful map covers row_pitch * rows, including the
+        // UV plane of NV12. Skip row padding and any unused part of a tile.
         unsafe {
-            context.CopyResource(&self.texture, source);
             context.Flush();
             loop {
                 match context.Map(
@@ -403,11 +512,11 @@ impl Staging {
             let valid = !mapped.pData.is_null() && pitch >= self.row && pitch <= isize::MAX as usize / self.rows;
             if valid {
                 let bytes = mapped.pData.cast::<u8>();
-                if pitch == self.row {
+                if pitch == row_bytes {
                     std::ptr::copy_nonoverlapping(bytes, packed.as_mut_ptr(), packed.len());
                 } else {
-                    for (index, row) in packed.chunks_exact_mut(self.row).enumerate() {
-                        std::ptr::copy_nonoverlapping(bytes.add(index * pitch), row.as_mut_ptr(), self.row);
+                    for (index, row) in packed.chunks_exact_mut(row_bytes).enumerate() {
+                        std::ptr::copy_nonoverlapping(bytes.add(index * pitch), row.as_mut_ptr(), row_bytes);
                     }
                 }
             }
@@ -456,7 +565,8 @@ fn memory_sample(nv12: &[u8]) -> Result<IMFSample> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::platform::session::Media;
+    use crate::{capture::platform::session::Media, cursor::CursorBitmap};
+    use std::sync::Arc;
     use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
 
     fn contents(sample: &IMFSample) -> Result<Vec<u8>> {
@@ -473,13 +583,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn synthetic_windows_surface_clears_the_entire_frame_on_lock() -> Result<()> {
-        let _media = Media::start()?;
-        // Use a width unlikely to match the driver's copy pitch. This test
-        // exercises staging and scaling without ever opening a desktop.
-        let source = (638, 358);
-        let output = (320, 180);
+    fn red_desktop(source: Size) -> Result<(ID3D11Device, ID3D11Texture2D)> {
         let red = [0u8, 0, 255, 255].repeat((source.0 * source.1) as usize);
         let mut desc = description(source, DXGI_FORMAT_B8G8R8A8_UNORM);
         desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
@@ -508,7 +612,68 @@ mod tests {
             device.CreateTexture2D(&desc, Some(&initial), Some(&mut texture))?;
             device
         };
-        let texture = texture.context("missing synthetic surface")?;
+        Ok((device, texture.context("missing synthetic surface")?))
+    }
+
+    #[test]
+    fn synthetic_windows_cursor_moves_clips_and_disappears_without_changing_the_desktop() -> Result<()> {
+        let _media = Media::start()?;
+        let size = (64, 48);
+        let (device, desktop) = red_desktop(size)?;
+        let mut converter = Converter::new(&device, size, size, false)?;
+        // Exercise both the GPU scratch path and the CPU path even on WARP
+        // systems without any video processor.
+        converter.path = Path::cpu(&device, size, size)?;
+        let mut scratch = Composite::new(&device, size)?;
+        let readback = Staging::new(&device, size, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let mut bgra = vec![0; readback.row * readback.rows];
+        let pristine = contents(&converter.sample(Some(&desktop))?)?;
+        let green = [0u8, 255, 0, 255];
+        let red = [0u8, 0, 255, 255];
+        let bitmap = Arc::new(CursorBitmap {
+            width: 8,
+            height: 8,
+            hot_x: 2,
+            hot_y: 2,
+            bgra: green.repeat(64).into(),
+        });
+        for (point, xs, ys) in [(32768, 30..38, 22..30), (0, 0..6, 0..6), (u16::MAX, 61..64, 45..48)] {
+            let cursor = CursorSample::Visible {
+                x: point,
+                y: point,
+                bitmap: bitmap.clone(),
+            };
+            let image = Overlay::new(&cursor, size).unwrap();
+            let picture = scratch.draw(&converter.context, &desktop, &image)?;
+            readback.copy(&converter.context, picture, &mut bgra)?;
+            let frame = contents(&converter.sample_with_cursor(Some(&desktop), Some(&cursor))?)?;
+            for (index, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
+                let covered = xs.contains(&(index % 64)) && ys.contains(&(index / 64));
+                assert_eq!(*pixel, if covered { green } else { red });
+                assert_eq!(frame[index], if covered { 173 } else { 63 });
+            }
+            let locked = contents(&converter.sample_with_cursor(None, Some(&cursor))?)?;
+            assert_eq!(locked, contents(&converter.sample(None)?)?);
+        }
+        let hidden = converter.sample_with_cursor(Some(&desktop), Some(&CursorSample::Hidden))?;
+        assert_eq!(contents(&hidden)?, pristine);
+        assert_eq!(
+            contents(&converter.sample_with_cursor(Some(&desktop), None)?)?,
+            pristine
+        );
+        readback.copy(&converter.context, &desktop, &mut bgra)?;
+        assert_eq!(bgra, red.repeat(64 * 48));
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_windows_surface_clears_the_entire_frame_on_lock() -> Result<()> {
+        let _media = Media::start()?;
+        // Use a width unlikely to match the driver's copy pitch. This test
+        // exercises staging and scaling without ever opening a desktop.
+        let source = (638, 358);
+        let output = (320, 180);
+        let (device, texture) = red_desktop(source)?;
         let mut converter = Converter::new(&device, source, output, false)?;
         let before = converter.sample(Some(&texture))?;
         let locked = converter.sample(None)?;

@@ -1,10 +1,12 @@
 //! A display ID names a single live lease. A recycled GDI name or a later
 //! session with the same PnP path must never revive an old capture handle.
 mod convert;
+mod cursor;
 mod duplication;
 mod encoder;
 mod session;
 
+pub(crate) use cursor::CursorSampler;
 pub(crate) use session::start_sender_display;
 pub use session::{CaptureSession, start_display};
 
@@ -16,6 +18,7 @@ use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
+use std::time::{Duration, Instant};
 
 static ACTIVE: Mutex<Weak<Binding>> = Mutex::new(Weak::new());
 static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -25,6 +28,14 @@ struct Binding {
     key: String,
     lease: Lease,
     closed: AtomicBool,
+    cursor: Mutex<Option<CursorOutput>>,
+}
+
+#[derive(Clone, Copy)]
+struct CursorOutput {
+    rect: WindowRect,
+    monitor: usize,
+    seen: Instant,
 }
 
 impl Binding {
@@ -91,6 +102,7 @@ impl VirtualDisplay {
                 key: target.key,
                 lease,
                 closed: AtomicBool::new(false),
+                cursor: Mutex::new(None),
             }),
             returned: AtomicBool::new(false),
         };
@@ -167,15 +179,19 @@ impl Drop for VirtualDisplay {
     }
 }
 
-// Until the independent pointer has been negotiated the desktop frames
-// own cursor visibility. A missing sample does not advertise an overlay.
-pub(crate) struct CursorSampler;
-
-impl CursorSampler {
-    pub(crate) fn new(_display: u32) -> Self {
-        Self
+// The cursor poller runs more often than capture. Use only the output
+// confirmed by the live duplication object, without re-enumerating devices.
+fn cursor_monitor(display: u32, rect: WindowRect) -> Option<usize> {
+    let binding = ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()?;
+    if binding.id != display
+        || binding.closed.load(Ordering::Acquire)
+        || binding.lease.cancelled().load(Ordering::Acquire)
+    {
+        return None;
     }
-    pub(crate) fn sample(&mut self, _geometry: super::WindowGeometry) -> Option<crate::cursor::CursorSample> {
-        None
-    }
+    let output = (*binding.cursor.lock().unwrap_or_else(std::sync::PoisonError::into_inner))?;
+    (output.rect == rect && output.seen.elapsed() < Duration::from_millis(500)).then_some(output.monitor)
 }

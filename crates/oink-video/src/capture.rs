@@ -51,7 +51,7 @@ pub struct CaptureCounters {
 pub type FrameCallback = Arc<dyn Fn(EncodedFrame) + Send + Sync>;
 pub type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn normalized_cursor(rect: WindowRect, x: f64, y: f64) -> Option<(u16, u16)> {
     let x = (x - rect.x) / rect.width;
     let y = (y - rect.y) / rect.height;
@@ -834,6 +834,12 @@ pub(crate) use platform::{CursorSampler, start_sender_display};
 #[cfg(all(test, not(windows)))]
 #[path = "capture/windows/encoder/bitstream.rs"]
 mod windows_bitstream;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/cursor/pixels.rs"]
+mod windows_cursor_pixels;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/convert/overlay.rs"]
+mod windows_overlay;
 #[cfg(all(test, not(windows)))]
 #[path = "capture/windows/convert/pixels.rs"]
 mod windows_pixels;

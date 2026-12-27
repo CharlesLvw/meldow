@@ -2,6 +2,7 @@
 //! the most recent raw image is retained. A reference frame is never skipped
 //! after encoding unless the next picture is forced to be an IDR.
 use super::{
+    CursorSampler,
     convert::Converter,
     duplication::{self, Desktop, DesktopState},
     encoder::{self, Encoder},
@@ -10,6 +11,7 @@ use super::{
 use crate::capture::{
     CaptureCounters, EncodedFrame, ErrorCallback, FrameCallback, WindowGeometry, WindowRect, windows_rate,
 };
+use crate::cursor::CursorSample;
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     sync::{
@@ -227,11 +229,12 @@ impl Pipeline {
     fn encode(
         &mut self,
         input: Option<&ID3D11Texture2D>,
+        cursor: Option<&CursorSample>,
         keyframe: bool,
         shared: &Shared,
         repeated: bool,
     ) -> Result<Vec<u8>> {
-        let sample = self.converter.sample(input)?;
+        let sample = self.converter.sample_with_cursor(input, cursor)?;
         {
             let mut stats = lock(&shared.counters);
             stats.target_fps = u64::from(self.fps);
@@ -258,6 +261,8 @@ struct Worker {
     device: ID3D11Device,
     input: (u32, u32),
     latest: Option<ID3D11Texture2D>,
+    sampler: CursorSampler,
+    cursor: Option<CursorSample>,
     try_hardware: bool,
     access: DesktopState,
     last_geometry: Option<WindowGeometry>,
@@ -308,8 +313,9 @@ impl Worker {
                 .is_none_or(|last| last.elapsed() > Duration::from_secs(1));
         let timestamp = Instant::now();
         let input = if black { None } else { self.latest.as_ref() };
+        let cursor = if black { None } else { self.cursor.as_ref() };
         let pipeline = self.pipeline.as_mut().context("encoder unavailable")?;
-        let data = match pipeline.encode(input, force, &self.shared, repeated) {
+        let data = match pipeline.encode(input, cursor, force, &self.shared, repeated) {
             Ok(data) => data,
             Err(error) if pipeline.hardware || force => {
                 // Some MFTs acknowledge ForceKeyFrame but return a delta
@@ -318,7 +324,7 @@ impl Worker {
                 self.try_hardware = false;
                 self.pipeline = None;
                 let mut software = Pipeline::new(&self.device, self.input, config, false)?;
-                let data = software.encode(input, true, &self.shared, repeated)?;
+                let data = software.encode(input, cursor, true, &self.shared, repeated)?;
                 self.pipeline = Some(software);
                 data
             }
@@ -378,6 +384,7 @@ impl Worker {
         (self.invalidate)();
         self.desktop = None;
         self.latest = None;
+        self.cursor = None;
         self.encoder_late = false;
         *lock(&self.shared.bounds) = None;
         self.shared.keyframe.store(true, Ordering::Release);
@@ -392,6 +399,26 @@ impl Worker {
         self.desktop = Some(desktop);
         self.shared.keyframe.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn update_cursor(&mut self, config: Config) -> bool {
+        // Composite at desktop resolution. The colour converter applies the
+        // same scaling to the entire picture, including the pointer.
+        let next = if config.embedded {
+            let physical = WindowGeometry {
+                width: self.input.0,
+                height: self.input.1,
+                ..config.geometry
+            };
+            self.sampler.sample(physical).filter(|s| *s != CursorSample::Hidden)
+        } else {
+            None
+        };
+        if self.cursor == next {
+            return false;
+        }
+        self.cursor = next;
+        true
     }
 
     fn run(&mut self) -> Result<()> {
@@ -477,11 +504,17 @@ impl Worker {
                     continue;
                 }
             };
-            if !fresh && !repeat_due {
+            let moved = self.update_cursor(config);
+            if moved && !fresh {
+                // The clean desktop texture did not change, but the viewer
+                // needs a new picture even on a completely still desktop.
+                lock(&self.shared.counters).screen_frames += 1;
+            }
+            if !fresh && !moved && !repeat_due {
                 continue;
             }
             let started = Instant::now();
-            self.encode(config, !fresh, false)?;
+            self.encode(config, !(fresh || moved), false)?;
             let interval = Duration::from_micros(1_000_000 / u64::from(config.rate()?));
             next_frame = if started > next_frame + interval {
                 started + interval
@@ -548,6 +581,8 @@ pub(crate) fn start_sender_display(
                     device: desktop.device().clone(),
                     desktop: Some(desktop),
                     latest: None,
+                    sampler: CursorSampler::new(display),
+                    cursor: None,
                     try_hardware: true,
                     access: DesktopState::Unlocked,
                     last_geometry: None,
