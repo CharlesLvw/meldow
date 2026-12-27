@@ -18,6 +18,8 @@ mod local_drop;
 mod local_drop_windows;
 #[cfg(any(windows, test))]
 mod menu_icons_windows;
+#[cfg(windows)]
+mod redraw_windows;
 pub mod service;
 pub mod shell_policy;
 #[cfg(any(target_os = "macos", windows, test))]
