@@ -1,5 +1,5 @@
-//! macOS extended-display capture. Call blocking entry points away from the UI thread.
-//! The host must initialize AppKit on its main thread first; Oink's macOS backend
+//! Extended-display capture. Call blocking entry points away from the UI thread.
+//! On macOS the host must initialize AppKit on its main thread first; Oink's macOS backend
 //! already owns that application/run-loop lifetime.
 //!
 //! The native owner serializes capture/encoder work and disables callbacks before
@@ -814,11 +814,17 @@ pub use platform::{
     CaptureSession, VirtualDisplay, is_extended_display, move_window_to_display, restore_window, start_display, windows,
 };
 
+#[cfg(windows)]
+#[path = "capture/windows/mod.rs"]
+mod platform;
+#[cfg(windows)]
+pub use platform::{VirtualDisplay, display_key, is_extended_display};
+
 /// What happened to the windows on an extended display as it closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReturnedWindows {
     pub moved: u32,
-    /// Seen on the display but not moved; macOS relocates them.
+    /// Seen on the display but not moved.
     pub left: u32,
     pub outcome: ReturnOutcome,
 }
@@ -827,7 +833,7 @@ pub enum ReturnOutcome {
     Done,
     /// Mirrored, overlapping or unconfirmed: no window was touched from then on.
     NotDedicated,
-    /// The time budget ran out; the rest is left to macOS.
+    /// The time budget ran out; the rest is left to the OS.
     OutOfTime,
     /// No Accessibility, main thread or no display: nothing was attempted.
     #[default]
@@ -865,8 +871,10 @@ mod unavailable {
             bail!("display capture is available on macOS only")
         }
     }
+    #[cfg(not(windows))]
     #[derive(Debug)]
     pub struct VirtualDisplay;
+    #[cfg(not(windows))]
     impl VirtualDisplay {
         pub fn create(_: u32, _: (u32, u32)) -> Result<Self> {
             bail!("extended displays are available on macOS only")
@@ -890,6 +898,7 @@ mod unavailable {
             ReturnedWindows::default()
         }
     }
+    #[cfg(not(windows))]
     pub fn is_extended_display(_: u32) -> bool {
         false
     }

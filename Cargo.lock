@@ -3893,6 +3893,7 @@ dependencies = [
  "cc",
  "getrandom 0.3.4",
  "oink-foundation",
+ "oink-vdisplay",
  "rtc",
  "serde_json",
  "socket2",

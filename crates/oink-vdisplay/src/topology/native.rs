@@ -1,6 +1,7 @@
 //! All CCD calls run on the interactive worker. Use the same non-virtual
 //! index representation for query, validation and temporary application.
-use super::{Endpoint, Route, State, assess};
+use super::{Endpoint, Route, State, assess, resize};
+use crate::settings::{self, Mode as DisplayMode};
 use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use windows::{
@@ -283,7 +284,7 @@ impl Observed {
             && self.owned.as_ref().map(target) == current.owned.as_ref().map(target)
     }
 
-    fn extension(&self) -> Result<Target> {
+    fn independent(&self) -> Result<(&Path, &Route)> {
         ensure!(
             self.state == State::Independent,
             "unsafe display layout ({:?})",
@@ -303,6 +304,15 @@ impl Observed {
             route.key.starts_with(r"\\?\DISPLAY#") && route.key.is_ascii(),
             "unexpected virtual display identity"
         );
+        ensure!(
+            path.targetInfo.targetAvailable.as_bool(),
+            "virtual monitor is unplugging"
+        );
+        Ok((path, route))
+    }
+
+    fn extension(&self) -> Result<Target> {
+        let (path, route) = self.independent()?;
         let (n, d) = route.refresh;
         let hz = if d == 0 {
             0
@@ -400,32 +410,55 @@ impl Baseline {
         }
     }
 
-    fn extend(&self, instance: &str, active: &Observed, mut path: Path) -> Result<()> {
-        let mut config = self.saved.clone();
+    fn extend(&self, instance: &str, active: &Observed, path: Path) -> Result<()> {
         let rightmost = self
             .routes
             .iter()
             .max_by_key(|r| i64::from(r.x) + i64::from(r.width))
             .context("missing original display")?;
         let right = i32::try_from(i64::from(rightmost.x) + i64::from(rightmost.width))?;
-        // 1080p60 is always the first registered mode. The driver chooses
-        // the matching target signal for the requested source.
-        let data = DISPLAYCONFIG_SOURCE_MODE {
+        // Let Windows select the initial target signal. Once a viewer
+        // reports its size, set_mode specifies the exact registered rate.
+        let mode = DisplayMode {
             width: 1920,
             height: 1080,
+            hz: 0,
+        };
+        self.apply_mode(instance, active, path, (right, rightmost.y), mode)
+    }
+
+    fn apply_mode(
+        &self,
+        instance: &str,
+        active: &Observed,
+        mut path: Path,
+        (x, y): (i32, i32),
+        mode: DisplayMode,
+    ) -> Result<()> {
+        // Append the owned route last, preserving the original paths, priority,
+        // source and target signal modes. Omit ONLY the virtual target signal
+        // so Windows chooses the timing that matches our explicit refresh.
+        let mut config = self.saved.clone();
+        let data = DISPLAYCONFIG_SOURCE_MODE {
+            width: mode.width,
+            height: mode.height,
             pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
-            position: POINTL {
-                x: right,
-                y: rightmost.y,
-            },
+            position: POINTL { x, y },
         };
         path.flags = DISPLAYCONFIG_PATH_ACTIVE;
         path.sourceInfo.Anonymous.modeInfoIdx = config.modes.len() as u32;
         path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
         path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
-        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: mode.hz,
+            Denominator: u32::from(mode.hz != 0),
+        };
+        path.targetInfo.scanLineOrdering = if mode.hz == 0 {
+            DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED
+        } else {
+            DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
+        };
         config.modes.push(Mode {
             infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
             adapterId: path.sourceInfo.adapterId,
@@ -440,6 +473,39 @@ impl Baseline {
             );
             Ok(())
         })
+    }
+
+    /// Set only the live virtual source. No write uses a reusable GDI name.
+    /// Read back the actual desktop, including the effective refresh, before
+    /// reporting new bounds to the encoder or input router.
+    pub fn set_mode(&self, instance: &str, mode: DisplayMode) -> Result<Target> {
+        ensure!(settings::modes().contains(&mode), "unregistered virtual display mode");
+        let active = self.observe(instance)?;
+        let (path, original) = active.independent()?;
+        let previous = active.extension()?;
+        if (previous.width, previous.height, previous.hz) == (mode.width, mode.height, mode.hz) {
+            return Ok(previous);
+        }
+        let origin = resize::position(&self.routes, original, mode)
+            .context("no independent placement for the virtual display")?;
+        self.apply_mode(instance, &active, *path, origin, mode)?;
+        let deadline = Instant::now() + Duration::from_millis(400);
+        loop {
+            let observed = self.observe(instance)?;
+            let (_, current) = observed.independent()?;
+            ensure!(
+                resize::same_binding(original, current),
+                "virtual monitor changed during resize"
+            );
+            let actual = observed.extension()?;
+            if (actual.width, actual.height, actual.hz) == (mode.width, mode.height, mode.hz)
+                || Instant::now() >= deadline
+            {
+                tracing::info!(requested = ?mode, ?actual, "verified virtual display mode");
+                return Ok(actual);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
 
     pub fn check(&self, instance: &str) -> Result<Target> {

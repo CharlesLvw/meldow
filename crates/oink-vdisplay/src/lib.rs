@@ -10,6 +10,8 @@ pub mod device;
 pub mod hardware;
 #[cfg(any(windows, test))]
 pub mod lease;
+#[cfg(any(windows, test))]
+mod return_windows;
 pub mod settings;
 #[cfg(windows)]
 pub mod task;

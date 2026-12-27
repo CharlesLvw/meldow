@@ -2,6 +2,7 @@
 //! alias and is never evidence that a target belongs to this session.
 #[cfg(windows)]
 mod native;
+mod resize;
 #[cfg(windows)]
 pub use native::{Baseline, Target};
 

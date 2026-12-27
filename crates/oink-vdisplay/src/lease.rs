@@ -351,6 +351,14 @@ mod native {
             self.operate(Baseline::check)
         }
 
+        pub fn set_mode(&self, mode: crate::settings::Mode) -> Result<Target> {
+            self.operate(move |baseline, instance| baseline.set_mode(instance, mode))
+        }
+
+        pub fn return_windows(&self) -> Result<(u32, u32)> {
+            self.operate(crate::return_windows::return_windows)
+        }
+
         pub fn cancelled(&self) -> Arc<AtomicBool> {
             self.active().signal.cancelled.clone()
         }

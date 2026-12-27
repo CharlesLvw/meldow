@@ -32,14 +32,19 @@ pub(crate) fn display_serial(peer: DeviceId) -> u32 {
     u32::from_le_bytes([peer.0[0], peer.0[1], peer.0[2], peer.0[3]]).max(1)
 }
 
-/// Only the display UUID supplied by CoreGraphics is a layout identity. The
-/// per-peer serial is an input to display creation, never a screen key.
+/// A layout identity comes from the native display inventory. A serial or
+/// a process-local number is never accepted as a screen key.
 #[cfg(target_os = "macos")]
 fn native_key(display_id: u32) -> Option<String> {
     oink_display::macos_display_key(display_id)
         .filter(|key| oink_foundation::window_share::valid_source_display_key(key))
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn native_key(display_id: u32) -> Option<String> {
+    oink_video::capture::display_key(display_id)
+        .filter(|key| oink_foundation::window_share::valid_windows_display_key(key))
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn native_key(_: u32) -> Option<String> {
     None
 }
@@ -86,6 +91,10 @@ impl ExtendedScreen {
                 DEFAULT_VIDEO_FPS,
             ),
         };
+        #[cfg(windows)]
+        if screen.key.is_none() {
+            return Err(IDENTITY_LOST.into());
+        }
         let bounds = screen.place(node, None)?;
         Ok((screen, bounds))
     }

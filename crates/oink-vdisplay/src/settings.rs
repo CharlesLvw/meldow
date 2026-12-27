@@ -66,6 +66,31 @@ pub fn modes() -> Vec<Mode> {
     modes
 }
 
+/// Compare the aspect-ratio error as a fraction to avoid rounding a near
+/// match into a tie. Only use area to break equal aspect ratios. Prefer a
+/// clock no slower than requested, then fall back to the highest available.
+pub fn select_mode(size: (u32, u32), refresh: u32) -> Mode {
+    let modes = modes();
+    let area = |m: &Mode| m.width * m.height;
+    let error = |m: &Mode| (u64::from(m.width) * u64::from(size.1)).abs_diff(u64::from(m.height) * u64::from(size.0));
+    let chosen = modes
+        .iter()
+        .filter(|m| m.width <= size.0 && m.height <= size.1)
+        .min_by(|a, b| {
+            (error(a) * u64::from(b.height))
+                .cmp(&(error(b) * u64::from(a.height)))
+                .then_with(|| area(b).cmp(&area(a)))
+        })
+        .or_else(|| modes.iter().min_by_key(|m| area(m)))
+        .expect("the driver always has at least its safe default");
+    modes
+        .iter()
+        .copied()
+        .filter(|m| (m.width, m.height) == (chosen.width, chosen.height))
+        .min_by_key(|m| (m.hz < refresh, m.hz.abs_diff(refresh)))
+        .expect("the chosen resolution has a refresh rate")
+}
+
 fn friendly_name(gpu: Option<&str>) -> String {
     let name = gpu
         .filter(|s| !s.trim().is_empty() && !s.contains(['\u{fffe}', '\u{ffff}']) && !s.chars().any(char::is_control))
@@ -106,6 +131,32 @@ pub fn settings_xml(gpu: Option<&str>) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn registered_modes_preserve_shape_and_use_available_refresh() {
+        for (width, height, hz, expected) in [
+            (1600, 900, 60, (1600, 900, 60)),
+            (1600, 900, 120, (1600, 900, 120)),
+            (1600, 900, 90, (1600, 900, 120)),
+            (1600, 900, 165, (1600, 900, 144)),
+            (2880, 1800, 120, (2880, 1800, 60)),
+            (3840, 2160, 144, (3840, 2160, 60)),
+            (1920, 1200, 0, (1920, 1200, 60)),
+            (320, 180, 60, (960, 600, 60)),
+            (1784, 1004, 60, (1600, 900, 60)),
+            (2560, 1664, 120, (2560, 1664, 120)),
+        ] {
+            let chosen = select_mode((width, height), hz);
+            assert_eq!(
+                (chosen.width, chosen.height, chosen.hz),
+                expected,
+                "{width}x{height}@{hz}"
+            );
+        }
+        for m in modes() {
+            assert_eq!(select_mode((m.width, m.height), m.hz), m);
+        }
+    }
 
     #[test]
     fn each_size_has_a_safe_rate_and_all_modes_fit_the_driver_and_encoder() {
