@@ -1,5 +1,6 @@
-//! The separate cursor is a small, click-through child of the picture window.
-//! Moving it neither touches the video texture nor wakes the decoder.
+//! The separate cursor is a small child of the picture window, which is
+//! disabled: neither of them ever takes the mouse. Moving the cursor neither
+//! touches the video texture nor wakes the decoder.
 
 use super::window::client_size;
 use crate::{CursorBitmap, CursorOverlay, cursor_origin, fit};
@@ -12,10 +13,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, MA_NOACTIVATE, PostMessageW, RegisterClassExW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
+    WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
 
@@ -95,6 +96,11 @@ impl CursorWindow {
             hwnd: hwnd.0 as isize,
             updates: Mutex::new(Updates::default()),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle(&self) -> isize {
+        self.hwnd
     }
 
     pub(super) fn set_cursor(&self, parent: HWND, cursor: Option<CursorOverlay>) {
@@ -333,8 +339,6 @@ fn copy_bitmap(source: (i32, i32), target: (i32, i32), bgra: &[u8], pixels: &mut
 
 extern "system" fn cursor_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             // SAFETY: the system passes the layer's own handle.

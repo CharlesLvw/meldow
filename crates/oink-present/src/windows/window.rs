@@ -1,5 +1,10 @@
-//! The picture's own child window. It only shows pixels: the mouse passes
-//! through to the viewer window, which keeps focus and activation.
+//! The picture's own child window. It only shows pixels: it is disabled, so the
+//! mouse goes to the page underneath and the viewer keeps focus and activation.
+//!
+//! The page's windows belong to the browser's process. `HTTRANSPARENT` hands a
+//! message on only within one thread: answered here, both threads leave the
+//! message to the other one, and on Windows 10 a single click in the picture
+//! then blocks the title bar, the toolbar and all other input of the viewer.
 
 use super::cursor::{CursorWindow, UPDATE_CURSOR};
 use crate::{CursorOverlay, Rect};
@@ -12,10 +17,9 @@ use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HBRUSH, SetWind
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HTTRANSPARENT, HWND_TOP, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_NOPARENTNOTIFY,
+    HWND_TOP, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY,
+    WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{PCWSTR, w};
 
@@ -72,7 +76,7 @@ impl PictureWindow {
                 WS_EX_NOPARENTNOTIFY,
                 CLASS_NAME,
                 PCWSTR::null(),
-                WS_CHILD | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
                 0,
                 0,
                 width.max(1) as i32,
@@ -230,8 +234,6 @@ pub(super) fn client_size(hwnd: isize) -> Option<(u32, u32)> {
 
 extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
-        // The viewer window underneath handles the mouse, on the same thread.
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             // SAFETY: the system passes this window's own live handle.
@@ -309,5 +311,149 @@ fn shared_for_message(hwnd: HWND) -> Option<Arc<Shared>> {
         }
         Arc::increment_strong_count(shared);
         Some(Arc::from_raw(shared))
+    }
+}
+
+/// Needs an interactive desktop session, as the viewer's other window tests do.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CursorBitmap;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WS_VISIBLE, WindowFromPoint,
+    };
+
+    const TEST_CLASS: PCWSTR = w!("MeldowExtendedDisplayTest");
+    const AREA: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 240,
+        height: 160,
+    };
+
+    extern "system" fn test_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: default handling of the test windows' own messages.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    fn test_window(parent: Option<HWND>, style: WINDOW_STYLE, extended: WINDOW_EX_STYLE) -> HWND {
+        // SAFETY: a plain window of the registered class, owned by the calling thread.
+        unsafe {
+            CreateWindowExW(
+                extended,
+                TEST_CLASS,
+                PCWSTR::null(),
+                style | WS_VISIBLE,
+                if parent.is_some() { 0 } else { 60 },
+                if parent.is_some() { 0 } else { 60 },
+                AREA.width,
+                AREA.height,
+                parent,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("test window")
+    }
+
+    fn pump() {
+        let mut message = MSG::default();
+        // SAFETY: `message` is a valid out-pointer; only the calling thread's messages are handled.
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: a message just taken from this thread's queue.
+            unsafe { DispatchMessageW(&message) };
+        }
+    }
+
+    fn window_at(x: i32, y: i32) -> isize {
+        // SAFETY: a query without preconditions.
+        unsafe { WindowFromPoint(POINT { x, y }) }.0 as isize
+    }
+
+    /// The page belongs to the browser's process; a window of another thread
+    /// stands in for it here. Windows asks each of the two threads whose mouse
+    /// it is, so both have to find the page, never the picture over it.
+    #[test]
+    fn every_thread_finds_the_page_under_the_picture_and_its_cursor() {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(test_procedure),
+            lpszClassName: TEST_CLASS,
+            ..Default::default()
+        };
+        // SAFETY: the class name and the procedure are static.
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        let viewer = test_window(None, WS_POPUP, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        let parent = viewer.0 as isize;
+        let centre = (60 + AREA.width / 2, 60 + AREA.height / 2);
+        let (created, page) = mpsc::channel();
+        let (ask, asked) = mpsc::channel::<()>();
+        let browser = std::thread::spawn(move || {
+            let page = test_window(Some(HWND(parent as _)), WS_CHILD, WINDOW_EX_STYLE::default());
+            created.send(page.0 as isize).unwrap();
+            while asked.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                pump();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let found = window_at(centre.0, centre.1);
+            // SAFETY: this thread's own window.
+            let _ = unsafe { DestroyWindow(page) };
+            found
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let wait_for = |what: &str, ready: &mut dyn FnMut() -> bool| {
+            // A window's child on another thread messages it: keep answering.
+            while !ready() {
+                assert!(Instant::now() < deadline, "{what}");
+                pump();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut found = None;
+        wait_for("the page's window", &mut || {
+            found = page.try_recv().ok();
+            found.is_some()
+        });
+        let page = found.unwrap();
+
+        let picture = PictureWindow::create(parent).unwrap();
+        picture.place(AREA, true);
+        picture.picture_size((640, 360));
+        picture.set_cursor(Some(CursorOverlay {
+            x: 32_768,
+            y: 32_768,
+            bitmap: Arc::new(CursorBitmap {
+                width: 16,
+                height: 16,
+                hot_x: 8,
+                hot_y: 8,
+                bgra: vec![255; 16 * 16 * 4].into(),
+            }),
+        }));
+        // A test program without a manifest gets no separate cursor on x64.
+        let cursor = picture.shared.cursor.as_ref().map(CursorWindow::handle);
+        // SAFETY: queries of windows that this thread owns.
+        let shown = |window: isize| unsafe { IsWindowVisible(HWND(window as _)) }.as_bool();
+        wait_for("the picture and its cursor", &mut || {
+            shown(picture.handle()) && cursor.is_none_or(shown)
+        });
+
+        let here = window_at(centre.0, centre.1);
+        ask.send(()).unwrap();
+        wait_for("the browser's answer", &mut || browser.is_finished());
+        let there = browser.join().unwrap();
+        // SAFETY: this thread's own window; the picture is its child and goes with it.
+        let _ = unsafe { DestroyWindow(viewer) };
+        assert_eq!(
+            (here, there),
+            (page, page),
+            "the picture {} must not take the mouse on any thread",
+            picture.handle()
+        );
     }
 }

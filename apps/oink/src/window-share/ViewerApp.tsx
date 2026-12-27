@@ -94,7 +94,7 @@ export function ViewerApp() {
         if (!stopped) setNativeStatus(current => newerNativeStatus(current, event.payload));
       });
       if (stopped) { unlistenNative(); return; }
-      // A native child window or the remote input route can consume pointer events.
+      // The remote input route can consume pointer events, so the window reports them.
       unlistenToolbar = await listen<boolean>('viewer-toolbar', event => {
         if (!stopped) setControls(event.payload);
       });
@@ -131,12 +131,14 @@ export function ViewerApp() {
       else if (bottom > 48) setControls(false);
     };
     window.addEventListener('keydown', onKey);
-    window.addEventListener('pointermove', onPointer);
+    // Over a native picture the window alone decides. Unlike this page it also
+    // notices a pointer that leaves across the bottom edge.
+    if (!native) window.addEventListener('pointermove', onPointer);
     return () => {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointermove', onPointer);
     };
-  }, [fullscreen, changeFullscreen]);
+  }, [fullscreen, native, changeFullscreen]);
   useEffect(() => {
     const element = video.current;
     if (receiver !== 'page' || !element || !session?.id || ended) return;

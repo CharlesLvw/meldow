@@ -218,6 +218,9 @@ it('reveals controls above native video without resizing the stream or forwardin
   expect(view.container.querySelector('main')?.dataset.fullscreen).toBe('true');
   const size = { viewport_width: 1706.67, viewport_height: 960, stage_width: 1706.67, stage_height: 960 };
   expect(latest()).toMatchObject({ ...size, overlay_height: 0, media_ready: true });
+  // The page cannot see the pointer leave across the bottom edge; the window can.
+  fireEvent(window, new MouseEvent('pointermove', { clientY: window.innerHeight - 2 }));
+  expect(view.queryByRole('button', { name: 'Exit full screen' })).toBeNull();
   act(() => native.toolbar?.({ payload: true }));
   expect(view.getByRole('button', { name: 'Exit full screen' })).toBeTruthy();
   expect(latest()).toMatchObject({ ...size, overlay_height: 44, media_ready: false });
