@@ -18828,6 +18828,35 @@
       ]
     },
     {
+      "id": "native:Virtual-Display-Driver@26.12.3",
+      "name": "Virtual Display Driver",
+      "version": "26.12.3",
+      "ecosystem": "native",
+      "repository": "https://github.com/VirtualDrivers/Virtual-Display-Driver",
+      "source": {
+        "url": "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip",
+        "integrity": "sha256:9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "licenseFiles": [
+        {
+          "path": "licenses/texts/c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03.txt",
+          "sha256": "c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
+        }
+      ],
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "windows-x64"
+      ],
+      "copyright": [
+        "Copyright (c) 2024 Virtual Display"
+      ]
+    },
+    {
       "id": "native:WixToolset.Firewall.wixext@5.0.2",
       "name": "WixToolset.Firewall.wixext custom actions",
       "version": "5.0.2",

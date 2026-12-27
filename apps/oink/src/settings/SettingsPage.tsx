@@ -9,6 +9,7 @@ import type { ReceivedFilesCleanup } from '../api/types';
 import { api as backend, shell } from '../api/client';
 import { agent, useAgent } from '../api/store';
 import { MicrophoneInput } from './MicrophoneInput';
+import { DisplayDriverControl, displayDriverDescription } from './DisplayDriver';
 import { DeviceRoles } from './DeviceRoles';
 import { ScreenPointerGains } from './ScreenPointerGains';
 import { VirtualMicrophoneDescription, VirtualMicrophone, MicrophonePermission } from './VirtualMicrophone';
@@ -86,6 +87,14 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     const [logDraft,setLogDraft] = useState(prefs.logMaxMb);
     useEffect(()=>setLogDraft(prefs.logMaxMb),[prefs.logMaxMb]);
     const agentState = useAgent();
+    useEffect(() => {
+        if (!open || platform !== 'win') return;
+        // Both the search rail and the settings page use this snapshot. Older
+        // backends do not expose the driver interface.
+        void agent.refresh('displayDriver', backend.displayDriverStatus).catch(() => {
+            if (agent.get().displayDriver) agent.adopt('displayDriver', null);
+        });
+    }, [open, platform]);
     const { theme, setTheme, accent, setAccent, motion, setMotion } = useOink();
     const scroller = useRef<HTMLDivElement | null>(null);
     const uid = useId();
@@ -372,6 +381,13 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             case 'screenPointerGains': return { node: <ScreenPointerGains/>, panel: true };
             case 'pointerGain':
                 return { node: <GainControl label={label} value={prefs.pointerGain} onChange={(v) => set('pointerGain', v)} onCommit={(v) => onLog(tr('被控时指针速度增益 → {0}x', v.toFixed(2)))}/> };
+            case 'displayDriver': {
+                const status = agentState.displayDriver;
+                return status ? {
+                    desc: hl(displayDriverDescription(status), query),
+                    node: <DisplayDriverControl status={status}/>,
+                } : { node: null };
+            }
             case 'virtualMicrophone': return {desc:<VirtualMicrophoneDescription windows={platform==='win'}/>,node:<VirtualMicrophone windows={platform==='win'} active={open}/>};
             case 'microphoneInput': return {node:<MicrophoneInput/>};
             case 'microphonePermission': return {node:<MicrophonePermission/>};

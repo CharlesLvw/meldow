@@ -24,6 +24,7 @@ afterEach(() => {
   agent.adopt('cards', null);
   agent.adopt('permissions', []);
   agent.adopt('report', null);
+  agent.adopt('displayDriver', null);
 });
 
 function Rail({ platform, jump }: { platform: 'win' | 'mac'; jump: (section: SectionId) => void }) {
@@ -35,6 +36,7 @@ function Rail({ platform, jump }: { platform: 'win' | 'mac'; jump: (section: Sec
 
 it.each(['zh-Hans', 'en'])('keeps all applicable categories and their original controls in %s', language => {
   setLanguage(language);
+  agent.adopt('displayDriver', { state: 'not_installed', confirmed: false });
   for (const platform of ['mac', 'win'] as const) {
     const { unmount } = render(<Rail platform={platform} jump={vi.fn()}/>);
     const buttons = within(screen.getByRole('navigation')).getAllByRole('button');

@@ -3525,6 +3525,7 @@ dependencies = [
  "oink-telemetry",
  "oink-test-support",
  "oink-update",
+ "oink-vdisplay",
  "oink-video",
  "oink-winsvc",
  "resvg",
@@ -3870,6 +3871,17 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "url",
+]
+
+[[package]]
+name = "oink-vdisplay"
+version = "0.4.9"
+dependencies = [
+ "anyhow",
+ "serde",
+ "sha2",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

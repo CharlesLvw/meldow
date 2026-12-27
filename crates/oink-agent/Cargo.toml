@@ -27,6 +27,7 @@ oink-network.workspace = true
 oink-protocol.workspace = true
 oink-audio.workspace = true
 oink-video.workspace = true
+oink-vdisplay.workspace = true
 oink-autostart.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -126,6 +126,8 @@ export const SECTIONS: SectionMeta[] = [
         items: [
             { id: 'manageLayouts', get label() { return tr('保存的布局'); }, get desc() { return tr('调整排列会自动保存到当前布局；切换布局会恢复它保存的排列'); }, get keywords() { return tr('布局 保存 切换 新建 重命名 删除 方案 预设 profile'); } },
             { id: 'syncSystemArrangement', get label() { return tr('允许修改本机系统屏幕排列'); }, get desc() { return tr('本机有多个屏幕时，在布局页进行的调整同步到系统屏幕排列'); }, get keywords() { return tr('显示器 屏幕 排列 系统设置 多屏 主屏 副屏 拼接 位置 允许 权限 同步调整系统屏幕排列 display arrangement'); } },
+            { id: 'displayDriver', only: 'win', get label() { return tr('提供扩展屏'); },
+              get keywords() { return tr('虚拟显示器 扩展桌面 驱动 安装 卸载 更新 修复'); } },
             // Remote pointer speed: how fast other devices' pointers cross this computer's screens.
             { id: 'pointerGain', get label() {
                     return tr('被控时指针速度增益');
@@ -377,6 +379,7 @@ export function settingsIndex(
     ];
     const sections = sectionsFor(platform, shortcuts).map(s => ({
         ...s, items: s.items.filter(item => (item.id !== 'perm-network' || networkApplicable)
+            && (item.id !== 'displayDriver' || (state.displayDriver && state.displayDriver.state !== 'unsupported'))
             && (item.id !== 'syncSystemArrangement' || arrangement?.availability !== 'unsupported')
             && (item.id !== 'hideSponsor' || sponsor)
             && (item.id !== 'crashReports' || reports)

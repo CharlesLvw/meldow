@@ -423,6 +423,15 @@ impl RemoteApi {
 }
 
 impl AgentApi for RemoteApi {
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.call(Request::DisplayDriverStatus)
+    }
+    fn change_display_driver(&self, change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        self.call(match change {
+            oink_vdisplay::Change::Install => Request::InstallDisplayDriver,
+            oink_vdisplay::Change::Uninstall => Request::UninstallDisplayDriver,
+        })
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         self.call(Request::WindowDisplayAccess)
     }

@@ -19,6 +19,7 @@ pub mod config_module;
 mod connection_quality;
 pub mod device_cards;
 pub mod device_controls;
+mod display_driver;
 mod dnd;
 mod event_delivery;
 #[cfg(target_os = "macos")]

@@ -12,9 +12,10 @@ FILES = {
     'NOTICE', 'LICENSE', 'LICENSE-ADDITIONAL-TERMS.md',
     'AudioPlugin/VBCABLE_Driver_Pack45.zip',
 }
+DISPLAY_DRIVER = 'DisplayDriver/VirtualDisplayDriver-x64.Driver.Only.zip'
 
 
-def relative_file(directory, name, directories):
+def relative_file(directory, name, directories, *, display_driver=False):
     parts, seen = [name], set()
     while directory != 'INSTALLFOLDER':
         if directory in seen or directory not in directories:
@@ -35,12 +36,12 @@ def relative_file(directory, name, directories):
                 raise ValueError('invalid resource component')
         if path == 'files.json' or path.startswith('maintenance/'):
             raise ValueError('reserved resource path')
-    if path not in FILES and not path.startswith('licenses/'):
+    if path not in FILES and not path.startswith('licenses/') and not (display_driver and path == DISPLAY_DRIVER):
         raise ValueError('path not admitted by the Meldow installer')
     return path
 
 
-def verify_file_table(tables):
+def verify_file_table(tables, *, display_driver=False):
     """Inspect actual MSI File/Component/Directory rows, never source filenames."""
     directories = {row[0]: (row[1], row[2].split('|')[-1])
                    for row in tables['Directory']}
@@ -50,9 +51,12 @@ def verify_file_table(tables):
     paths, errors = [], []
     for row in tables['File']:
         try:
-            paths.append(relative_file(components[row[1]], row[2].split('|')[-1], directories))
+            paths.append(relative_file(components[row[1]], row[2].split('|')[-1], directories,
+                                       display_driver=display_driver))
         except (KeyError, ValueError) as error:
             errors.append(f'{row[0]} ({row[2]}): {error}')
+    if paths.count(DISPLAY_DRIVER) != int(display_driver):
+        errors.append('wrong number of display driver archives')
     if errors:
         raise RuntimeError('Unexpected Meldow MSI payload: ' + '; '.join(errors))
     return paths

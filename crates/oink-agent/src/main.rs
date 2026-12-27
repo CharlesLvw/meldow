@@ -49,8 +49,21 @@ enum DiagnosticsCmd {
     Off,
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DriverCommand {
+    Install,
+    Uninstall,
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    DisplayDriver {
+        #[arg(value_enum)]
+        action: DriverCommand,
+    },
     /// Internal continuation; requires the installed elevated executable on Windows.
     #[cfg(windows)]
     #[command(hide = true)]
@@ -343,6 +356,18 @@ fn execute() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(error.exit_code() as u8));
         }
     };
+    #[cfg(windows)]
+    if let Cmd::DisplayDriver { action } = &cli.cmd {
+        anyhow::ensure!(
+            cli.home.is_none() && env!("OINK_RELEASE_VERSION").ends_with("-test"),
+            "invalid display driver command"
+        );
+        let change = match action {
+            DriverCommand::Install => oink_vdisplay::Change::Install,
+            DriverCommand::Uninstall => oink_vdisplay::Change::Uninstall,
+        };
+        return Ok(ExitCode::from(oink_vdisplay::device::complete(change)?));
+    }
     // The elevated installer must not read/write the user's Meldow state or start
     // networking, logging, desktop backends or ordinary CLI configuration.
     #[cfg(windows)]
@@ -410,6 +435,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     let mut cfg = AgentConfig::load()?;
     match cli.cmd {
+        #[cfg(windows)]
+        Cmd::DisplayDriver { .. } => unreachable!("handled before CLI state initialization"),
         #[cfg(windows)]
         Cmd::CompleteMicrophoneInstallation { .. } => unreachable!("handled before CLI state initialization"),
         #[cfg(windows)]

@@ -792,6 +792,16 @@ fn remote_api_calls_subscribes_and_sees_stop() {
     let remote = RemoteApi::new(&dir);
     // No peers yet. The local service and UI must agree on an empty list,
     // including the two legacy queries still used by older clients.
+    assert_eq!(
+        remote.display_driver_status().unwrap(),
+        oink_vdisplay::Status::default()
+    );
+    for change in [oink_vdisplay::Change::Install, oink_vdisplay::Change::Uninstall] {
+        assert!(matches!(
+            remote.change_display_driver(change),
+            Err(ApiError::Unsupported { .. })
+        ));
+    }
     assert!(remote.window_share_directions().unwrap().is_empty());
     assert!(remote.window_share_peers().unwrap().is_empty());
     assert!(remote.window_share_sources().unwrap().is_empty());

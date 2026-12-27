@@ -1847,6 +1847,14 @@ pub enum DisplayReason {
 /// 界面调用服务进程的接口。实现必须线程安全；命令可能阻塞（例如 `connect_by_ip` 等待网络），
 /// 界面在后台线程调用。
 pub trait AgentApi: Send + Sync {
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        Ok(oink_vdisplay::Status::default())
+    }
+    fn change_display_driver(&self, _change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        Err(ApiError::Unsupported {
+            message: "Display driver installation unavailable".into(),
+        })
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         Ok(Vec::new())
     }
@@ -2222,6 +2230,9 @@ pub trait AgentApi: Send + Sync {
 #[serde(tag = "method", content = "params", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    DisplayDriverStatus,
+    InstallDisplayDriver,
+    UninstallDisplayDriver,
     WindowDisplayAccess,
     SetWindowDisplayAccess {
         peer: DeviceKey,
@@ -2555,6 +2566,7 @@ pub enum Request {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum Reply {
+    DisplayDriver(oink_vdisplay::Status),
     WindowDisplayAccess(Vec<DisplayAccess>),
     WindowShareDirections(Vec<DisplayDirections>),
     WindowSharePeers(Vec<DeviceKey>),
@@ -2620,6 +2632,13 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
     use Request as R;
     let unit = |r: ApiResult<()>| r.map(|()| Reply::Unit);
     match req {
+        R::DisplayDriverStatus => api.display_driver_status().map(Reply::DisplayDriver),
+        R::InstallDisplayDriver => api
+            .change_display_driver(oink_vdisplay::Change::Install)
+            .map(Reply::DisplayDriver),
+        R::UninstallDisplayDriver => api
+            .change_display_driver(oink_vdisplay::Change::Uninstall)
+            .map(Reply::DisplayDriver),
         R::WindowDisplayAccess => api.window_display_access().map(Reply::WindowDisplayAccess),
         R::SetWindowDisplayAccess { peer, scope, allowed } => api
             .set_window_display_access(peer, scope, allowed)
