@@ -193,6 +193,7 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> objc2_app_kit::NSApplicationTerminateReply {
             if crate::update::installation_termination() {
+                tracing::info!("quit request for the approved installation");
                 crate::update::request_native_termination();
                 return objc2_app_kit::NSApplicationTerminateReply::TerminateLater;
             }

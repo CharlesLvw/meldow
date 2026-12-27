@@ -116,6 +116,30 @@ impl Controller {
         self.status.error = None;
         Ok(true)
     }
+    /// Starts the download of the offer on the screen. `true` asks for a look
+    /// at the feed first: the offer is old enough for a newer version to have
+    /// replaced it, and the download takes the version found then. That look
+    /// is part of the download for the person, so the phase says so already.
+    #[cfg(not(windows))]
+    fn begin_download(&mut self, now: i64) -> bool {
+        if self.status.phase != Phase::Available || !self.status.offer_outdated(now) {
+            return false;
+        }
+        self.status.phase = Phase::Downloading;
+        self.status.progress = Some(0);
+        self.status.error = None;
+        true
+    }
+    /// The feed offers `candidate`. One that a download was waiting for is
+    /// `taken` at once. Any other waits for the person.
+    #[cfg(all(not(windows), any(feature = "sparkle", test)))]
+    fn found(&mut self, candidate: Candidate, taken: bool, now: i64) {
+        self.status.candidate = Some(candidate);
+        self.status.phase = if taken { Phase::Downloading } else { Phase::Available };
+        self.status.progress = Some(0);
+        self.status.error = None;
+        self.status.checked_at = Some(now);
+    }
     #[cfg(not(windows))]
     fn begin_install(&mut self, expected_build: u64) -> Result<(), Error> {
         if self.installing {
@@ -256,7 +280,8 @@ impl Node {
                     if state.status.candidate.is_none() {
                         return Err(api_error(Error::Policy));
                     }
-                    crate::backend::on_main(native::download);
+                    let again = state.begin_download(now());
+                    crate::backend::on_main(move || native::download(again));
                 }
                 Command::Install { expected_build } => {
                     state.begin_install(expected_build).map_err(api_error)?;
@@ -473,6 +498,22 @@ pub(crate) fn request_native_termination() {
         node.request_stop();
     }
 }
+/// Sparkle's installer has finished its preparation and waits for this process
+/// to end. Its helper asks the application to quit with one Apple event, and
+/// the installer waits for the exit without a time limit. That event has
+/// failed to arrive, and the update then hung until somebody asked again.
+/// Nothing more is expected of this process by then, so an approved
+/// installation stops the backend itself. A quit request that still arrives
+/// finds the stop under way and waits for its end.
+#[cfg(all(not(windows), any(feature = "sparkle", test)))]
+fn installer_waits(node: &Node) -> bool {
+    let approved = installation_termination();
+    if approved {
+        tracing::info!(step = "installer_waits", "upgrade stops the backend");
+        node.request_stop();
+    }
+    approved
+}
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -587,7 +628,7 @@ mod native {
     #[cfg(not(windows))]
     pub fn check() {}
     #[cfg(not(windows))]
-    pub fn download() {}
+    pub fn download(_: bool) {}
     pub fn cancel() {}
     #[cfg(not(windows))]
     pub fn install() -> bool {
@@ -829,6 +870,95 @@ mod tests {
         assert!(!controller.ready);
         assert_eq!(controller.status.phase, Phase::Failed);
         assert_eq!(controller.status.error, Some(Error::Transaction));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_download_of_an_old_offer_takes_the_version_that_a_new_look_finds() {
+        let offer = |build: u64, version: &str| Candidate {
+            local_package: false,
+            build,
+            version: version.into(),
+            size: 1,
+            published_at: None,
+            severity: oink_update::feed::Severity::Normal,
+            notes: serde_json::from_value(serde_json::json!({"en":"Fixes","zh-Hans":"修复"})).unwrap(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut controller = Controller::load(dir.path());
+        let found = 1_000;
+        controller.found(offer(31, "0.1.1"), false, found);
+        assert_eq!(controller.status.phase, Phase::Available);
+        assert_eq!(controller.status.checked_at, Some(found));
+        // An offer of a few minutes ago is downloaded as it is.
+        assert!(!controller.begin_download(found + 599));
+        assert_eq!(controller.status.phase, Phase::Available);
+        // Two days later a newer version may have replaced it. The look at
+        // the feed belongs to the download: a check joins it, and a second
+        // click starts nothing.
+        let later = found + 2 * 86_400;
+        assert!(controller.begin_download(later));
+        assert_eq!(controller.status.phase, Phase::Downloading);
+        assert_eq!(controller.status.progress, Some(0));
+        assert_eq!(controller.begin_check(), Ok(false));
+        assert!(!controller.begin_download(later));
+        controller.found(offer(32, "0.1.2"), true, later);
+        assert_eq!(controller.status.phase, Phase::Downloading);
+        assert_eq!(controller.status.candidate.as_ref().map(|c| c.build), Some(32));
+        assert_eq!(controller.status.checked_at, Some(later));
+        // Only an offer that waits for the person starts a download.
+        for phase in [
+            Phase::Idle,
+            Phase::Checking,
+            Phase::Downloading,
+            Phase::Verifying,
+            Phase::Ready,
+            Phase::Installing,
+            Phase::Failed,
+        ] {
+            controller.status.phase = phase;
+            assert!(!controller.begin_download(later + 2 * 86_400));
+            assert_eq!(controller.status.phase, phase);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_approved_installation_stops_the_backend_once_the_installer_waits() {
+        use std::sync::Arc;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let node = runtime
+            .block_on(Node::start(crate::node::NodeOptions {
+                net: oink_test_support::network_config(directory.path().into(), "installer-waits", 0),
+                input: Arc::new(oink_test_support::input::FakeInput::new()),
+                displays: vec![],
+                display_backend: None,
+                clipboard: None,
+                mode_switch_in_callback: true,
+                capture_reports_key_repeat: true,
+                cursor_trail: false,
+            }))
+            .unwrap();
+        // Without an approval the backend keeps running.
+        assert!(!installer_waits(&node));
+        assert!(!*node.stop_receiver().borrow());
+        let gate = maintenance::Gate::default();
+        gate.close_for_update(0).unwrap();
+        *APPROVED.lock().unwrap() = Some(Prepared {
+            node: node.clone(),
+            gate,
+            generation: 0,
+            expires: Instant::now() + PREPARATION_BUDGET,
+            consumed: false,
+            #[cfg(target_os = "macos")]
+            provider: None,
+        });
+        // The quit request of Sparkle's helper is not needed for the stop.
+        assert!(installer_waits(&node));
+        assert!(*node.stop_receiver().borrow());
+        drop(APPROVED.lock().unwrap().take());
+        runtime.block_on(node.shutdown());
     }
 
     #[cfg(target_os = "macos")]

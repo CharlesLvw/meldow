@@ -596,10 +596,12 @@ struct Selected {
     release: Release,
     prepared: Option<worker::PreparedPackage>,
 }
-fn check_feed(state: &Arc<Mutex<State>>, roots: &Roots) -> Result<Option<Selected>, Error> {
+/// Reads the feed and selects the release for this computer. `taking` says that
+/// a download asked for this look, which the person then sees as a download.
+fn check_feed(state: &Arc<Mutex<State>>, roots: &Roots, taking: bool) -> Result<Option<Selected>, Error> {
     let (policy, installed, revision) = {
         let mut state = state.lock().unwrap();
-        state.status.phase = Phase::Checking;
+        state.status.phase = if taking { Phase::Downloading } else { Phase::Checking };
         state.last_check = Some(Instant::now());
         (state.policy.clone(), state.status.current_build, state.revision)
     };
@@ -650,7 +652,7 @@ fn check_feed(state: &Arc<Mutex<State>>, roots: &Roots) -> Result<Option<Selecte
         notes: Some(release.notes.clone()),
     });
     state.status.phase = if release.is_some() {
-        Phase::Available
+        if taking { Phase::Downloading } else { Phase::Available }
     } else if state.status.error.is_some() {
         Phase::Failed
     } else {
@@ -843,30 +845,48 @@ fn engine(state: Arc<Mutex<State>>, wake: Arc<super::super::wake::Event>) {
                 match command {
                     Command::Check => {
                         selected = None;
-                        selected = check_feed(&state, roots.as_ref().map_err(|e| *e)?)?;
+                        selected = check_feed(&state, roots.as_ref().map_err(|e| *e)?, false)?;
                     }
                     Command::Download => {
-                        let candidate = selected.as_mut().ok_or(Error::Policy)?;
-                        if candidate.prepared.is_none() {
-                            // Only this engine starts staging. Join any background
-                            // collection before touching a new artifact, without
-                            // holding State or delaying UI/status requests.
-                            let _ = finish_housekeeping(&mut housekeeping);
-                            {
-                                // A new attempt replaces the previous failure;
-                                // otherwise Ready would still carry its error.
-                                let mut state = state.lock().unwrap();
-                                state.status.phase = Phase::Downloading;
-                                state.status.error = None;
-                                state.status.progress = Some(0);
+                        let offer = selected.as_ref().ok_or(Error::Policy)?;
+                        // An offer of the feed stays for up to a day, and a newer
+                        // version may have replaced it. Look again and download
+                        // the version found then. When that look fails, the offer
+                        // is downloaded as it was before this look existed.
+                        let outdated = offer.manifest.is_some()
+                            && offer.prepared.is_none()
+                            && state.lock().unwrap().status.offer_outdated(now());
+                        if outdated {
+                            match check_feed(&state, roots.as_ref().map_err(|e| *e)?, true) {
+                                Ok(newest) => selected = newest,
+                                // A later command owns the status.
+                                Err(Error::Busy) => return Err(Error::Busy),
+                                Err(error) => tracing::warn!(%error, "update offer could not be looked up again"),
                             }
-                            download(candidate, roots.as_ref().map_err(|e| *e)?, &state)?;
-                            let current = state.lock().unwrap();
-                            verification_current(&current, revision)?;
                         }
-                        let mut state = state.lock().unwrap();
-                        state.status.phase = Phase::Ready;
-                        state.status.progress = None;
+                        // Without an offer, the look has reported that nothing is left to download.
+                        if let Some(candidate) = selected.as_mut() {
+                            if candidate.prepared.is_none() {
+                                // Only this engine starts staging. Join any background
+                                // collection before touching a new artifact, without
+                                // holding State or delaying UI/status requests.
+                                let _ = finish_housekeeping(&mut housekeeping);
+                                {
+                                    // A new attempt replaces the previous failure;
+                                    // otherwise Ready would still carry its error.
+                                    let mut state = state.lock().unwrap();
+                                    state.status.phase = Phase::Downloading;
+                                    state.status.error = None;
+                                    state.status.progress = Some(0);
+                                }
+                                download(candidate, roots.as_ref().map_err(|e| *e)?, &state)?;
+                                let current = state.lock().unwrap();
+                                verification_current(&current, revision)?;
+                            }
+                            let mut state = state.lock().unwrap();
+                            state.status.phase = Phase::Ready;
+                            state.status.progress = None;
+                        }
                     }
                     Command::Install { expected_build } => {
                         let candidate = selected.as_ref().ok_or(Error::Policy)?;

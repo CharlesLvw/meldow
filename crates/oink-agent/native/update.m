@@ -58,6 +58,7 @@ typedef NS_ENUM(uint32_t, OinkUpdateBoundary) {
 @property BOOL cancelled;
 @property BOOL armed;
 @property BOOL checkPending;
+@property BOOL takeNext;
 @property uint64_t received;
 @property uint64_t expected;
 @property uint64_t build;
@@ -125,11 +126,14 @@ static char updateReadinessContext;
     reply([[SUUpdatePermissionResponse alloc] initWithAutomaticUpdateChecks:NO sendSystemProfile:NO]);
 }
 - (void)showUserInitiatedUpdateCheckWithCancellation:(void (^)(void))cancellation {
-    _cancelDownload=[cancellation copy]; _cancelled=NO; [self event:1 progress:0];
+    _cancelDownload=[cancellation copy]; _cancelled=NO;
+    // A download that looks at the feed first is shown as a download throughout.
+    if (!_takeNext) [self event:1 progress:0];
 }
 - (void)showUpdateFoundWithAppcastItem:(SUAppcastItem *)item state:(SPUUserUpdateState *)state reply:(void (^)(SPUUserUpdateChoice))reply {
     [_timing reset];
     _checkPending=NO; // An in-flight check supplied the requested result.
+    BOOL take=_takeNext; _takeNext=NO;
     _cancelDownload=nil; _cancelled=NO; _build=item.versionString.longLongValue; _expected=item.contentLength;
     if (_build==0 || item.informationOnlyUpdate || item.majorUpgrade) {reply(SPUUserUpdateChoiceDismiss); [self event:8 progress:4]; return;}
     // A local DMG replacement bypasses Sparkle's installer bookkeeping. Its
@@ -152,12 +156,14 @@ static char updateReadinessContext;
         _armed=YES; _ready=[reply copy]; [_timing boundary:OinkReady bytes:0]; [self event:5 progress:0]; return;
     }
     _found=[reply copy];
-    if (_callback) _callback(2,_build,_expected,0,item.displayVersionString.UTF8String,[notes UTF8String]);
+    // Progress 1 says that a download was waiting for this look at the feed.
+    // The backend takes the offer at once, after it has accepted the notes.
+    if (_callback) _callback(2,_build,_expected,take,item.displayVersionString.UTF8String,[notes UTF8String]);
 }
 - (void)showUpdateReleaseNotesWithDownloadData:(SPUDownloadData *)data {}
 - (void)showUpdateReleaseNotesFailedToDownloadWithError:(NSError *)error {[self event:8 progress:1];}
 - (void)showUpdateNotFoundWithError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
-    _checkPending=NO;
+    _checkPending=NO; _takeNext=NO;
     // A build newer than the feed has nothing to install either. That is the
     // state of a copy installed from the release page before the feed names
     // the release, and of a test build. The remaining reasons say that this
@@ -167,12 +173,14 @@ static char updateReadinessContext;
     [self event:current?0:8 progress:4]; acknowledgement();
 }
 - (void)showUpdaterError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
-    _checkPending=NO;
-    // Sparkle wraps URLSession errors in SUDownloadError; inspecting only its
-    // outer domain would incorrectly report TLS/network failures as Signature.
+    _checkPending=NO; _takeNext=NO;
+    // Sparkle wraps URLSession errors in SUDownloadError, a failed look at the
+    // feed in two of them. Inspecting a wrapper's domain would report a TLS or
+    // network failure as Signature.
     NSError *cause=error;
-    if ([error.domain isEqualToString:SUSparkleErrorDomain] && error.code==SUDownloadError) {
-        cause=error.userInfo[NSUnderlyingErrorKey];
+    while ([cause.domain isEqualToString:SUSparkleErrorDomain] && cause.code==SUDownloadError) {
+        id underlying=cause.userInfo[NSUnderlyingErrorKey];
+        cause=[underlying isKindOfClass:NSError.class]?underlying:nil;
     }
     // Finite categories only; native error descriptions can contain local paths.
     [self event:8 progress:[cause.domain isEqualToString:NSURLErrorDomain]?1:2]; acknowledgement();
@@ -211,14 +219,18 @@ static char updateReadinessContext;
     _found=nil;_ready=nil;_cancelDownload=nil;_armed=NO;
     // A check that waits for this session to end is still running for everyone
     // else, and reports its own result.
-    if (!_checkPending) [self event:9 progress:0];
+    if (!_checkPending) {_takeNext=NO;[self event:9 progress:0];}
 }
 - (void)cancel {
-    _checkPending=NO;
+    BOOL waiting=_checkPending;
+    _checkPending=NO; _takeNext=NO;
     _cancelled=YES;
     if (_ready) {void (^reply)(SPUUserUpdateChoice)=_ready;_ready=nil;reply(SPUUserUpdateChoiceSkip);}
     else if (_found) {void (^reply)(SPUUserUpdateChoice)=_found;_found=nil;reply(SPUUserUpdateChoiceDismiss);}
     else if (_cancelDownload) {void (^cancel)(void)=_cancelDownload;_cancelDownload=nil;cancel();}
+    // A check that waited for Sparkle never starts now, and Sparkle holds
+    // nothing whose end it would report. The backend would wait for ever.
+    else if (waiting && !_armed) [self event:9 progress:0];
     // Extraction has no cancellation continuation until showReady. Keep the
     // application alive until dismissUpdateInstallation confirms abort.
 }
@@ -247,7 +259,11 @@ bool oink_update_start(UpdateEvent callback,UpdateTiming timing,bool checks) {
     return true;
 }
 void oink_update_check(void) {[owner check];}
-void oink_update_download(void) {
+// An offer stays for days, and Sparkle looks at the feed no more while it holds
+// one. `again` gives the offer back and checks first; event 2 then reports the
+// version that this check finds as taken, which may be a newer one.
+void oink_update_download(bool again) {
+    if (again) {owner.takeNext=YES;[owner check];return;}
     if (owner.found) {void (^reply)(SPUUserUpdateChoice)=owner.found;owner.found=nil;reply(SPUUserUpdateChoiceInstall);}
 }
 bool oink_update_install(void) {

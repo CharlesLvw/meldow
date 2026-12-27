@@ -7,7 +7,7 @@ unsafe extern "C" {
         checks: bool,
     ) -> bool;
     fn oink_update_check();
-    fn oink_update_download();
+    fn oink_update_download(again: bool);
     fn oink_update_cancel();
     fn oink_update_install() -> bool;
     fn oink_update_quit_allowed() -> bool;
@@ -47,10 +47,11 @@ pub fn check() {
         oink_update_check();
     }
 }
-pub fn download() {
+/// `again` looks at the feed first and reports the version found then as taken.
+pub fn download(again: bool) {
     // SAFETY: main-thread driver owns continuation.
     unsafe {
-        oink_update_download();
+        oink_update_download(again);
     }
 }
 pub fn cancel() {
@@ -142,18 +143,24 @@ extern "C" fn event(kind: u32, build: u64, size: u64, progress: u32, version: *c
                 node.emit(ApiEvent::UpdateStatusChanged(status));
                 return;
             };
-            state.status.candidate = Some(Candidate {
-                local_package: false,
-                build,
-                version,
-                size,
-                published_at: None,
-                severity: oink_update::feed::Severity::Normal,
-                notes: Some(notes),
-            });
-            state.status.phase = Phase::Available;
-            state.status.error = None;
-            state.status.checked_at = Some(now());
+            // Progress 1: a download was waiting for this look at the feed.
+            let taken = progress == 1;
+            state.found(
+                Candidate {
+                    local_package: false,
+                    build,
+                    version,
+                    size,
+                    published_at: None,
+                    severity: oink_update::feed::Severity::Normal,
+                    notes: Some(notes),
+                },
+                taken,
+                now(),
+            );
+            if taken {
+                crate::backend::on_main(|| download(false));
+            }
         }
         3 => state.status.phase = Phase::Downloading,
         4 => state.status.phase = Phase::Verifying,
@@ -162,7 +169,10 @@ extern "C" fn event(kind: u32, build: u64, size: u64, progress: u32, version: *c
             state.status.phase = Phase::Ready;
             state.status.blockers.clear();
         }
-        6 => state.status.phase = Phase::Installing,
+        6 => {
+            state.status.phase = Phase::Installing;
+            installer_waits(&node);
+        }
         7 => state.status.phase = Phase::Committed,
         8 => {
             installation_failed();

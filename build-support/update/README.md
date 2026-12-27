@@ -295,6 +295,20 @@ a bounded explicit failure. No hidden retry or WaitingForIdle continuation.
 Aborted preparation reopens admission and reconciles audio without changing the
 user's forwarding preferences or exit selection.
 
+An offer can stay on the screen for days, and the feed may name a newer build by
+then. Download therefore looks at the feed first when the offer is older than
+ten minutes, the time for which the feed host may serve a cached copy, and
+takes the build that this look finds. The person sees one download. On the Mac a
+look that fails ends as a network failure with Retry. The Windows service
+downloads the offer it holds when the look fails. A package that is already
+downloaded is installed as it is.
+
+Sparkle's installer waits without a time limit for the Mac backend to end, and
+its helper asks for that end with one quit request. The backend does not depend
+on that request. Once the installer reports that it waits, an approved
+installation stops the backend the ordinary way, and a quit request that still
+arrives waits for the end of that stop.
+
 There is **no production automatic-install setting, IPC command or CLI option**.
 Qualification automation belongs only to the external TEST harness, which polls
 normal status and explicitly sends Check, Download and Install(expected_build)
@@ -389,6 +403,17 @@ Run `python3 -m unittest discover -s packaging/tests -p 'test_*feed*.py'` and
 `cargo test -p oink-update`. `test_mac_appcast.py` additionally tests bilingual
 Sparkle XML and the pinned native signer when `SPARKLE_TEST_SIGN_UPDATE` is set.
 All signing fixtures use public RFC 8032 test material, never production keys.
+
+`python3 build-support/update/sparkle-trial.py --sparkle-cache <cache> --work <new folder>`
+runs the Mac driver against the real Sparkle. It first runs the isolated tests
+in `crates/oink-agent/native/update-tests.m`. Then Sparkle updates a small
+application (`update-trial.m`), which follows the backend's side of an update,
+from a signed feed on the loopback address. The scenarios cover a quit request
+that arrives, one that is lost, and a download that finds a newer build. The
+trial needs a logged-in desktop, starts Sparkle's installer and helper, and
+removes its own state at the end. Pass `--background-only` on a computer in use.
+CI does not run it. The application stands in for the backend, so the trial is
+no proof of an installed Meldow.
 
 `feed.py monitor` is the Windows expiry/sequence monitor. Run it independently
 of Actions with persistent seen-sequence state. The 14/7-day expiry and 48-hour host

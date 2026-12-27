@@ -128,6 +128,17 @@ pub struct UpdateStatus {
     pub scope: Scope,
     pub can_change_policy: bool,
 }
+/// The feed host serves a copy of the feed that is up to ten minutes old, so an
+/// offer found within that time is as new as another look could make it.
+const OFFER_FRESH_SECONDS: i64 = 600;
+impl UpdateStatus {
+    /// Whether a download looks at the feed before it starts. An offer stays on
+    /// the screen for days, and a newer version may have replaced it since.
+    pub fn offer_outdated(&self, now: i64) -> bool {
+        self.checked_at
+            .is_none_or(|found| now < found || now.saturating_sub(found) >= OFFER_FRESH_SECONDS)
+    }
+}
 /// Local IPC only. A build is a stale-UI guard, never authority to select a URL.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -223,6 +234,36 @@ mod tests {
         policy.skipped_build = Some(2);
         let saved: Policy = serde_json::from_slice(&serde_json::to_vec(&policy).unwrap()).unwrap();
         assert_eq!(saved, policy);
+    }
+    #[test]
+    fn an_offer_is_the_newest_for_ten_minutes() {
+        let mut status = UpdateStatus {
+            current_build: 1,
+            version: "0.1.1".into(),
+            checks_enabled: true,
+            phase: Phase::Available,
+            candidate: None,
+            checked_at: None,
+            next_check: None,
+            deferred_until: None,
+            blockers: Vec::new(),
+            progress: None,
+            error: None,
+            scope: Scope::User,
+            can_change_policy: true,
+        };
+        // An offer of unknown age is looked up again.
+        assert!(status.offer_outdated(1_000));
+        status.checked_at = Some(1_000);
+        assert!(!status.offer_outdated(1_000));
+        assert!(!status.offer_outdated(1_599));
+        assert!(status.offer_outdated(1_600));
+        assert!(status.offer_outdated(1_000 + 2 * 86_400));
+        // A clock that was set back says nothing about the age of the offer.
+        assert!(status.offer_outdated(999));
+        assert!(status.offer_outdated(i64::MIN));
+        status.checked_at = Some(i64::MIN);
+        assert!(status.offer_outdated(i64::MAX));
     }
     #[test]
     fn cancelling_ready_candidate_requires_ack_before_quit() {
