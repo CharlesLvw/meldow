@@ -1651,11 +1651,7 @@ void *oink_video_start_display(uint32_t displayID, OinkVideoGeometry geometry, v
         // interval alone is not a reliable rate limit on 120 Hz displays.
         configuration.minimumFrameInterval = capture_interval(OinkDefaultFps);
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        // The viewer shows the levels as they are. Asked for ITU-R 709, macOS
-        // rewrites them for a display with a steeper curve: a grey of 21 left
-        // here as 33, so dark windows looked washed out on the other computer.
-        configuration.colorSpaceName = kCGColorSpaceSRGB;
-        configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        configuration.colorSpaceName = kCGColorSpaceITUR_709;
         configuration.queueDepth = 3;
         // The Mac pointer is part of the extended screen when it is over it.
         configuration.showsCursor = YES;
