@@ -156,19 +156,18 @@ fn belongs_to(interface: &str, instance: &str) -> bool {
     false
 }
 
-fn owned(path: &Path, instance: &str) -> bool {
+pub(crate) fn owns_adapter(adapter: LUID, instance: &str) -> bool {
     let mut info = DISPLAYCONFIG_ADAPTER_NAME {
-        header: header::<DISPLAYCONFIG_ADAPTER_NAME>(
-            DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
-            path.targetInfo.adapterId,
-            0,
-        ),
+        header: header::<DISPLAYCONFIG_ADAPTER_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, adapter, 0),
         ..Default::default()
     };
     // SAFETY: the header describes a writable adapter-name packet.
     let code = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
-    (code == 0 && belongs_to(&wide(&info.adapterDevicePath), instance))
-        || monitor_key(path).is_ok_and(|key| belongs_to(&key, instance))
+    code == 0 && belongs_to(&wide(&info.adapterDevicePath), instance)
+}
+
+fn owned(path: &Path, instance: &str) -> bool {
+    owns_adapter(path.targetInfo.adapterId, instance) || monitor_key(path).is_ok_and(|key| belongs_to(&key, instance))
 }
 
 #[derive(Clone)]

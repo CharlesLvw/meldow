@@ -17,6 +17,14 @@ struct Adapter {
     model: [u32; 4],
     driver: i64,
     software: bool,
+    leased_display: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Adapter {
+    fn physical(&self) -> bool {
+        !self.software && !self.leased_display
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -31,7 +39,7 @@ fn assess(
 
     let mut chips = Vec::new();
     let mut selected = None;
-    for adapter in adapters.iter().filter(|adapter| !adapter.software) {
+    for adapter in adapters.iter().filter(|adapter| adapter.physical()) {
         chips.push((adapter.model, adapter.driver));
         if primary == Some(adapter.luid) && !adapter.name.is_empty() {
             selected = Some(adapter.name.clone());
@@ -103,6 +111,10 @@ mod native {
     }
 
     fn adapters() -> Result<Vec<Adapter>> {
+        // The temporary device can remain in DXGI for ten seconds after
+        // detaching its monitor. Some drivers expose it as a hardware adapter.
+        // Exclude only our own verified PnP instance, including on reconnect.
+        let active = crate::task::active_instance()?;
         // SAFETY: the factory and adapters are COM objects used only on this thread.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
         let mut list = Vec::new();
@@ -129,6 +141,9 @@ mod native {
                 model: [info.VendorId, info.DeviceId, info.SubSysId, info.Revision],
                 driver,
                 software: info.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0,
+                leased_display: active
+                    .as_deref()
+                    .is_some_and(|instance| crate::topology::owns_adapter(info.AdapterLuid, instance)),
             });
         }
         Ok(list)
@@ -203,7 +218,7 @@ mod native {
             return Ok(assess(false, false, None, &[], DRIVER_VERSION));
         }
         let devices = adapters()?;
-        let (embedded, primary) = if devices.iter().filter(|device| !device.software).count() > 1 {
+        let (embedded, primary) = if devices.iter().filter(|device| device.physical()).count() > 1 {
             screens()?
         } else {
             (false, None)
@@ -223,6 +238,7 @@ mod tests {
             model: [1, id, 3, 4],
             driver: 56,
             software,
+            leased_display: false,
         }
     }
 
@@ -237,6 +253,28 @@ mod tests {
         let software = machine(true, &[adapter(1, true)]);
         assert!(software.supported);
         assert_eq!(software.gpu, None);
+    }
+
+    #[test]
+    fn retained_display_does_not_change_confirmation_or_disqualify_a_laptop() {
+        let leased = || Adapter {
+            leased_display: true,
+            ..adapter(5, false)
+        };
+        for embedded in [false, true] {
+            let check = |devices: &[Adapter]| assess(true, embedded, Some((0, 1)), devices, "1");
+            let before = check(&[adapter(1, false)]);
+            let mut devices = vec![adapter(1, false), leased()];
+            assert_eq!(check(&devices), before);
+            devices.push(adapter(2, false));
+            let after = check(&devices);
+            assert_ne!(after.fingerprint, before.fingerprint);
+            assert_eq!(after.supported, !embedded);
+        }
+        assert_eq!(
+            assess(true, false, None, &[leased()], "1"),
+            assess(true, false, None, &[], "1")
+        );
     }
 
     #[test]
