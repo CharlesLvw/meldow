@@ -1,6 +1,6 @@
 # Meldow privacy notice
 
-Effective 15 December 2026
+Effective 26 December 2026
 
 ## Devices and sharing
 
@@ -11,6 +11,8 @@ Group members use authenticated, encrypted connections. A connection may pass th
 When you extend a Windows desktop to another computer, Meldow captures only the virtual display. The contents of your physical displays stay on the Windows computer. The two computers exchange the video and input directly over an encrypted connection.
 
 The Windows installer for Meldow Test includes Virtual Display Driver, a third-party driver. Meldow installs it offline from that package only when you request it and approve the administrator prompt. It stores driver settings in `C:\VirtualDisplayDriver`. You can remove the driver in Settings. Uninstalling Meldow Test also removes the driver it installed.
+
+An AI program to which you add Meldow receives what Meldow shows you about the group’s devices, whether or not any of them lets AI operate it: their names, systems with their versions, Meldow versions, identifiers and network addresses; whether each is connected, through which device and how well, and why a connection failed; what each shares; which device added it and when; the screens with their names, sizes, arrangement and pointer speeds; each device’s key repeat and scrolling settings; and the key mapping of the computer the program runs on. If you let AI operate a computer, programs on the group’s other computers can also see its screen and use its mouse and keyboard until you turn this off, the computer locks or Meldow restarts. Meldow hands all this to the AI program only. Such a program normally sends what it receives, including the pictures of the screen, to its provider.
 
 ## Local data
 

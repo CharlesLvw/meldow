@@ -69,6 +69,11 @@ pub use windows::raw_capture::dispatch_guard as dispatch_raw_clip_guard;
 #[cfg(windows)]
 pub use windows::service as windows_service;
 
+#[cfg(target_os = "macos")]
+pub use macos::computer_use;
+#[cfg(windows)]
+pub use windows::computer_use;
+
 /// Pure native key tables are available on both OSes so an editor on either
 /// device can validate a different source/target without guessing its key set.
 #[path = "macos/keymap.rs"]
@@ -200,6 +205,11 @@ pub trait InputBackend: Send + Sync {
     fn session_locked(&self) -> Option<bool> {
         None
     }
+    /// The same, asked of the system at this moment where `session_locked` follows its
+    /// notifications. Not for the input path: the question can take a while.
+    fn session_locked_now(&self) -> Option<bool> {
+        self.session_locked()
+    }
 
     /// Only synthetic backends may retain key details in diagnostics.
     fn diagnostic_key_details(&self) -> bool {
@@ -302,6 +312,11 @@ pub trait InputBackend: Send + Sync {
     /// Injected events wake displays and reset idle time. Windows SendInput already
     /// counts as activity; macOS separately declares activity, at most once per second.
     fn inject(&self, event: &InjectEvent) -> Result<(), InputError>;
+    /// Types `text` into the focused field whatever the keyboard layout, for an AI program on
+    /// a paired computer. Windows does that without this backend, see `computer_use`.
+    fn type_text(&self, _text: &str) -> Result<(), InputError> {
+        Err(InputError::Unsupported)
+    }
     /// Explicit Windows session lock, called on the ordered injection worker.
     /// Other platforms refuse; this must never fall back to synthetic keys.
     fn lock_workstation(&self) -> Result<(), InputError> {
@@ -365,7 +380,7 @@ pub trait InputBackend: Send + Sync {
     fn system_cursor_clip(&self) -> Result<Option<oink_foundation::Rect>, InputError> {
         Ok(None)
     }
-    /// Read-only OS button state for diagnostics. May include injected state (macOS HID).
+    /// Read-only OS button state. May include injected state (macOS HID).
     /// None means the backend does not expose this observation; never repairs input state.
     fn system_button_state(&self, _button: oink_foundation::input::MouseButton) -> Option<bool> {
         None

@@ -799,6 +799,7 @@ pub(crate) fn input_settings(node: &Node) -> InputSettings {
         contacts_injection_available,
         mac_scroll_feel: s.routing.mac_scroll_feel,
         forward_injected_input: s.routing.forward_injected_input,
+        computer_use: node.computer_use(),
         take_foreground_on_leave: s.routing.take_foreground_on_leave,
         forward_wheel_by_lines: s.routing.forward_wheel_by_lines,
         emergency_hold_ms: s.emergency_hold_ms.get(),
@@ -1474,8 +1475,45 @@ impl AgentApi for Node {
     }
 
     fn set_input_settings(&self, patch: PreferencePatch<InputSettings>) -> ApiResult<()> {
+        // A Mac lets nobody operate it without these two permissions. Turning the switch on
+        // asks for the missing one, as the permission page of the settings does.
+        #[cfg(target_os = "macos")]
+        if patch.value().get("computer_use") == Some(&serde_json::Value::Bool(true)) {
+            let missing = [PermissionKind::Accessibility, PermissionKind::ScreenRecording]
+                .into_iter()
+                .find(|kind| permission_state(self, *kind) != PermissionState::Granted);
+            if let Some(kind) = missing {
+                let _ = self.request_permission(kind);
+            }
+        }
         let _gate = self.owner_gate();
         let s = patch.apply(&input_settings(self))?;
+        // The switch for AI programs is not saved. Only an edit that names it changes it: off at
+        // once, on last of all, when everything else of the edit has been saved. An edit of
+        // another setting must not bring back what a locked screen has just turned off.
+        let switch = patch.value().get("computer_use").is_some().then_some(s.computer_use);
+        let asked = self.computer_use_turns();
+        match switch {
+            // A locked screen turns the switch off, so nobody turns it on behind one.
+            Some(true) if self.input_backend().session_locked_now() != Some(false) => {
+                return Err(command_err(
+                    "Unlock this computer before you let AI programs operate it".into(),
+                ));
+            }
+            Some(false) => self.forbid_computer_use(),
+            _ => {}
+        }
+        // Not if the screen was locked or the switch turned off while the edit was under way.
+        let allow = || match switch {
+            Some(true) if !self.allow_computer_use(asked) => Err(command_err(
+                "This computer was locked or the switch turned off meanwhile, so it stays off".into(),
+            )),
+            _ => Ok(()),
+        };
+        if switch.is_some() && patch.value().as_object().is_some_and(|edit| edit.len() == 1) {
+            // Nothing else to save.
+            return allow();
+        }
         let edits_contacts = patch.value().get("accept_contacts").is_some();
         if edits_contacts && s.accept_contacts && !self.contacts_injection_available() {
             return Err(invalid("Native contact injection is unavailable"));
@@ -1496,6 +1534,7 @@ impl AgentApi for Node {
         let mut local_patch = patch.value();
         if let Some(object) = local_patch.as_object_mut() {
             object.remove("touchpad_injection_enabled");
+            object.remove("computer_use");
         }
         for key in [
             "forward_injected_input",
@@ -1564,7 +1603,7 @@ impl AgentApi for Node {
                 Ok(())
             })?;
         }
-        Ok(())
+        allow()
     }
 
     fn cache_usage(&self, device: Option<DeviceKey>) -> ApiResult<Vec<CacheDevice>> {
@@ -1582,6 +1621,9 @@ impl AgentApi for Node {
                 result: result.expect("clear result"),
             })
         })
+    }
+    fn computer_use(&self, operation: crate::computer_use::Operation) -> ApiResult<String> {
+        block(self, crate::computer_use::request(self.clone(), operation))
     }
     fn received_files_usage(&self) -> ApiResult<ReceivedFilesUsage> {
         let observed = self.native_services_enabled().then(oink_clipboard::received::usage);
