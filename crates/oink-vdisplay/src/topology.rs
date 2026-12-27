@@ -4,6 +4,8 @@
 mod native;
 mod resize;
 #[cfg(windows)]
+pub(crate) use native::owns_adapter;
+#[cfg(windows)]
 pub use native::{Baseline, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
