@@ -17,6 +17,13 @@ it('waits for the actual RTP frame belonging to the new geometry, including cloc
   expect(frameMatchesGeometry(geometry, { width: 1280, height: 720 })).toBe(false);
   expect(frameMatchesGeometry({ ...geometry, rtp_timestamp: null }, { width: 1280, height: 720, rtpTimestamp: 20 })).toBe(false);
 });
+it('never starts the picture outside its box when the scaled side rounds up', () => {
+  // 2498 * (1249.5 / 2498) is 1249.5000000000002, which put x a hair below zero.
+  const rect = pictureRect({ x: 0, y: 0, width: 1249.5, height: 720 }, 2498, 1404)!;
+  expect(rect.x).toBe(0);
+  expect(rect.width).toBe(1249.5);
+  expect(rect.y).toBeGreaterThan(8);
+});
 it('does not create an input surface before there is valid picture geometry', () => {
   expect(pictureRect({ x: 0, y: 0, width: 0, height: 400 }, 1280, 720)).toBeNull();
   expect(pictureRect({ x: 0, y: 0, width: 800, height: 400 }, NaN, 720)).toBeNull();

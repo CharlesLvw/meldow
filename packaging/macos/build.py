@@ -21,7 +21,7 @@ from payload import copy_notices
 from report_manifest import write_manifest, image_identity
 from signing import private_run, select_identity, notarize, staple_and_validate, awake_for_signing
 from sparkle import prepare as prepare_sparkle, VERSION as SPARKLE_VERSION, SHA256 as SPARKLE_SHA256
-from localizations import DECLARATIONS, STRINGS, write_localizations
+from localizations import DECLARATIONS, fallback_strings, write_localizations
 from macos_imports import verify_imports
 from macos_launch_smoke import launch_smoke
 from macos_registration import temporary_registration
@@ -88,15 +88,16 @@ def assemble_base(app, binaries, version, build):
         CFBundleName=I['name'], CFBundleDisplayName=I['name'], CFBundlePackageType='APPL',
         **macos_version_fields(version, build),
         CFBundleIconFile='icon.icns', LSMinimumSystemVersion=I['macos_minimum'], LSUIElement=True,
-        NSHighResolutionCapable=True, NSHumanReadableCopyright=COPYRIGHT, **DECLARATIONS)
-    write_localizations(helper)
+        NSHighResolutionCapable=True, NSHumanReadableCopyright=COPYRIGHT, **DECLARATIONS,
+        **fallback_strings('helper'))
+    write_localizations(helper, 'helper')
     info = dict(CFBundleExecutable=b['backend'], CFBundleIdentifier=I['bundle_id'],
                 CFBundleName=I['name'], CFBundleDisplayName=I['name'], CFBundlePackageType='APPL',
                 **macos_version_fields(version, build), CFBundleIconFile='icon.icns',
                 LSMinimumSystemVersion=I['macos_minimum'], LSUIElement=True, NSHighResolutionCapable=True,
                 NSBonjourServices=[I['bonjour_service']], NSHumanReadableCopyright=COPYRIGHT, **DECLARATIONS)
-    info.update(STRINGS['en'])
-    write_localizations(app, permissions=True)
+    info.update(fallback_strings('host'))
+    write_localizations(app, 'host')
     copy_notices(resources)
     return helper, info, helper_info
 

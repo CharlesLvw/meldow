@@ -41,6 +41,18 @@ pub(crate) struct Status {
     pub error: Option<String>,
 }
 
+impl Status {
+    /// For a native picture that never started, for a reason the page's own
+    /// receiver would meet as well. The page names the reason and ends the session.
+    pub fn failed(error: &str) -> Self {
+        Self {
+            sequence: 1,
+            error: Some(error.to_owned()),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Picture {
     width: u32,

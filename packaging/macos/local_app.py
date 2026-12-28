@@ -271,7 +271,7 @@ def verify_local(app, fingerprint=None, channel=None, public=False):
     for bundle in [app, app / 'Contents/Helpers' / mac['app']]:
         info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
         verify_product_name(bundle, info, I['name'])
-        verify_localizations(bundle, info, permissions=bundle == app)
+        verify_localizations(bundle, info, 'host' if bundle == app else 'helper')
         settings = update_settings(channel if bundle == app else None)
         verify_update_transport(info, settings.get('SUFeedURL'))
         if (any(info.get(key) != value for key, value in settings.items())

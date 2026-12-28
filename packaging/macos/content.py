@@ -146,7 +146,7 @@ def verify_app(app, identity):
     trust = policy['mac']
     for bundle, bundle_info in ((app, info), (helper, ui), (extension, ext_info)):
         verify_update_transport(bundle_info, mac_feed_url(policy) if bundle == app else None)
-        verify_localizations(bundle, bundle_info, permissions=bundle == app)
+        verify_localizations(bundle, bundle_info, {app: 'host', helper: 'helper'}.get(bundle))
         result = private_run('codesign', '-d', '--entitlements', ':-', bundle)
         entitlements = plistlib.loads(result.stdout.encode()) if result.stdout.strip() else {}
         verify_tcc_policy(bundle_info, entitlements)

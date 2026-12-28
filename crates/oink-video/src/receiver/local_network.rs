@@ -1,0 +1,163 @@
+//! macOS asks the person before a program may reach the local network and
+//! keeps the answer per bundle. The interface that receives the picture is a
+//! bundle of its own, so it is asked the first time an extended display is
+//! shown on this Mac. Until the person allows it, every datagram to the source
+//! fails with `EHOSTUNREACH`. ICE gives up after 1.6 s of that, long before
+//! anyone has read the alert, and a session has only one answer. The receiver
+//! therefore holds its answer back until a datagram to the source leaves.
+
+use std::fmt;
+
+/// macOS kept this program from reaching the source for as long as a session
+/// can wait. Only the person at the Mac can allow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalNetworkBlocked;
+
+impl fmt::Display for LocalNetworkBlocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("macOS does not let this program reach the local network")
+    }
+}
+
+impl std::error::Error for LocalNetworkBlocked {}
+
+#[cfg(target_os = "macos")]
+pub(super) use access::wait_for_access;
+
+#[cfg(target_os = "macos")]
+mod access {
+    use super::LocalNetworkBlocked;
+    use std::io;
+    use std::net::{SocketAddr, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    /// A session that is still connecting ends after 30 s. The source spends
+    /// some of them opening its display, and the connection needs the rest.
+    const PATIENCE: Duration = Duration::from_secs(15);
+    const RETRY: Duration = Duration::from_millis(250);
+    /// The discard port. The datagram only has to leave this Mac; nothing on
+    /// the source reads it.
+    const PROBE_PORT: u16 = 9;
+
+    /// Returns once a datagram from `bind` to the source's host leaves.
+    pub(in crate::receiver) async fn wait_for_access(
+        bind: SocketAddr,
+        source: SocketAddr,
+    ) -> Result<(), LocalNetworkBlocked> {
+        wait_until_sent(|| probe(bind, source), PATIENCE, RETRY).await
+    }
+
+    /// A new socket for each try, in case macOS keeps a refusal with the socket.
+    fn probe(bind: SocketAddr, mut source: SocketAddr) -> io::Result<()> {
+        source.set_port(PROBE_PORT);
+        let socket = UdpSocket::bind(bind)?;
+        socket.connect(source)?;
+        socket.send(&[0]).map(drop)
+    }
+
+    async fn wait_until_sent(
+        mut probe: impl FnMut() -> io::Result<()>,
+        patience: Duration,
+        retry: Duration,
+    ) -> Result<(), LocalNetworkBlocked> {
+        let started = Instant::now();
+        let mut refused = false;
+        loop {
+            // Only this refusal is the wait's business. With any other result
+            // the datagram left, or the connection reports the fault as before.
+            if !probe().is_err_and(|error| error.kind() == io::ErrorKind::HostUnreachable) {
+                if refused {
+                    tracing::info!(
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "macOS lets the extended display reach the local network"
+                    );
+                }
+                return Ok(());
+            }
+            if started.elapsed() >= patience {
+                tracing::warn!("macOS still keeps the extended display from the local network");
+                return Err(LocalNetworkBlocked);
+            }
+            if !refused {
+                refused = true;
+                tracing::info!("the extended display waits for local network access on this Mac");
+            }
+            tokio::time::sleep(retry).await;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        const PATIENCE: Duration = Duration::from_millis(60);
+        const RETRY: Duration = Duration::from_millis(5);
+
+        fn refusal() -> io::Error {
+            io::Error::from_raw_os_error(65)
+        }
+
+        #[tokio::test]
+        async fn a_datagram_that_leaves_ends_the_wait_at_once() {
+            let tries = Cell::new(0);
+            let result = wait_until_sent(
+                || {
+                    tries.set(tries.get() + 1);
+                    Ok(())
+                },
+                PATIENCE,
+                RETRY,
+            )
+            .await;
+            assert_eq!((result, tries.get()), (Ok(()), 1));
+        }
+
+        #[tokio::test]
+        async fn refusals_are_retried_until_the_person_allows_access() {
+            let tries = Cell::new(0);
+            let result = wait_until_sent(
+                || {
+                    tries.set(tries.get() + 1);
+                    if tries.get() < 4 { Err(refusal()) } else { Ok(()) }
+                },
+                PATIENCE,
+                RETRY,
+            )
+            .await;
+            assert_eq!((result, tries.get()), (Ok(()), 4));
+        }
+
+        #[tokio::test]
+        async fn a_refusal_that_lasts_ends_the_wait_as_blocked() {
+            let started = Instant::now();
+            let result = wait_until_sent(|| Err(refusal()), PATIENCE, RETRY).await;
+            assert_eq!(result, Err(LocalNetworkBlocked));
+            assert!(started.elapsed() >= PATIENCE);
+        }
+
+        #[tokio::test]
+        async fn other_failures_are_left_to_the_connection() {
+            for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::NetworkUnreachable] {
+                let tries = Cell::new(0);
+                let result = wait_until_sent(
+                    || {
+                        tries.set(tries.get() + 1);
+                        Err(kind.into())
+                    },
+                    PATIENCE,
+                    RETRY,
+                )
+                .await;
+                assert_eq!((result, tries.get()), (Ok(()), 1), "{kind:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn this_machine_can_send_to_itself() {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let source = "127.0.0.1:47470".parse().unwrap();
+            assert_eq!(wait_for_access(bind, source).await, Ok(()));
+        }
+    }
+}

@@ -29,6 +29,10 @@ const KNOWN: ReadonlyArray<readonly [string, MessageKey]> = [
 export const needsScreenRecording = (error: string | null | undefined) =>
   !!error?.startsWith('screen_recording_permission_required');
 
+/** macOS keeps this Mac's Meldow from the local network. Only a person at this Mac can change it. */
+export const needsLocalNetwork = (error: string | null | undefined) =>
+  !!error?.startsWith('local_network_permission_required');
+
 export function shareErrorText(error: string): string {
   const known = KNOWN.find(([marker]) => error.startsWith(marker));
   return known ? tr(known[1]) : error;

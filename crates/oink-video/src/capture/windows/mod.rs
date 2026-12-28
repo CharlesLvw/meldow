@@ -5,6 +5,7 @@ mod cursor;
 mod duplication;
 mod encoder;
 mod session;
+mod timer;
 
 pub(crate) use cursor::CursorSampler;
 pub(crate) use session::start_sender_display;

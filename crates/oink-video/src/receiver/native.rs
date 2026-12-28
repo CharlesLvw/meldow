@@ -251,6 +251,8 @@ impl Receiver {
         let runtime = tokio::runtime::Handle::try_current().context("window video needs an async runtime")?;
         let source = offered_host(offer).context("the window video offer has no usable address")?;
         let bind = crate::route::media_bind_address(source).context("cannot select a route for window video")?;
+        #[cfg(target_os = "macos")]
+        super::local_network::wait_for_access(bind, source).await?;
         let (gathering, _) = watch::channel(false);
         let state = Arc::new(State {
             closed: AtomicBool::new(false),

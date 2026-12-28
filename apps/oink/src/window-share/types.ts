@@ -36,6 +36,9 @@ export interface ViewerBounds {
   /** The whole picture area in CSS pixels; the source uses it to choose a display mode. */
   stage_width: number;
   stage_height: number;
+  /** Where that area starts. The window fits a native picture into it. */
+  stage_x: number;
+  stage_y: number;
   /** Bottom controls covering the stage in full screen, in CSS pixels. */
   overlay_height: number;
   transport: ViewerTransport;
@@ -63,7 +66,9 @@ export function pictureRect(box: WindowRect, width: number, height: number): Win
   if (![box.x, box.y, box.width, box.height, width, height].every(Number.isFinite)
       || box.width <= 0 || box.height <= 0 || width <= 0 || height <= 0) return null;
   const scale = Math.min(box.width / width, box.height / height);
-  const w = width * scale, h = height * scale;
+  // The product can exceed the side it was divided from by one rounding step.
+  // The window refuses a rectangle that starts outside its box.
+  const w = Math.min(width * scale, box.width), h = Math.min(height * scale, box.height);
   return { x: box.x + (box.width - w) / 2, y: box.y + (box.height - h) / 2, width: w, height: h };
 }
 
