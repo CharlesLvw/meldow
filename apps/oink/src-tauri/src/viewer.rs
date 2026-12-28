@@ -43,6 +43,10 @@ struct Entry {
     native: Option<NativeViewer>,
     /// A native start is in flight; a second attach must not start another.
     native_starting: bool,
+    /// Whether the page's layout was last seen behind its window, and whether
+    /// the surface last accepted input. Each change is logged once.
+    page_behind: bool,
+    input_ready: bool,
     /// Dropping the sender stops edge detection on exit or window destruction.
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -58,6 +62,10 @@ pub(crate) struct ContentBounds {
     /// The video stage (the whole picture area) in CSS pixels.
     stage_width: f64,
     stage_height: f64,
+    #[serde(default)]
+    stage_x: f64,
+    #[serde(default)]
+    stage_y: f64,
     /// Full-screen controls overlaying the stage, in CSS pixels.
     #[serde(default)]
     overlay_height: f64,
@@ -243,6 +251,8 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     display_watch: None,
                     native: None,
                     native_starting: false,
+                    page_behind: false,
+                    input_ready: false,
                     toolbar_watch: None,
                 },
             );
@@ -811,10 +821,67 @@ fn valid_bounds(bounds: ContentBounds) -> bool {
         && bounds.viewport_height <= 32768.0
         && bounds.overlay_height.is_finite()
         && (0.0..=bounds.viewport_height).contains(&bounds.overlay_height)
+        && bounds.stage_x.is_finite()
+        && bounds.stage_y.is_finite()
+        && bounds.stage_x >= 0.0
+        && bounds.stage_y >= 0.0
         && r.x >= 0.0
         && r.y >= 0.0
         && r.x + r.width <= bounds.viewport_width + 1.0
         && r.y + r.height <= bounds.viewport_height + 1.0
+}
+
+/// How far the two axes of the page's layout may disagree with the window
+/// before the page counts as behind it. Rounding to whole pixels stays below.
+const PAGE_BEHIND: f64 = 0.005;
+
+/// The size of one page unit in client pixels, across and down. The two are
+/// equal while the page's layout is that of its window.
+fn page_unit(bounds: ContentBounds, client: (u32, u32)) -> (f64, f64) {
+    (
+        f64::from(client.0) / bounds.viewport_width,
+        f64::from(client.1) / bounds.viewport_height,
+    )
+}
+
+fn page_behind(bounds: ContentBounds, client: (u32, u32)) -> bool {
+    let (across, down) = page_unit(bounds, client);
+    across > 0.0 && down > 0.0 && (across / down - 1.0).abs() > PAGE_BEHIND
+}
+
+/// Where a native picture of `picture` pixels lies, in the page's units.
+///
+/// The page reports the same rectangle while its layout is that of the
+/// window. On a Mac that narrowed the viewer as it opened, with Stage Manager
+/// on, the page went on reporting the layout the window was created with, and
+/// the pointer was mapped onto a taller rectangle than the picture filled.
+/// The window places a native picture itself, so it also says where it is:
+/// the picture, measured in page units, fitted into the stage. The stage's
+/// share of the window is all that is taken from the page.
+fn native_bounds(bounds: ContentBounds, picture: (u32, u32), client: (u32, u32)) -> ContentBounds {
+    let (across, down) = page_unit(bounds, client);
+    let (width, height) = (f64::from(picture.0) / across, f64::from(picture.1) / down);
+    let fits = [width, height, bounds.stage_width, bounds.stage_height]
+        .into_iter()
+        .all(|value| value.is_finite() && value > 0.0);
+    if !fits {
+        return bounds;
+    }
+    let scale = (bounds.stage_width / width).min(bounds.stage_height / height);
+    // The product can exceed the side it was divided from by one rounding step.
+    let (width, height) = (
+        (width * scale).min(bounds.stage_width),
+        (height * scale).min(bounds.stage_height),
+    );
+    ContentBounds {
+        rect: WindowRect {
+            x: bounds.stage_x + (bounds.stage_width - width) / 2.0,
+            y: bounds.stage_y + (bounds.stage_height - height) / 2.0,
+            width,
+            height,
+        },
+        ..bounds
+    }
 }
 
 fn screen_rect(bounds: ContentBounds, origin: (f64, f64), size: (f64, f64)) -> Option<WindowRect> {
@@ -884,6 +951,23 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         let Some(bounds) = entry.bounds else {
             return;
         };
+        let pixels = client.map(|size| (size.width, size.height));
+        let behind = pixels.is_some_and(|client| page_behind(bounds, client));
+        if behind != entry.page_behind {
+            entry.page_behind = behind;
+            tracing::info!(
+                view = %label, behind, client_px = ?pixels,
+                page_viewport = ?(bounds.viewport_width, bounds.viewport_height),
+                "viewer page layout compared with its window"
+            );
+        }
+        let bounds = match (&entry.native, pixels) {
+            (Some(_), Some(client)) => {
+                let picture = (entry.session.geometry.width, entry.session.geometry.height);
+                native_bounds(bounds, picture, client)
+            }
+            _ => bounds,
+        };
         let measured = native_geometry.and_then(|(origin, size)| screen_rect(bounds, origin, size));
         let Some(rect) = measured.or(entry.last_rect) else {
             return;
@@ -914,19 +998,27 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 .native
                 .as_ref()
                 .is_none_or(|native| native.status().presented_revision == entry.session.geometry.revision);
+        if ready != entry.input_ready {
+            entry.input_ready = ready;
+            // Which of the conditions holds the pointer back is otherwise invisible.
+            tracing::info!(
+                view = %label, ready, page_ready = bounds.media_ready,
+                page_revision = bounds.geometry_revision,
+                session_revision = entry.session.geometry.revision,
+                picture_revision = ?entry.native.as_ref().map(|native| native.status().presented_revision),
+                anchored = entry.session.geometry.rtp_timestamp.is_some(),
+                state = ?entry.session.state, overlay = bounds.overlay_height > 0.,
+                "viewer input surface"
+            );
+        }
         entry.surface_sequence = entry.surface_sequence.wrapping_add(1);
-        let resize = requested_size(
-            bounds,
-            scale,
-            client.map(|size| (size.width, size.height)),
-            entry.refresh_hz,
-        )
-        .filter(|size| {
-            !entry.closing
-                && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
-                && entry.sent_size != Some(*size)
-        })
-        .map(|size| (entry.session.id.clone(), size));
+        let resize = requested_size(bounds, scale, pixels, entry.refresh_hz)
+            .filter(|size| {
+                !entry.closing
+                    && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
+                    && entry.sent_size != Some(*size)
+            })
+            .map(|size| (entry.session.id.clone(), size));
         if let Some((_, size)) = resize {
             entry.sent_size = Some(size);
         }
@@ -1111,6 +1203,8 @@ mod tests {
             media_ready: true,
             stage_width: 640.,
             stage_height: 436.,
+            stage_x: 0.,
+            stage_y: 0.,
             overlay_height: 0.,
             transport: ViewerTransport::Follow,
         }
@@ -1323,6 +1417,128 @@ mod tests {
         assert_eq!((input.x, input.y, input.width, input.height), (-620., 50., 600., 400.));
         assert_eq!(presentation_bounds(bounds(), (1280, 960)), Some((video, None)));
         assert_eq!(presentation_bounds(area, (0, 0)), None);
+    }
+    /// What the page of a 1280×764 viewer reports: the stage above a 44 px
+    /// toolbar, and the picture it computed for that stage.
+    fn created(picture: WindowRect) -> ContentBounds {
+        ContentBounds {
+            rect: picture,
+            viewport_width: 1280.,
+            viewport_height: 764.,
+            stage_width: 1280.,
+            stage_height: 720.,
+            ..bounds()
+        }
+    }
+    fn close(a: WindowRect, b: (f64, f64, f64, f64)) -> bool {
+        [(a.x, b.0), (a.y, b.1), (a.width, b.2), (a.height, b.3)]
+            .into_iter()
+            .all(|(have, want)| (have - want).abs() < 0.01)
+    }
+    #[test]
+    fn a_native_picture_is_placed_by_the_window_when_the_page_layout_is_behind() {
+        // The Mac narrowed the window to 1233 pt (2466×1528 pixels) as it
+        // opened. The page still reported the 1280×764 layout, in which the
+        // 2498×1404 picture fills the whole stage.
+        let page = created(WindowRect {
+            x: 0.,
+            y: 0.288,
+            width: 1280.,
+            height: 719.424,
+        });
+        let client = (2466, 1528);
+        assert!(page_behind(page, client));
+        let (stale, _) = presentation_bounds(page, client).unwrap();
+        assert_eq!((stale.y, stale.height), (1, 1439), "taller than the picture is shown");
+        let placed = native_bounds(page, (2498, 1404), client);
+        let (video, _) = presentation_bounds(placed, client).unwrap();
+        assert_eq!(
+            video,
+            oink_present::Rect {
+                x: 0,
+                y: 27,
+                width: 2466,
+                height: 1386
+            }
+        );
+        // The pointer is mapped in desktop points onto the same rectangle.
+        let input = screen_rect(placed, (100., 50.), (1233., 764.)).unwrap();
+        assert!(close(input, (100., 63.5, 1233., 693.)), "{input:?}");
+    }
+    #[test]
+    fn a_native_picture_lies_where_a_current_page_says() {
+        // Fresh layouts at 100 %, 150 % and 200 %, with bars above and below
+        // or left and right, and a stage that does not start at the corner.
+        for (viewport, scale, picture) in [
+            ((1233., 764.), 2.0, (2498, 1404)),
+            ((1280., 764.), 1.0, (1920, 1080)),
+            ((1706.67, 1066.67), 1.5, (1920, 1080)),
+            ((900., 944.), 2.0, (2560, 1440)),
+            ((1600., 644.), 1.25, (1280, 1024)),
+        ] {
+            for origin in [(0., 0.), (12., 30.)] {
+                let stage = (viewport.0 - origin.0, viewport.1 - 44. - origin.1);
+                let fit = (stage.0 / f64::from(picture.0)).min(stage.1 / f64::from(picture.1));
+                let (width, height) = (f64::from(picture.0) * fit, f64::from(picture.1) * fit);
+                let page = ContentBounds {
+                    rect: WindowRect {
+                        x: origin.0 + (stage.0 - width) / 2.,
+                        y: origin.1 + (stage.1 - height) / 2.,
+                        width,
+                        height,
+                    },
+                    viewport_width: viewport.0,
+                    viewport_height: viewport.1,
+                    stage_width: stage.0,
+                    stage_height: stage.1,
+                    stage_x: origin.0,
+                    stage_y: origin.1,
+                    ..bounds()
+                };
+                let client = ((viewport.0 * scale).round() as u32, (viewport.1 * scale).round() as u32);
+                assert!(!page_behind(page, client), "{viewport:?} at {scale}");
+                let placed = native_bounds(page, picture, client).rect;
+                let r = page.rect;
+                assert!(close(placed, (r.x, r.y, r.width, r.height)), "{placed:?} against {r:?}");
+                assert!(valid_bounds(ContentBounds { rect: placed, ..page }));
+            }
+        }
+    }
+    #[test]
+    fn a_native_picture_never_leaves_the_stage_and_needs_a_picture() {
+        // The division that put the page's own rectangle a hair outside its box.
+        let page = ContentBounds {
+            viewport_width: 1249.5,
+            viewport_height: 764.,
+            stage_width: 1249.5,
+            stage_height: 720.,
+            ..bounds()
+        };
+        let placed = native_bounds(page, (2498, 1404), (2499, 1528));
+        assert!(placed.rect.x >= 0. && placed.rect.width <= 1249.5);
+        assert!(valid_bounds(placed));
+        // No picture size yet, or a window without an area: the page's rectangle stands.
+        assert_eq!(native_bounds(page, (0, 1404), (2499, 1528)).rect, page.rect);
+        assert_eq!(native_bounds(page, (2498, 1404), (0, 0)).rect, page.rect);
+    }
+    #[test]
+    fn the_stage_must_start_inside_the_page() {
+        for (x, y) in [(-1., 0.), (0., -1.), (f64::NAN, 0.), (0., f64::INFINITY)] {
+            let value = ContentBounds {
+                stage_x: x,
+                stage_y: y,
+                ..bounds()
+            };
+            assert!(!valid_bounds(value), "{x} {y}");
+        }
+        let json = serde_json::json!({
+            "rect": { "x": 0.0, "y": 0.0, "width": 640.0, "height": 360.0 },
+            "viewport_width": 640.0, "viewport_height": 404.0, "geometry_revision": 1,
+            "media_ready": true, "stage_width": 640.0, "stage_height": 360.0,
+            "stage_x": 3.0, "stage_y": 5.0
+        });
+        let parsed: ContentBounds = serde_json::from_value(json).unwrap();
+        assert_eq!((parsed.stage_x, parsed.stage_y), (3., 5.));
     }
     #[test]
     fn dpi_and_negative_monitor_origin_apply_to_content_only() {

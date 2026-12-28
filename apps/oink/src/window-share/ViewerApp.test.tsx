@@ -191,7 +191,7 @@ it('reports the whole stage so the Mac extended display can match the picture ar
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1280, height: 676 } as DOMRect);
   await openViewer();
   const last = native.bounds.mock.calls.at(-1)?.[0];
-  expect(last).toMatchObject({ stage_width: 1280, stage_height: 676 });
+  expect(last).toMatchObject({ stage_width: 1280, stage_height: 676, stage_x: 0, stage_y: 0 });
 });
 
 it('follows system full-screen transitions without toggling the window again', async () => {

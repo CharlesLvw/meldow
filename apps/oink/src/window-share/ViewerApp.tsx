@@ -71,7 +71,8 @@ export function ViewerApp() {
         // A native picture reports its revision only for a picture of the geometry's size.
         && (nativePicture || (element.videoWidth === current.geometry.width
           && element.videoHeight === current.geometry.height)),
-      stage_width: area.width, stage_height: area.height, transport: state.current.transport,
+      stage_width: area.width, stage_height: area.height, stage_x: area.x, stage_y: area.y,
+      transport: state.current.transport,
     }).catch(() => { /* A closing native window has already released its input. */ });
   }, []);
 
