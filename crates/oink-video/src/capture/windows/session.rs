@@ -7,6 +7,7 @@ use super::{
     duplication::{self, Desktop, DesktopState},
     encoder::{self, Encoder},
     rect, target,
+    timer::TimerPeriod,
 };
 use crate::capture::{
     CaptureCounters, EncodedFrame, ErrorCallback, FrameCallback, WindowGeometry, WindowRect, windows_rate,
@@ -135,6 +136,8 @@ impl Shared {
 pub struct CaptureSession {
     shared: Arc<Shared>,
     done: Mutex<mpsc::Receiver<()>>,
+    /// For the worker's waits and for the sender's pacer and pointer poll.
+    _timer: Option<TimerPeriod>,
 }
 
 impl std::fmt::Debug for CaptureSession {
@@ -550,6 +553,7 @@ pub(crate) fn start_sender_display(
     };
     config.rate()?;
     ensure!(display != 0, "invalid capture display");
+    let timer = TimerPeriod::request();
     let shared = Arc::new(Shared {
         settings: Mutex::new(config),
         wake: Condvar::new(),
@@ -617,6 +621,7 @@ pub(crate) fn start_sender_display(
     Ok(CaptureSession {
         shared,
         done: Mutex::new(finished),
+        _timer: timer,
     })
 }
 
