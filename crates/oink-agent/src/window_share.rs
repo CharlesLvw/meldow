@@ -1648,15 +1648,23 @@ fn changed_picture(current: WindowGeometry, rect: WindowRect, (width, height): (
     })
 }
 
-/// Windows reports physical pixels from its finite mode table. Fit those
-/// exact dimensions to the viewer, including after an external mode reset.
+/// Windows reports physical pixels from its finite mode table. A smaller
+/// viewer gets those exact pixels reduced to fit it, including after an
+/// external mode reset. A larger viewer gets them as they are and enlarges
+/// them itself: enlarging before the encoder costs encoding time and
+/// bitrate and makes the viewer scale the picture a second time.
 /// On macOS the captured point size and Retina density stay independent.
 fn picture_size(requested: (u32, u32), rect: WindowRect, viewer: Option<ViewerSize>, physical: bool) -> (u32, u32) {
-    if physical {
-        encode_size((rect.width as u32, rect.height as u32), viewer)
-    } else {
-        requested
+    if !physical {
+        return requested;
     }
+    let pixels = (rect.width as u32, rect.height as u32);
+    let within = viewer.map(|viewer| ViewerSize {
+        width: viewer.width.min(pixels.0),
+        height: viewer.height.min(pixels.1),
+        ..viewer
+    });
+    encode_size(pixels, within)
 }
 
 /// A pure translation does not change a single pixel. Its previous picture
@@ -2088,17 +2096,33 @@ mod tests {
             refresh_hz: 144,
         };
         let mode = viewer.display_mode(true);
-        assert_eq!(picture_size(mode.pixels, rect, Some(viewer), true), (2560, 1440));
+        // A viewer with more pixels than the display receives the display's own.
+        assert_eq!(picture_size(mode.pixels, rect, Some(viewer), true), (1920, 1080));
         assert_eq!(picture_size(mode.pixels, rect, Some(viewer), false), mode.pixels);
         assert_eq!(picture_size(mode.pixels, rect, None, true), (1920, 1080));
-        let large = ViewerSize {
-            width: 3840,
-            height: 2400,
-            ..viewer
+        // One with fewer pixels in either direction receives the display reduced to fit.
+        for (width, height, expected) in [
+            (1280, 1600, (1280, 720)),
+            (2560, 540, (960, 540)),
+            (1919, 1080, (1918, 1078)),
+        ] {
+            let small = ViewerSize {
+                width,
+                height,
+                ..viewer
+            };
+            assert_eq!(picture_size(mode.pixels, rect, Some(small), true), expected);
+        }
+        let large = WindowRect {
+            width: 3840.,
+            height: 2160.,
+            ..rect
         };
-        let pixels = picture_size(mode.pixels, rect, Some(large), true);
+        let pixels = picture_size(mode.pixels, large, Some(viewer), true);
+        assert_eq!(pixels, (2560, 1440));
+        let pixels = picture_size(mode.pixels, large, None, true);
         assert_eq!(pixels, (3840, 2160));
-        assert_eq!(DisplayMode { pixels, ..mode }.video_fps(large.refresh_hz), 60);
+        assert_eq!(DisplayMode { pixels, ..mode }.video_fps(viewer.refresh_hz), 60);
         let current = WindowGeometry {
             rect: WindowRect {
                 width: 2560.,
@@ -2113,7 +2137,7 @@ mod tests {
         assert_eq!(next.rtp_timestamp, None);
         assert_eq!(
             (next.width, next.height),
-            if cfg!(windows) { (2560, 1440) } else { (2560, 1600) }
+            if cfg!(windows) { (1920, 1080) } else { (2560, 1600) }
         );
     }
 

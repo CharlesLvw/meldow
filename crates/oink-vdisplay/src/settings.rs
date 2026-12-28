@@ -66,21 +66,24 @@ pub fn modes() -> Vec<Mode> {
     modes
 }
 
-/// Compare the aspect-ratio error as a fraction to avoid rounding a near
-/// match into a tie. Only use area to break equal aspect ratios. Prefer a
-/// clock no slower than requested, then fall back to the highest available.
+/// The largest mode of nearly the viewer's shape that fits inside it. Shapes
+/// within two percent of each other count as the same. Compared exactly, a
+/// 2500×1404 viewer received 1366×768 in place of 2240×1260, because
+/// 1366:768 is a hair closer to its shape than 16:9 is. Prefer a clock no
+/// slower than requested, then fall back to the highest available.
 pub fn select_mode(size: (u32, u32), refresh: u32) -> Mode {
     let modes = modes();
     let area = |m: &Mode| m.width * m.height;
-    let error = |m: &Mode| (u64::from(m.width) * u64::from(size.1)).abs_diff(u64::from(m.height) * u64::from(size.0));
+    // How far the mode's aspect ratio is from the viewer's, in steps of 2 %.
+    let shape = |m: &Mode| {
+        let across = u64::from(m.width) * u64::from(size.1);
+        let down = u64::from(m.height) * u64::from(size.0);
+        across.abs_diff(down) * 50 / down.max(1)
+    };
     let chosen = modes
         .iter()
         .filter(|m| m.width <= size.0 && m.height <= size.1)
-        .min_by(|a, b| {
-            (error(a) * u64::from(b.height))
-                .cmp(&(error(b) * u64::from(a.height)))
-                .then_with(|| area(b).cmp(&area(a)))
-        })
+        .min_by_key(|m| (shape(m), std::cmp::Reverse(area(m))))
         .or_else(|| modes.iter().min_by_key(|m| area(m)))
         .expect("the driver always has at least its safe default");
     modes
@@ -145,6 +148,12 @@ mod tests {
             (320, 180, 60, (960, 600, 60)),
             (1784, 1004, 60, (1600, 900, 60)),
             (2560, 1664, 120, (2560, 1664, 120)),
+            // A little wider or narrower than 16:9 still gets the largest 16:9 mode.
+            (2500, 1404, 60, (2240, 1260, 60)),
+            (2499, 1439, 60, (2240, 1260, 60)),
+            (2466, 1439, 60, (2240, 1260, 60)),
+            // A different shape keeps its own family, however small.
+            (1700, 1300, 60, (1024, 768, 60)),
         ] {
             let chosen = select_mode((width, height), hz);
             assert_eq!(
