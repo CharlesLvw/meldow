@@ -135,7 +135,7 @@ class LocalMacApp(unittest.TestCase):
             self.assertNotIn('MeldowLocalBuild', info)
             self.assertNotIn('MeldowAppGroup', info)
             self.assertNotIn('SUFeedURL', info)
-            local.verify_localizations(bundle, info, permissions=bundle == self.app)
+            local.verify_localizations(bundle, info, 'host' if bundle == self.app else 'helper')
             self.assertTrue((bundle / 'Contents/Resources/icon.icns').is_file())
         for name in ['LICENSE', 'NOTICE', 'LICENSE-ADDITIONAL-TERMS.md', 'third-party-licenses.json']:
             self.assertEqual(digest(self.app / 'Contents/Resources' / name), digest(ROOT / name))

@@ -6,7 +6,7 @@ import { DEFAULT_ACCENT } from '../settings/appearance';
 import { shell } from '../api/client';
 import { revealWhenReady } from '../window/ready';
 import { viewer } from './api';
-import { shareErrorText } from './errors';
+import { needsLocalNetwork, shareErrorText } from './errors';
 import { PRESENTED_WINDOW_MS, presentedSampler } from './presented';
 import { receiveWindow } from './receiver';
 import {
@@ -46,6 +46,8 @@ export function ViewerApp() {
   const showing = native ? !!nativeStatus?.playing && !nativeStatus.error : playing;
   const shownRevision = native ? nativeStatus?.presented_revision ?? 0 : presentedRevision;
   const ended = session?.state === 'closed' || session?.state === 'failed';
+  // The one native failure that a person at this Mac can end, so it is named and leads to its switch.
+  const networkBlocked = native && needsLocalNetwork(nativeStatus?.error);
   const overlay = fullscreen && (controls || ended || !!error);
   const state = useRef({ session, playing: showing, error, presentedRevision: shownRevision, transport, native, overlay });
   state.current = { session, playing: showing, error, presentedRevision: shownRevision, transport, native, overlay };
@@ -268,6 +270,10 @@ export function ViewerApp() {
         <svg className="window-viewer__mark" viewBox="0 0 104 88" aria-hidden><Mark/></svg>
         <p>{status}</p>
         {session?.error && <p className="window-viewer__detail">{shareErrorText(session.error)}</p>}
+        {networkBlocked && <>
+          <p className="window-viewer__detail">{tr('macOS 还没有允许 Meldow 使用本地网络。如果屏幕上有 macOS 的询问，请点“允许”；否则请在“系统设置 › 隐私与安全性 › 本地网络”中打开每一个 Meldow。然后重新开启扩展屏。')}</p>
+          <Button size="sm" onClick={() => { void viewer.networkSettings().catch(() => {}); }}>{tr('打开本地网络设置')}</Button>
+        </>}
       </div>}
     </div>
     <footer ref={toolbar} className="window-viewer__toolbar" hidden={fullscreen && !overlay}>

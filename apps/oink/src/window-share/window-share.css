@@ -34,7 +34,7 @@ html[data-view="viewer"], html[data-view="viewer"] body, html[data-view="viewer"
 .window-viewer__size { font: 450 11px/1.4 ui-monospace, Consolas, monospace; color: #bdc1c9; }
 .window-viewer__mark { width: 42px; height: 36px; margin-bottom: 4px; }
 .window-viewer__status p { text-align: center; line-height: 1.55; }
-.window-viewer .window-viewer__actions .ok-btn { border-radius: 8px; }
+.window-viewer :is(.window-viewer__actions, .window-viewer__status) .ok-btn { border-radius: 8px; }
 .window-viewer .window-viewer__actions .window-viewer__stop { color: #ffab91; background: #ff704121; }
 .window-viewer .window-viewer__actions .window-viewer__stop:hover { background: #ff704139; }
 @media (max-width: 740px) {

@@ -5,6 +5,8 @@
 mod assembly;
 mod h264;
 #[cfg(any(target_os = "macos", windows))]
+mod local_network;
+#[cfg(any(target_os = "macos", windows))]
 mod native;
 #[cfg(any(target_os = "macos", windows))]
 mod runtime;
@@ -15,5 +17,7 @@ mod runtime;
 pub(crate) const CURSOR_SDP_HINT: &str = "a=x-oink-cursor:1";
 
 pub use assembly::AssemblyCounters;
+#[cfg(any(target_os = "macos", windows))]
+pub use local_network::LocalNetworkBlocked;
 #[cfg(any(target_os = "macos", windows))]
 pub use native::{CursorCallback, ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters};

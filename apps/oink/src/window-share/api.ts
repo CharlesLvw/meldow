@@ -28,4 +28,6 @@ export const viewer = {
   stop: (closeWindow = true) => transport.shell<void>('viewer_stop', { generation: generation(), closeWindow }),
   fullscreen: (fullscreen: boolean) => transport.shell<void>('viewer_fullscreen', { generation: generation(), fullscreen }),
   stats: (rate: PresentedRate) => transport.shell<void>('viewer_stats', { generation: generation(), rate }),
+  /** Opens the list in System Settings where a person lets this Mac's Meldow use the local network. */
+  networkSettings: () => transport.shell<void>('viewer_network_settings', { generation: generation() }),
 };

@@ -3,10 +3,11 @@
 pub(crate) mod macos;
 
 use crate::native_viewer::{self, NativeViewer};
-use oink_agent::api::{AgentApi, ApiError};
+use oink_agent::api::{AgentApi, ApiError, PermissionKind};
 use oink_foundation::window_share::{
     ViewerSize, WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface,
 };
+use oink_video::receiver::LocalNetworkBlocked;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -146,6 +147,7 @@ pub(crate) fn allows_command(command: &str) -> bool {
             | "viewer_stop"
             | "viewer_fullscreen"
             | "viewer_stats"
+            | "viewer_network_settings"
             | "shell_ready"
             | "shell_close"
             | "frontend_error"
@@ -395,6 +397,9 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
 /// How long a second attach waits for a native start that is already in flight.
 const NATIVE_START_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// What the page is told when macOS keeps this program from the local network.
+const LOCAL_NETWORK_REQUIRED: &str = "local_network_permission_required";
+
 /// Starts native presentation for a session that is still waiting for its
 /// answer, or reports the one already running. `None` leaves the stream to
 /// the page; nothing has been answered natively in that case.
@@ -456,9 +461,15 @@ async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native
                 if let Some(entry) = entry {
                     entry.native_starting = false;
                 }
-                tracing::info!(view = %label, error = %format!("{error:#}"),
-                    "extended display is shown by the page; native presentation did not start");
-                (None, None)
+                if error.downcast_ref::<LocalNetworkBlocked>().is_some() {
+                    // The page's receiver belongs to the same program and would be refused too.
+                    tracing::warn!(view = %label, "extended display needs local network access for this program");
+                    (Some(native_viewer::Status::failed(LOCAL_NETWORK_REQUIRED)), None)
+                } else {
+                    tracing::info!(view = %label, error = %format!("{error:#}"),
+                        "extended display is shown by the page; native presentation did not start");
+                    (None, None)
+                }
             }
         }
     };
@@ -565,6 +576,21 @@ pub(crate) fn viewer_bounds(
     let label = window.label().to_owned();
     crate::app::on_main(&app, move |app| refresh_surface(app, &label));
     Ok(())
+}
+
+/// Opens the list in System Settings where the person lets this Mac's Meldow
+/// reach the local network.
+#[tauri::command]
+pub(crate) async fn viewer_network_settings(
+    app: AppHandle,
+    window: WebviewWindow,
+    generation: u32,
+) -> Result<(), ApiError> {
+    session(&app, &window, generation)?;
+    let api = api(&app)?;
+    tauri::async_runtime::spawn_blocking(move || api.open_permission_settings(PermissionKind::LocalNetwork))
+        .await
+        .map_err(|e| ApiError::Internal { message: e.to_string() })?
 }
 
 #[tauri::command]
@@ -1328,6 +1354,7 @@ mod tests {
         assert!(allows_command("viewer_bounds"));
         assert!(allows_command("viewer_fullscreen"));
         assert!(allows_command("viewer_stats"));
+        assert!(allows_command("viewer_network_settings"));
         assert!(!allows_command("api_call"));
         assert!(!allows_command("shell_quit"));
         assert!(!allows_command("shell_uninstall"));

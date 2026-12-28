@@ -7,6 +7,7 @@ import type { NativeStatus, WindowSession } from './types';
 
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
+  networkSettings: vi.fn(),
   ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
@@ -76,6 +77,7 @@ beforeEach(() => {
   native.stop.mockResolvedValue(undefined);
   native.fullscreen.mockResolvedValue(undefined);
   native.stats.mockResolvedValue(undefined);
+  native.networkSettings.mockResolvedValue(undefined);
   vi.stubGlobal('RTCPeerConnection', Peer);
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
@@ -410,4 +412,21 @@ it('ends the session when the native picture fails or never appears', async () =
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
   expect(silent.getByRole('alert')).toBeTruthy();
+});
+
+it('names a local network refusal on this Mac and leads to its switch in System Settings', async () => {
+  native.attach.mockResolvedValue({ session: session(), language: 'en',
+    native: { sequence: 1, playing: false, presented_revision: 0, error: 'local_network_permission_required' } });
+  const view = await openViewer();
+  // The page's receiver belongs to the same program: it must not try in its place.
+  expect(Peer.instances).toHaveLength(0);
+  expect(native.answer).not.toHaveBeenCalled();
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
+  expect(view.getByRole('alert').textContent).toMatch(
+    /^The window connection was lostmacOS has not let Meldow use the local network yet\..*choose Allow.*Local Network.*start the extended display again\.Open Local Network Settings$/);
+  fireEvent.click(view.getByText('Open Local Network Settings'));
+  expect(native.networkSettings).toHaveBeenCalledOnce();
+  // The session has ended, and the reason stays until the person closes the window.
+  await publishSession({ ...session(), state: 'closed', offer_sdp: null });
+  expect(view.getByText('Open Local Network Settings')).toBeTruthy();
 });

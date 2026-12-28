@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { setLanguage } from '../i18n';
-import { shareErrorText } from './errors';
+import { needsLocalNetwork, shareErrorText } from './errors';
 
 it('explains actionable extended-display failures and keeps other errors verbatim', () => {
   setLanguage('en');
@@ -30,4 +30,10 @@ it.each(['en', 'zh-Hans'] as const)('translates source errors without assuming t
   expect(shareErrorText('display_request_denied: no grant'))
     .toMatch(language === 'en' ? /right-click the viewing device.*Allow display requests and input/ : /右键点击接收画面的设备.*允许这台设备发起扩展屏并回传键鼠/);
   setLanguage('en');
+});
+
+it('recognizes only the local network refusal among native failures', () => {
+  expect(needsLocalNetwork('local_network_permission_required')).toBe(true);
+  expect(needsLocalNetwork('the H.264 decoder keeps failing')).toBe(false);
+  expect(needsLocalNetwork(null)).toBe(false);
 });
