@@ -1,6 +1,6 @@
 # Meldow
 
-[English](README.md) · **简体中文** · [下载最新版](https://github.com/musterkill007/meldow/releases/latest) · [反馈问题](https://github.com/musterkill007/meldow/issues)
+[English](README.md) · **简体中文** · [下载最新版](../../releases/latest) · [反馈问题](https://github.com/musterkill007/meldow/issues)
 
 > [!TIP]
 > **首次在 Mac 上打开 Meldow**<br>
@@ -30,7 +30,7 @@ Windows 电脑的屏幕也能当作 Mac 的外接显示器。你可以随时在 
 
 两台电脑需接入同一局域网，并安装同一版本的 Meldow。
 
-[下载最新版](https://github.com/musterkill007/meldow/releases/latest) · [隐私说明](PRIVACY.zh-CN.md) · [安全策略](https://github.com/musterkill007/meldow/security/policy) · [贡献指南](https://github.com/musterkill007/meldow/blob/main/CONTRIBUTING.md)
+[下载最新版](../../releases/latest) · [隐私说明](PRIVACY.zh-CN.md) · [安全策略](https://github.com/musterkill007/meldow/security/policy) · [贡献指南](https://github.com/musterkill007/meldow/blob/main/CONTRIBUTING.md)
 
 ## 许可
 

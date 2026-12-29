@@ -59,6 +59,7 @@ export const en = {
   "扩展屏已结束": "The extended display has ended",
   "{0} 的扩展屏": "{0}'s extended display",
   "传输分辨率": "Stream resolution",
+  "跟随显示器": "Follow display",
   "跟随窗口": "Follow window",
   "固定 1080p": "Fixed 1080p",
   "其他应用正在使用扩展屏，请先在该应用中停止扩展": "Stop the extended display in the other app, then try again.",

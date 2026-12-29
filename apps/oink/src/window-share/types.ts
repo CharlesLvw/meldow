@@ -54,8 +54,8 @@ export interface NativeStatus {
   /** Why presentation ended. */
   error: string | null;
 }
-/** Follow this window's picture area and DPI, or keep a 1920×1080 stream whatever the window does. */
-export type ViewerTransport = 'follow' | 'fixed_1080p';
+/** Follow the hosting monitor's native pixels, follow this window's picture area and DPI, or keep a 1920×1080 stream. */
+export type ViewerTransport = 'monitor' | 'follow' | 'fixed_1080p';
 export type WindowShareEvent = { type: 'window_share'; data: { session: WindowSession } };
 
 /** Return the actual picture rectangle, excluding object-fit letterboxing. */

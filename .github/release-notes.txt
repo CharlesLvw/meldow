@@ -4,6 +4,7 @@ Meldow puts the displays of several computers on one canvas, to be used with one
 
 ## Changes since 0.4.9
 
+- Windows: the extended display adds Follow display, now the default. A small viewer window keeps the hosting monitor's native resolution instead of shrinking the extended desktop to the window's pixels. The existing Follow window and Fixed 1080p modes remain available.
 - Mac: an update could stand still after the click on Restart to update. The window closed and nothing more happened. Meldow now ends itself for the installer and no longer depends on a request from the installer that can fail to arrive.
 - Download update takes the newest version. An offer that had been on the screen for a while could be an older version, and the update then ran twice in a row.
 - Mac: a network failure during an update is shown as one. It could appear as an invalid signature.

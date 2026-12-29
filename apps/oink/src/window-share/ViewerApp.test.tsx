@@ -267,10 +267,14 @@ it('logs the frames the page actually presented per window and stops with the se
   }
 });
 
-it('switches between following the window and a fixed 1080p stream in one session', async () => {
+it('switches between following the display, following the window and a fixed 1080p stream in one session', async () => {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 1600, height: 856 } as DOMRect);
   const view = await openViewer();
   const transport = () => native.bounds.mock.calls.at(-1)?.[0].transport;
+  expect(transport()).toBe('monitor');
+  expect(view.getByRole('radio', { name: 'Follow display' }).getAttribute('aria-checked')).toBe('true');
+
+  await act(async () => { fireEvent.click(view.getByRole('radio', { name: 'Follow window' })); });
   expect(transport()).toBe('follow');
   expect(view.getByRole('radio', { name: 'Follow window' }).getAttribute('aria-checked')).toBe('true');
 
@@ -285,6 +289,8 @@ it('switches between following the window and a fixed 1080p stream in one sessio
   expect(transport()).toBe('fixed_1080p');
 
   fireEvent(window, new MouseEvent('pointermove', { clientY: window.innerHeight - 2 }));
+  await act(async () => { fireEvent.click(view.getByRole('radio', { name: 'Follow display' })); });
+  expect(transport()).toBe('monitor');
   await act(async () => { fireEvent.click(view.getByRole('radio', { name: 'Follow window' })); });
   expect(transport()).toBe('follow');
   await act(async () => { fireEvent.click(view.getByRole('radio', { name: 'Fixed 1080p' })); });

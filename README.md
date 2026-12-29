@@ -1,6 +1,6 @@
 # Meldow
 
-**English** · [简体中文](README.zh-CN.md) · [Download](https://github.com/musterkill007/meldow/releases/latest) · [Issues](https://github.com/musterkill007/meldow/issues)
+**English** · [简体中文](README.zh-CN.md) · [Download](../../releases/latest) · [Issues](https://github.com/musterkill007/meldow/issues)
 
 > [!TIP]
 > **Opening Meldow on your Mac for the first time**<br>
@@ -30,7 +30,7 @@ Your Windows PC can double as a second display for your Mac. You can switch betw
 
 Both computers need to be on the same local network and run the same version of Meldow.
 
-[Download the latest release](https://github.com/musterkill007/meldow/releases/latest) · [Privacy](PRIVACY.md) · [Security](https://github.com/musterkill007/meldow/security/policy) · [Contributing](https://github.com/musterkill007/meldow/blob/main/CONTRIBUTING.md)
+[Download the latest release](../../releases/latest) · [Privacy](PRIVACY.md) · [Security](https://github.com/musterkill007/meldow/security/policy) · [Contributing](https://github.com/musterkill007/meldow/blob/main/CONTRIBUTING.md)
 
 ## License
 
