@@ -38,6 +38,8 @@ mod cursor_clip;
 #[cfg(test)]
 mod cursor_clip_tests;
 #[cfg(test)]
+mod desk_tests;
+#[cfg(test)]
 mod entry_policy_tests;
 mod entry_protection;
 mod escape_cursor;
@@ -71,6 +73,7 @@ use edge::ExitEdge;
 mod gap;
 mod resistance;
 mod trail;
+mod virtual_display;
 mod volume_diagnostics;
 pub use button_diagnostics::{ButtonHold, ButtonRefusal, ButtonSourcePress};
 pub use dnd::{
@@ -808,9 +811,10 @@ impl Router {
     pub fn set_layout(&mut self, layout: Arc<dyn LayoutQuery>) {
         self.gap_cancel();
         self.resistance = None;
-        self.layout = layout;
+        let before = std::mem::replace(&mut self.layout, layout);
         self.validate_focus_lock_layout();
         self.enforce_screen_policy();
+        self.leave_virtual_display(before.as_ref());
         self.diagnostic_state("layout_applied");
     }
 
@@ -1878,6 +1882,9 @@ impl Router {
         if let Some(disposition) = self.hidden_local_motion(dx, dy, now) {
             return disposition;
         }
+        if let Some(disposition) = self.virtual_local_motion(dx, dy, cursor, now) {
+            return disposition;
+        }
         self.local_motion_unconstrained(dx, dy, cursor, now)
     }
     fn local_motion_unconstrained(&mut self, dx: f64, dy: f64, cursor: Option<Point>, now: Micros) -> Disposition {
@@ -1962,9 +1969,11 @@ impl Router {
 
         // 1. 系统把光标移到了本机的另一块屏幕：按布局看这一步从原来的屏幕出发通往哪里。
         //    通往其他设备（布局里本机屏幕之间的排列与系统排列不同）→ 移交；否则尊重系统的跨屏。
+        //    `virtual_local_motion` has already decided about a virtual display.
         if let Some(prev) = prev.clone().filter(|p| p.screen != cur.screen && p.screen.device == me) {
             if let Some(dst) = self.layout.exit_through_edge(&prev, (dx, dy))
                 && dst.screen.device != me
+                && !self.layout.is_virtual_display(&cur.screen)
                 && self.input_ready(dst.screen.device)
                 && !self.leave_blocked()
             {
@@ -2040,6 +2049,7 @@ impl Router {
             self.dnd_off_edge();
             return Disposition::Pass;
         };
+        let dst = self.own_picture(dst);
         if dst.screen.device == me {
             self.dnd_off_edge();
             // 布局里这条边通往本机的另一块屏幕，而系统排列在这里是墙：把光标放过去（macOS 上是 warp）。
@@ -3249,7 +3259,7 @@ impl Router {
         }
         let me = self.me();
         let from = match self.pointer.clone() {
-            Some(p) => p,
+            Some(p) => self.placed(p),
             None => match self.displays.first() {
                 Some(d) => ScreenPos::new(ScreenId::new(me, d.key.clone()), d.bounds.center()),
                 None => return,
@@ -3271,7 +3281,10 @@ impl Router {
             }
             return;
         }
-        let r = self.layout.step_from_source(&from, (dx, dy), origin);
+        let mut r = self.layout.step_from_source(&from, (dx, dy), origin);
+        if self.dragging() {
+            r.to = self.own_picture(r.to);
+        }
         if r.to.screen.device == me {
             self.button_diagnostics.end_episode();
             self.retain_resistance(&r.to, origin, delta);
@@ -3972,6 +3985,7 @@ impl Router {
     }
 
     fn become_holder(&mut self, epoch: u64, at: Option<ScreenPos>) {
+        let at = at.map(|p| self.placed(p));
         if self.holder != self.me() && !self.keyboard_local() {
             self.cancel_caps();
         }

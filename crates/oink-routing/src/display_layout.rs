@@ -100,7 +100,12 @@ impl LayoutQuery for TopologyLayout {
             .topo
             .screens()
             .iter()
-            .filter(|s| s.id.device != from && self.topo.is_active(&s.id) && self.online(&s.id.device))
+            .filter(|s| {
+                s.id.device != from
+                    && self.topo.is_active(&s.id)
+                    && self.online(&s.id.device)
+                    && !self.topo.is_virtual_display(&s.id)
+            })
             .collect();
         screens.sort_by(|a, b| {
             let distance = |s: &dl::ScreenPlacement| {
@@ -166,6 +171,12 @@ impl LayoutQuery for TopologyLayout {
     }
     fn gap_topology(&self) -> Option<&Topology> {
         Some(&self.topo)
+    }
+    fn is_virtual_display(&self, screen: &ScreenId) -> bool {
+        self.topo.is_virtual_display(&to_dl_id(screen))
+    }
+    fn shown_on(&self, screen: &ScreenId) -> Option<ScreenId> {
+        self.topo.shown_on(&to_dl_id(screen)).cloned().map(from_dl_id)
     }
 
     fn to_plane(&self, pos: &ScreenPos) -> Option<Point> {

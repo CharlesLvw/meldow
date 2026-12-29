@@ -72,6 +72,7 @@ pub struct Topology {
     settings: EffectiveSettings,
     source_origins: HashMap<DeviceId, Point>,
     source_scales: HashMap<ScreenId, f64>,
+    virtual_displays: HashMap<ScreenId, Option<ScreenId>>,
 }
 
 impl Topology {
@@ -96,13 +97,18 @@ impl Topology {
         // Hidden screens, like offline ones, are absent for every other screen:
         // they neither receive portals nor occlude or wall anything behind them.
         let active: Vec<bool> = screens.iter().map(|s| s.enabled && online(&s.id.device)).collect();
+        // A virtual display lies in the rectangle of the monitor that shows it. It leads to
+        // the neighbours there as to another computer, and no screen leads onto it.
+        let is_virtual = |i: usize| layout.virtual_displays.contains_key(&screens[i].id);
+        let targets: Vec<bool> = (0..screens.len()).map(|i| active[i] && !is_virtual(i)).collect();
+        let native = |a: usize, b: usize| screens[a].id.device == screens[b].id.device && !is_virtual(a);
         let st = layout.settings();
         let edges: Vec<[Vec<Seg>; 4]> = (0..screens.len())
             .map(|i| {
                 Side::ALL.map(|side| {
                     if active[i] {
-                        let segments = compute_side(&rects, &active, i, side, st, |b| {
-                            if screens[i].id.device != screens[b].id.device {
+                        let segments = compute_side(&rects, &targets, i, side, st, |b| {
+                            if !native(i, b) {
                                 return Some(st.minimum_portal);
                             }
                             // Same-computer edges come only from native OS adjacency.
@@ -121,7 +127,7 @@ impl Topology {
                                 let Some((target, _)) = segment.portal else {
                                     return vec![segment];
                                 };
-                                if screens[target].id.device != screens[i].id.device {
+                                if !native(i, target) {
                                     return vec![segment];
                                 }
                                 let (_, lo, hi) = edge(&rects[i], side);
@@ -174,7 +180,7 @@ impl Topology {
             .map(|(i, edges)| {
                 Side::ALL.map(|side| {
                     let mut zones = super::trigger::compile(&edges[side.index()], st.endpoint_reach);
-                    zones.retain(|z| screens[z.target].id.device != screens[i].id.device);
+                    zones.retain(|z| !native(i, z.target));
                     zones
                 })
             })
@@ -191,12 +197,23 @@ impl Topology {
             settings: st.clone(),
             source_origins: layout.source_origins.clone(),
             source_scales: layout.source_scales.clone(),
+            virtual_displays: layout.virtual_displays.clone(),
         }
     }
 
     /// 这块屏幕是否参与传送门（启用且所属设备在线）。未知屏幕为 `false`。
     pub fn is_active(&self, id: &ScreenId) -> bool {
         self.index.get(id).is_some_and(|&i| self.active[i])
+    }
+
+    /// Whether this is a virtual display of this computer, which the shared layout lacks.
+    pub fn is_virtual_display(&self, id: &ScreenId) -> bool {
+        self.virtual_displays.contains_key(id)
+    }
+
+    /// The monitor that shows this virtual display; without one it has no place.
+    pub fn shown_on(&self, id: &ScreenId) -> Option<&ScreenId> {
+        self.virtual_displays.get(id)?.as_ref()
     }
 
     pub fn screens(&self) -> &[EffectiveScreen] {

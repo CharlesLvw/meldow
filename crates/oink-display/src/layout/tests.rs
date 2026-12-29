@@ -2324,3 +2324,34 @@ fn hotplug_keeps_owner_and_noncolliders_fixed_and_moves_colliding_rigid_computer
     );
     assert!(l.overlaps().is_empty());
 }
+
+#[test]
+fn a_virtual_display_leads_out_of_the_monitor_that_shows_it_and_nothing_leads_onto_it() {
+    let canvas = layout(vec![
+        screen(A, "real", Rect::new(0., 0., 1., 0.6), 1000.),
+        screen(B, "monitor", Rect::new(1., 0., 1., 0.6), 1000.),
+        screen(X, "other", Rect::new(2., 0., 1., 0.6), 1000.),
+    ]);
+    let before = canvas.topology(&Default::default()).edges();
+    // Its native place says nothing about the desk.
+    let info = display("virtual", Rect::new(0., 600., 1000., 600.), (1000, 600), None);
+    let place = |monitor: Option<&ScreenId>| {
+        let mut layout = canvas.effective(&Default::default());
+        layout.place_virtual_display(A, &info, monitor, &Default::default());
+        layout.topology()
+    };
+    let (id, monitor) = (sid(A, "virtual"), sid(B, "monitor"));
+
+    let shown = place(Some(&monitor));
+    assert_eq!(shown.shown_on(&id), Some(&monitor));
+    assert_eq!(shown.edges()[..before.len()], before);
+    assert_eq!(portals(&shown, &id, Side::Left), vec![(0., 0.6, Some("real".into()))]);
+    assert_eq!(portals(&shown, &id, Side::Right), vec![(0., 0.6, Some("other".into()))]);
+
+    for monitor in [None, Some(sid(B, "gone"))] {
+        let nowhere = place(monitor.as_ref());
+        assert!(nowhere.is_virtual_display(&id));
+        assert_eq!(nowhere.shown_on(&id), None);
+        assert_eq!(nowhere.edges(), before);
+    }
+}
