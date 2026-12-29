@@ -26,8 +26,8 @@ use windows::Win32::{
 const WINDOW: &str = "the shared window";
 /// New settings are noticed within this time.
 const PACE: Duration = Duration::from_millis(10);
-/// A resize is over by then. A size that still differs is the window's own.
-const SETTLED: Duration = Duration::from_millis(500);
+/// By then, a resize is over and the window has come up from the taskbar.
+const SETTLED: Duration = Duration::from_millis(300);
 /// A menu is noticed within this time.
 const LOOK: Duration = Duration::from_millis(30);
 /// Windows lets a window that closes or goes to the taskbar fade on the monitor.
@@ -105,6 +105,12 @@ struct Picture {
     number: u64,
 }
 
+impl Picture {
+    fn dimensions(&self) -> (f64, f64) {
+        (f64::from(self.size.0), f64::from(self.size.1))
+    }
+}
+
 /// Copies what an image shows from `corner` on. The texture of the last picture
 /// serves again when it has the right size.
 fn copy(
@@ -137,11 +143,12 @@ fn copy(
     Ok(texture)
 }
 
+/// The line around a captured window is 3 pixels wide on a monitor at 100 %.
+const EDGE: u32 = 8;
+
 /// Gives the picture of the monitor the edge that the window has alone. On the monitor, Windows
 /// marks a captured window there.
 fn copy_edge(device: &ID3D11Device, alone: &Picture, onto: &ID3D11Texture2D) -> Result<()> {
-    /// The line is 3 pixels wide on a monitor at 100 %.
-    const EDGE: u32 = 8;
     let (width, height) = even(alone.size);
     let (inner_right, inner_bottom) = (width.saturating_sub(EDGE), height.saturating_sub(EDGE));
     for (left, top, right, bottom) in [
@@ -198,9 +205,11 @@ struct WindowWorker {
     /// The number of the newest picture and of the one that was encoded last.
     newest: u64,
     encoded: u64,
-    /// The sizes that `fits` compared last, and since when it has seen them.
+    /// The sizes that `alone_fits` compared last, since when it has seen them,
+    /// and whether a new capture was opened because of them.
     sizes: ((f64, f64), (f64, f64)),
     since: Instant,
+    renewed: bool,
     _corners: SquareCorners,
     _dpi: Dpi,
 }
@@ -223,6 +232,7 @@ impl WindowWorker {
             encoded: 0,
             sizes: Default::default(),
             since: Instant::now(),
+            renewed: false,
             _corners: corners,
             _dpi: dpi,
         })
@@ -383,26 +393,44 @@ impl WindowWorker {
     /// Whether the picture shows the window at the size that the viewer was
     /// told. The pictures of a resize come before that.
     fn fits(&mut self, told: WindowRect) -> bool {
-        let Some(picture) = self.picture() else {
+        let told = (told.width, told.height);
+        let alone = self.alone_fits(told);
+        // The part of the monitor always has the size of the frame.
+        self.on_monitor().map_or(alone, |picture| picture.dimensions() == told)
+    }
+
+    /// The same for the window alone. A capture can miss the size of a window
+    /// that comes up from the taskbar, and any new size if Windows draws no line
+    /// around the window. A new capture begins with the right size.
+    fn alone_fits(&mut self, told: (f64, f64)) -> bool {
+        let Some(picture) = &self.latest else {
             return false;
         };
-        let told = (told.width, told.height);
-        let shown = (f64::from(picture.size.0), f64::from(picture.size.1));
-        // The part of the monitor always has the size of the frame.
-        if self.on_monitor().is_some() {
-            return shown == told;
-        }
-        if self.sizes != (shown, told) {
-            self.sizes = (shown, told);
+        let sizes = (picture.dimensions(), told);
+        if self.sizes != sizes {
+            self.sizes = sizes;
             self.since = Instant::now();
+            self.renewed = false;
         }
-        // Windows enlarges a program that does not know the scale of its
-        // monitor, and its pictures can have the size from before that.
-        let has_own_scale = || {
+        let has_told_size = || {
             let now = owned(&self.window).and_then(frame);
             now.is_some_and(|now| (now.width, now.height) == told)
         };
-        shown == told || (self.since.elapsed() >= SETTLED && has_own_scale())
+        if sizes.0 == told {
+            return true;
+        }
+        if self.since.elapsed() < SETTLED || !has_told_size() {
+            return false;
+        }
+        // Windows enlarges a program that does not know the scale of its
+        // monitor, and its pictures can have the size from before that.
+        if self.renewed {
+            return true;
+        }
+        tracing::info!(shown = ?sizes.0, ?told, "capturing the shared window again, its pictures have another size");
+        self.close();
+        self.renewed = true;
+        false
     }
 
     fn run(&mut self) -> Result<()> {
@@ -427,6 +455,9 @@ impl WindowWorker {
             }
             if !visible {
                 self.screen = None;
+                if !self.renewed {
+                    self.sizes = Default::default();
+                }
                 waiting = PictureWait::default();
                 // Nothing is opened again for a window that cannot be sent.
                 if self.capture.is_none() {
@@ -548,9 +579,9 @@ mod tests {
                 Gdi::{GetDC, GetPixel, ReleaseDC},
             },
             UI::WindowsAndMessaging::{
-                GetDesktopWindow, GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+                GetDesktopWindow, GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
             },
         },
     };
@@ -626,8 +657,10 @@ mod tests {
             if !worker.receive(PACE)? {
                 continue;
             }
-            let picture = worker.latest.as_ref().context("no picture")?;
-            let pixels = pixels(&worker.publisher.device, picture)?;
+            let picture = worker.latest.clone().context("no picture")?;
+            // As `run` does. A size that stays wrong leads to a new capture.
+            worker.fits(window);
+            let pixels = pixels(&worker.publisher.device, &picture)?;
             let (width, height) = picture.size;
             let pixel = |x: u32, y: u32| pixels[(y * even(picture.size).0 + x) as usize];
             let middle = pixel(width / 2, height / 2);
@@ -664,7 +697,22 @@ mod tests {
         receive_until(&mut worker, larger, PURPLE)?;
         // The viewer still expects the old size.
         assert!(!worker.fits(window.rect) && worker.fits(larger));
-        note(&format!("RAN: {NAME}"));
+
+        // SAFETY: a request posted to the test's own window.
+        assert!(unsafe { ShowWindowAsync(test.hwnd(), SW_MINIMIZE) }.as_bool());
+        let minimized = Instant::now();
+        while minimized.elapsed() < Duration::from_millis(600) {
+            worker.receive(PACE)?;
+        }
+        worker.sizes = Default::default();
+        assert_eq!(normal_frame(test.hwnd()), Some(larger));
+        let back = Instant::now();
+        test.paint(GREEN);
+        receive_until(&mut worker, larger, GREEN).context("back from the taskbar")?;
+        note(&format!(
+            "RAN: {NAME}: {} ms from the taskbar",
+            back.elapsed().as_millis()
+        ));
         Ok(())
     }
 
@@ -676,6 +724,7 @@ mod tests {
         }
         let mut test = TestWindow::open(200, 160, 360, 240);
         let window = shown(&test);
+        let marked = Capture::open_window(&duplication::window_graphics(test.hwnd())?, test.hwnd())?.marked();
         let geometry = |revision| {
             let now = window_info(&window).context("the window is gone")?;
             window_geometry(&now, revision).context("no geometry")
@@ -741,7 +790,11 @@ mod tests {
             window.rect.width + 60.,
             window.rect.height + 40.
         ));
-        nothing_leaves().context("in a size that the viewer does not know")?;
+        // Without a line around the window, the pictures can go on in the old
+        // size. They show the part of the window that the viewer knows.
+        if marked {
+            nothing_leaves().context("in a size that the viewer does not know")?;
+        }
         session.resize(geometry(2)?)?;
         keyframe(geometry(2)?)?;
         // Only the revision is new.
@@ -948,15 +1001,17 @@ mod tests {
         popup.close();
         let closed = until(&mut worker, alone).context("no menu any more")?;
 
-        // It reaches beyond the window on two sides.
+        // It reaches beyond the window on two sides. Below a line, the edge shows the window alone.
+        let edge = if marked { EDGE } else { 0 };
         // SAFETY: a query without arguments.
         let desktop = unsafe { GetDesktopWindow() };
         let mut list = menu(WS_CHILD, (left - 30, 150, 120, 80), desktop);
-        let cut = until(&mut worker, with_menu(0..90, 150..180)).context("a drop-down list")?;
+        let cut = until(&mut worker, with_menu(edge..90, 150..180 - edge)).context("a drop-down list")?;
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: the test's own window, whose thread answers.
         unsafe { SetWindowPos(window.hwnd(), None, left - 50, 40, 0, 0, flags) }?;
-        let moved = until(&mut worker, with_menu(20..140, 110..180)).context("the window under the list moved")?;
+        let moved = with_menu(20..140, 110..180 - edge);
+        let moved = until(&mut worker, moved).context("the window under the list moved")?;
         list.close();
         until(&mut worker, alone).context("no list any more")?;
         // After a while, the picture comes from the window alone again.
