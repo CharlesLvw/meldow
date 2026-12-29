@@ -72,7 +72,8 @@
     "meldow.window-groups/1",
     "meldow.window-resume/1",
     "meldow.display-place/1",
-    "meldow.window-carry/1"
+    "meldow.window-carry/1",
+    "meldow.window-apps/1"
   ],
   "diagnostic_events": [
     "protocol-violation/1",

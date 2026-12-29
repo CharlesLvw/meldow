@@ -25,6 +25,19 @@ pub(super) fn corner((width, height): (f64, f64), area: WindowRect) -> WindowRec
     }
 }
 
+/// The part of `work` for a window that stands `place` steps away from the lower right corner,
+/// behind as many smaller ones. A step is a little wider than the invisible border of a window,
+/// so a strip of each one stays uncovered by the next.
+pub(super) fn row(work: WindowRect, place: u32, scale: f64) -> WindowRect {
+    const STEP: f64 = 8.;
+    let away = (f64::from(place) * STEP * scale).round();
+    WindowRect {
+        width: work.width - away,
+        height: work.height - away,
+        ..work
+    }
+}
+
 /// The part of `work` above and to the left of the window's lower right corner,
 /// in which it can take another size without moving that corner.
 pub(super) fn up_to_corner(frame: WindowRect, work: WindowRect) -> WindowRect {
@@ -79,6 +92,13 @@ mod tests {
         assert_eq!(corner((800., 600.), WORK), rect(-800., 232., 800., 600.));
         assert_eq!(corner((2400., 600.), WORK), rect(-1920., 232., 1920., 600.));
         assert_eq!(corner((2400., 1600.), WORK), WORK);
+    }
+
+    #[test]
+    fn windows_in_a_row_leave_a_strip_of_each_other_and_stay_on_the_monitor() {
+        assert_eq!(row(WORK, 0, 1.5), WORK);
+        assert_eq!(corner((800., 600.), row(WORK, 1, 1.5)), rect(-812., 220., 800., 600.));
+        assert_eq!(corner((2400., 600.), row(WORK, 2, 1.)), rect(-1920., 216., 1904., 600.));
     }
 
     #[test]

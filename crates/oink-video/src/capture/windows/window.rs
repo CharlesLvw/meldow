@@ -39,12 +39,14 @@ use windows::{
                 DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
                 GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
             },
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
-                GA_ROOT, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
-                GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-                IsIconic, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_MAXIMIZE, SW_SHOWNOACTIVATE,
-                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-                SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_THICKFRAME, WindowFromPoint,
+                GA_ROOT, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+                GetLastActivePopup, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_MAXIMIZE,
+                SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+                WS_THICKFRAME, WindowFromPoint,
             },
         },
     },
@@ -381,6 +383,20 @@ fn application_at(point: POINT) -> Option<(HWND, u32)> {
         .find_map(|hwnd| switchable(hwnd).map(|(pid, _)| (hwnd, pid)))
 }
 
+/// Where the pointer is while the left button is down.
+pub fn left_drag_point() -> Option<(f64, f64)> {
+    let _dpi = Dpi::enter().ok()?;
+    let mut at = POINT::default();
+    // SAFETY: read-only queries, the second one with a local output.
+    unsafe {
+        if GetAsyncKeyState(VK_LBUTTON.0.into()) >= 0 {
+            return None;
+        }
+        GetCursorPos(&mut at).ok()?;
+    }
+    Some((at.x.into(), at.y.into()))
+}
+
 /// Topmost application window at this point. Never look through an overlay.
 pub fn window_at_point(x: f64, y: f64) -> Option<WindowInfo> {
     let _dpi = Dpi::enter().ok()?;
@@ -556,6 +572,26 @@ fn park_on(hwnd: HWND, now: WindowRect, monitor: &Monitor) -> bool {
     cross(hwnd, placement::corner(size, monitor.work), monitor) && park(hwnd, size, monitor.work)
 }
 
+/// Puts a window back into the lower right corner of its monitor, as far away from it as its
+/// `place` in the row of windows there asks. Says whether it had to move. One that fills the
+/// monitor stays.
+pub fn park_window(window: &WindowInfo, place: u32) -> bool {
+    let parked = || {
+        let _dpi = Dpi::enter().ok()?;
+        let hwnd = owned(window)?;
+        let now = frame(hwnd)?;
+        let monitor = Monitor::of(hwnd)?;
+        let size = (now.width, now.height);
+        let area = placement::row(monitor.work, place, monitor.scale());
+        let stays = now == placement::corner(size, area) || now == monitor.bounds;
+        if stays || is_minimized(hwnd) || is_maximized(hwnd) {
+            return None;
+        }
+        Some(park(hwnd, size, area))
+    };
+    parked().unwrap_or(false)
+}
+
 /// Request a size in desktop units. Read the actual frame back with `window_info`.
 pub fn resize_window(window: &WindowInfo, width: f64, height: f64) -> bool {
     let resized = || {
@@ -652,6 +688,15 @@ mod tests {
         };
         assert!(resize_window(&window, larger.width, larger.height));
         assert_eq!(window_info(&window).unwrap().rect, place(larger));
+        assert!(!park_window(&window, 0));
+        // It goes back after a move, and further away behind smaller ones.
+        assert_eq!(set_frame(test.hwnd(), larger), Some(larger));
+        assert!(park_window(&window, 0));
+        assert_eq!(window_info(&window).unwrap().rect, place(larger));
+        assert!(park_window(&window, 2));
+        let row = placement::row(screen.work, 2, screen.scale());
+        let behind = placement::corner((larger.width, larger.height), row);
+        assert_eq!(window_info(&window).unwrap().rect, behind);
         assert!(restore_window(&window, home));
         assert_eq!(window_info(&window).unwrap().rect, home);
 

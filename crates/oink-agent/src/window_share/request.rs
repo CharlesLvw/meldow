@@ -17,6 +17,13 @@ const RECORDING: &str = "screen_recording_permission_required: allow Meldow to r
 /// Read-only: a peer's request can never make macOS ask for the permission.
 #[cfg(target_os = "macos")]
 pub(crate) use oink_video::access as recording;
+/// Windows needs no permission for it.
+#[cfg(windows)]
+pub(super) mod recording {
+    pub(in crate::window_share) fn allowed() -> bool {
+        true
+    }
+}
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) mod recording {
     pub(crate) fn allowed() -> bool {

@@ -1,5 +1,8 @@
-//! Only this Mac can select a window. A peer can control or return a
+//! Only this computer can select a window. A peer can control or return a
 //! selected window, never enumerate local applications or replace a slot.
+//!
+//! A frame here is in the units of this desktop: points on a Mac, pixels on
+//! Windows. The viewer gets to know it in points, see [`Standing`].
 use super::*;
 use oink_video::{WindowSender, capture};
 mod drag;
@@ -9,7 +12,7 @@ const UNAVAILABLE: &str = "independent_unavailable: the window is no longer avai
 const LIMIT: &str = "independent_limit: return a window before sending another";
 const CONNECTING: &str = "independent_connecting: waiting for the first window";
 const WATCH: Duration = Duration::from_millis(250);
-// A Space or Stage Manager transition briefly changes or removes AX frames.
+// On a Mac a Space or Stage Manager transition briefly changes or removes AX frames.
 // Withdraw input immediately. A single empty snapshot cannot retire a session.
 const WINDOW_GRACE: Duration = Duration::from_secs(3);
 
@@ -20,12 +23,50 @@ struct Updates {
     interrupted: bool,
 }
 
+/// How a window stood after it had last been put in its place on the unseen screen: its frame,
+/// that of the screen, and how many places the window is away from the corner.
+#[cfg(windows)]
+pub(super) type Parked = (WindowRect, WindowRect, u32);
+
+/// A window as it stands on this desktop, `scale` units of which make one point.
+struct Standing {
+    window: WindowInfo,
+    geometry: WindowGeometry,
+    scale: f64,
+}
+
+impl Standing {
+    /// None for a window that has just gone.
+    fn look(window: WindowInfo, revision: u64) -> Option<Self> {
+        Some(Self {
+            geometry: capture::window_geometry(&window, revision)?,
+            scale: capture::window_scale(&window),
+            window,
+        })
+    }
+
+    /// The same for the viewer, which counts in points. The picture keeps its pixels.
+    fn in_points(self) -> (WindowInfo, WindowGeometry) {
+        let WindowRect { x, y, width, height } = self.geometry.rect;
+        let rect = WindowRect {
+            x: x / self.scale,
+            y: y / self.scale,
+            width: width / self.scale,
+            height: height / self.scale,
+        };
+        (
+            WindowInfo { rect, ..self.window },
+            WindowGeometry { rect, ..self.geometry },
+        )
+    }
+}
+
 pub(super) struct Source {
     pub(super) marker: WindowSession,
     /// None while a drag brings the first window here.
     screen: Option<Arc<Mutex<ExtendedScreen>>>,
     groups: Vec<MediaGroup>,
-    /// The displays of this Mac around whose far corner the unseen screen was placed.
+    /// The displays of this computer around whose far corner the unseen screen was placed.
     monitors: Vec<DisplayInfo>,
     watch: Instant,
     /// A dragged window on its way to the screen.
@@ -105,19 +146,52 @@ impl MediaGroup {
         self.revision[slot] += 1;
         self.revision[slot]
     }
+}
 
-    fn vacant(&self, windows: &[App]) -> Option<usize> {
-        (0..WINDOW_SLOTS).find(|&slot| {
-            self.sender.available(slot)
-                && !windows.iter().any(|w| {
-                    let id = &w.session.view.id;
-                    independent_group(id) == Some(self.id.as_str()) && independent_slot(id) == Some(slot)
-                })
-        })
-    }
+/// The first free slot of the open media connections, each given with the slots that still work.
+/// With an `application` only those connections count that carry nothing but its windows.
+fn free_slot<'a>(
+    connections: impl Iterator<Item = (&'a str, [bool; WINDOW_SLOTS])>,
+    windows: &[App],
+    application: Option<&str>,
+) -> Option<(usize, usize)> {
+    connections.enumerate().find_map(|(index, (id, mut free))| {
+        for app in windows {
+            let view = &app.session.view;
+            if independent_group(&view.id) != Some(id) {
+                continue;
+            }
+            if application.is_some_and(|name| name != view.source_window.app_name) {
+                return None;
+            }
+            free[independent_slot(&view.id)?] = false;
+        }
+        Some((index, free.iter().position(|&free| free)?))
+    })
 }
 
 impl App {
+    /// The window stands like this now.
+    fn stand(&mut self, standing: Standing) {
+        self.frame = standing.window.rect;
+        let view = &mut self.session.view;
+        (view.source_window, view.geometry) = standing.in_points();
+    }
+
+    /// Its geometry on this desktop, where its input goes.
+    fn on_desktop(&self) -> WindowGeometry {
+        WindowGeometry {
+            rect: self.frame,
+            ..self.session.view.geometry
+        }
+    }
+
+    /// The spot on this desktop at a share of the picture's width and height.
+    fn under(&self, u: f64, v: f64) -> (f64, f64) {
+        let r = self.frame;
+        (r.x + u * (r.width - 1.), r.y + v * (r.height - 1.))
+    }
+
     /// The viewer reports continuously while it is dragged. Act once it has settled.
     fn settle(&mut self) {
         let at = Instant::now() + Duration::from_millis(250);
@@ -134,6 +208,18 @@ impl Desk {
                 .windows
                 .iter()
                 .any(|app| app.session.view.state == WindowState::Connecting)
+    }
+
+    /// How many steps a window stands away from the corner of the unseen screen, where it shares
+    /// the space with the others: one for each that is smaller. So none covers another one
+    /// completely, whichever is in front, and every program goes on drawing.
+    #[cfg(any(windows, test))]
+    fn place_in_row(&self, index: usize) -> u32 {
+        let size = |app: &App| app.frame.width * app.frame.height;
+        let own = (size(&self.windows[index]), index);
+        let row = self.windows.iter().enumerate();
+        row.filter(|&(i, app)| app.original.is_some() && (size(app), i) < own)
+            .count() as u32
     }
 }
 
@@ -228,8 +314,10 @@ impl Source {
     }
 }
 
-fn observation_expired(since: Instant, now: Instant, exists: bool, observed_elsewhere: bool) -> bool {
-    now.saturating_duration_since(since) >= WINDOW_GRACE && (!exists || observed_elsewhere)
+/// Whether a window that is `missing` on the unseen screen will not come back to it. Windows knows
+/// for certain that one no longer exists.
+fn gone(missing: Duration, exists: bool, observed_elsewhere: bool) -> bool {
+    (cfg!(windows) && !exists) || (missing >= WINDOW_GRACE && (!exists || observed_elsewhere))
 }
 
 fn contains(r: WindowRect, x: f64, y: f64) -> bool {
@@ -250,7 +338,7 @@ fn application_icon(w: &WindowInfo) -> Option<String> {
         .find(|png| valid_icon(png))
 }
 
-/// The displays of this Mac around the unseen screen.
+/// The displays of this computer around the unseen screen.
 fn monitors_around(node: &Node, unseen: &ExtendedScreen) -> Vec<DisplayInfo> {
     let displays = node.link_config().map(|group| group.local_displays());
     let mut displays = displays.map(|own| own.displays.clone()).unwrap_or_default();
@@ -276,13 +364,17 @@ fn monitor_mode(displays: &[DisplayInfo], monitor: Option<&str>, scale: Option<f
     Some(size.display_mode(true))
 }
 
-/// Blocking: the permissions this Mac needs to give a window away.
-fn permitted(node: &Node) -> Result<(), String> {
-    request::verify_local_source(node)?;
-    if crate::agent_api::permission_state(node, crate::api::PermissionKind::Accessibility)
-        != oink_foundation::input::PermissionState::Granted
+/// Blocking: the permissions this computer needs to give a window away. Windows has none, and
+/// its display driver is asked when the unseen screen opens.
+fn permitted(_node: &Node) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     {
-        return Err("accessibility_required".into());
+        request::verify_local_source(_node)?;
+        if crate::agent_api::permission_state(_node, crate::api::PermissionKind::Accessibility)
+            != oink_foundation::input::PermissionState::Granted
+        {
+            return Err("accessibility_required".into());
+        }
     }
     Ok(())
 }
@@ -299,7 +391,9 @@ fn open_unseen(
         .canvas_displays(peer)
         .and_then(|displays| monitor_mode(&displays, monitor, None))
         .ok_or(request::INTERRUPTED)?;
-    let (mut screen, _) = ExtendedScreen::open(node, peer, mode.points, true, active)?;
+    // Windows counts its modes in pixels. With them it need not change the mode again below.
+    let size = if cfg!(windows) { mode.pixels } else { mode.points };
+    let (mut screen, _) = ExtendedScreen::open(node, peer, size, true, active)?;
     active()?;
     let monitors = monitors_around(node, &screen);
     let _observation = lock(&node.inner.profiles.native.observation_gate);
@@ -323,7 +417,7 @@ fn place_window(
     (slot, revision): (usize, u64),
     sender: &WindowSender,
     allowed: &impl Fn() -> bool,
-) -> Result<(WindowInfo, WindowGeometry, WindowRect), String> {
+) -> Result<(Standing, WindowRect), String> {
     if !allowed() {
         return Err(request::INTERRUPTED.into());
     }
@@ -335,15 +429,17 @@ fn place_window(
         let w = capture::window_info(&selected)
             .filter(|w| on_screen(w.rect, display))
             .ok_or(UNAVAILABLE)?;
-        let g = capture::window_geometry(&w, revision).ok_or(UNAVAILABLE)?;
+        let standing = Standing::look(w, revision).ok_or(UNAVAILABLE)?;
         if !allowed() {
             return Err(request::INTERRUPTED);
         }
-        sender.start_slot(slot, &w, g).map_err(|error| {
-            tracing::warn!(slot,%error,"independent capture refused");
-            UNAVAILABLE
-        })?;
-        Ok((w, g, home))
+        sender
+            .start_slot(slot, &standing.window, standing.geometry)
+            .map_err(|error| {
+                tracing::warn!(slot,%error,"independent capture refused");
+                UNAVAILABLE
+            })?;
+        Ok((standing, home))
     })();
     if placed.is_err() {
         capture::restore_window(&selected, home);
@@ -351,12 +447,14 @@ fn place_window(
     placed.map_err(str::to_owned)
 }
 
-/// The session of a window that goes to `peer`. The first one of a connection waits for it.
-fn outgoing(peer: DeviceId, id: String, window: &WindowInfo, geometry: WindowGeometry, first: bool) -> WindowSession {
-    WindowSession {
+/// A window that goes to `peer`. The first one of a connection waits for it.
+fn outgoing(peer: DeviceId, id: String, standing: Standing, first: bool) -> App {
+    let frame = standing.window.rect;
+    let (source_window, geometry) = standing.in_points();
+    let mut app = App::new(WindowSession {
         id,
         peer,
-        source_window: window.clone(),
+        source_window,
         geometry,
         direction: WindowDirection::Source,
         state: if first {
@@ -373,7 +471,9 @@ fn outgoing(peer: DeviceId, id: String, window: &WindowInfo, geometry: WindowGeo
         released: None,
         icon: None,
         minimized: false,
-    }
+    });
+    app.frame = frame;
+    app
 }
 
 impl Owner {
@@ -422,22 +522,23 @@ impl Owner {
         Ok(marker)
     }
 
-    /// A free slot of an open media connection, or None when it takes another connection.
-    fn vacant_slot(&self, peer: DeviceId) -> Result<Option<(usize, usize)>, &'static str> {
+    /// A free slot of an open media connection for a window of `application`, or None when it
+    /// takes another connection.
+    fn vacant_slot(&self, peer: DeviceId, application: &str) -> Result<Option<(usize, usize)>, &'static str> {
         let groups = self
             .apps
             .source
             .as_ref()
             .map(|s| s.groups.as_slice())
             .unwrap_or_default();
-        let vacant = groups
-            .iter()
-            .enumerate()
-            .find_map(|(i, group)| group.vacant(&self.apps.windows).map(|slot| (i, slot)));
-        let multi = self.streams.multiple_window_groups(peer);
+        let connections = groups.iter().map(|group| {
+            let usable: [bool; WINDOW_SLOTS] = std::array::from_fn(|slot| group.sender.available(slot));
+            (group.id.as_str(), usable)
+        });
+        let apart = self.streams.connection_per_application(peer, true);
+        let vacant = free_slot(connections, &self.apps.windows, apart.then_some(application));
         if self.apps.windows.len() >= MAX_INDEPENDENT_WINDOWS
-            || (vacant.is_none() && !groups.is_empty() && !multi)
-            || (vacant.is_none() && groups.len() >= MAX_INDEPENDENT_WINDOWS / WINDOW_SLOTS)
+            || (vacant.is_none() && groups.len() >= self.streams.window_groups(peer, true))
         {
             return Err(LIMIT);
         }
@@ -502,7 +603,19 @@ impl Owner {
         let screen = source.screen.as_ref().ok_or_else(|| state_error(UNAVAILABLE))?;
         let (display, display_id) = (source.marker.geometry.rect, lock(screen).display_id());
         let marker = source.marker.id.clone();
-        let vacant = self.vacant_slot(peer).map_err(state_error)?;
+        let selected = WindowInfo {
+            id,
+            pid,
+            app_name: String::new(),
+            title: String::new(),
+            rect: display,
+        };
+        let selected = tokio::task::spawn_blocking(move || capture::window_info(&selected))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| unavailable(UNAVAILABLE))?;
+        let vacant = self.vacant_slot(peer, &selected.app_name).map_err(state_error)?;
         let slot = self.take_slot(peer, vacant).await?;
         let (node, catalog) = (self.node.clone(), self.handle.catalog.clone());
         let (sender, place) = (Arc::clone(&slot.sender), (slot.index, slot.revision));
@@ -512,20 +625,13 @@ impl Owner {
                     && lock(&catalog).accepts(&marker)
                     && capture::is_extended_display(display_id)
             };
-            let selected = WindowInfo {
-                id,
-                pid,
-                app_name: String::new(),
-                title: String::new(),
-                rect: display,
-            };
             place_window(&selected, display, place, &sender, &allowed)
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
         let source = self.apps.source.as_mut().unwrap();
-        let (window, geometry, home) = match opened {
+        let (standing, home) = match opened {
             Ok(ok) => ok,
             Err(error) => {
                 if slot.sdp.is_some() {
@@ -535,15 +641,16 @@ impl Owner {
                 return Err(unavailable(UNAVAILABLE));
             }
         };
-        let view = outgoing(peer, slot.id, &window, geometry, slot.sdp.is_some());
-        let mut app = App::new(view.clone());
+        let scale = standing.scale;
+        let mut app = outgoing(peer, slot.id, standing, slot.sdp.is_some());
         app.original = Some(home);
         app.picker_offer = self.apps.windows.is_empty();
+        let view = app.session.view.clone();
         self.apps.windows.push(app);
         let action = Action::AppOffer {
             id: view.id.clone(),
-            window,
-            geometry,
+            window: view.source_window.clone(),
+            geometry: view.geometry,
             sdp: slot.sdp,
             held: None,
         };
@@ -557,8 +664,9 @@ impl Owner {
         slot.sender.publish_slot(slot.index);
         tracing::info!(
             slot = slot.index,
-            width = geometry.width,
-            height = geometry.height,
+            width = view.geometry.width,
+            height = view.geometry.height,
+            scale,
             "independent window sent"
         );
         self.publish_app(&view);
@@ -646,7 +754,7 @@ impl Owner {
             return;
         }
         let id = v.id.clone();
-        let geometry = v.geometry;
+        let geometry = app.on_desktop();
         let window = v.source_window.clone();
         let active = app.session.input_active;
         let release = release_only(&input.event);
@@ -665,8 +773,7 @@ impl Owner {
             return;
         }
         let point = if let WindowInputEvent::Pointer { u, v } = input.event {
-            let r = geometry.rect;
-            app.point = Some((r.x + u * (r.width - 1.), r.y + v * (r.height - 1.)));
+            app.point = Some(app.under(u, v));
             None
         } else if matches!(
             input.event,
@@ -766,7 +873,8 @@ impl Owner {
                     && g.revision == v.geometry.revision
                     && geometry_newer(v.geometry, g)
                 {
-                    v.geometry = g;
+                    // The rest of it is known, and here in the units of this desktop.
+                    v.geometry.rtp_timestamp = g.rtp_timestamp;
                     app.dragged = false;
                     if !interrupted
                         && self
@@ -775,7 +883,7 @@ impl Owner {
                                 peer,
                                 &Action::Geometry {
                                     id: v.id.clone(),
-                                    geometry: g,
+                                    geometry: v.geometry,
                                     source_display_key: None,
                                 },
                             )
@@ -921,6 +1029,9 @@ impl Owner {
 
     async fn refresh_window(&mut self, index: usize) -> Result<(), Option<String>> {
         let requested = self.requested_points(index).await;
+        // The title bar in the picture moves the window here. Leave it alone while it is held.
+        #[cfg(windows)]
+        let place = (!button_held(&self.node)).then(|| self.apps.place_in_row(index));
         let source = self.apps.source.as_mut().unwrap();
         let app = &mut self.apps.windows[index];
         let s = &mut app.session;
@@ -935,16 +1046,31 @@ impl Owner {
             .ok_or_else(|| Some(request::INTERRUPTED.into()))?;
         let group = &mut source.groups[group_index];
         let old = v.source_window.clone();
+        #[cfg(windows)]
+        let parked = app.parked;
         let (observed, exists) = tokio::task::spawn_blocking(move || {
             let mut observed = capture::observed_window(&old);
+            // Before another size, which keeps the lower right corner. A window that does not go
+            // is not asked again.
+            #[cfg(windows)]
+            if let Some(place) = place
+                && let Some(current) = observed.as_ref().filter(|w| on_screen(w.rect, display))
+                && parked != Some((current.rect, display, place))
+                && capture::park_window(current, place)
+            {
+                observed = capture::observed_window(&old);
+            }
             if let Some((w, h)) = requested
                 && let Some(current) = observed.as_ref().filter(|w| on_screen(w.rect, display))
                 && w >= 100.
                 && h >= 60.
-                && ((current.rect.width - w).abs() > 1. || (current.rect.height - h).abs() > 1.)
             {
-                capture::resize_window(current, w, h);
-                observed = capture::observed_window(&old);
+                let scale = capture::window_scale(current);
+                let (w, h) = ((w * scale).round(), (h * scale).round());
+                if (current.rect.width - w).abs() > 1. || (current.rect.height - h).abs() > 1. {
+                    capture::resize_window(current, w, h);
+                    observed = capture::observed_window(&old);
+                }
             }
             let exists = observed.is_some() || capture::window_still_exists(&old);
             (observed, exists)
@@ -959,7 +1085,15 @@ impl Owner {
             if requested.is_some() {
                 app.resize_after = Some(now + WATCH);
             }
-            let Some(since) = app.missing_since else {
+            let missing = app.missing_since.map(|since| now.saturating_duration_since(since));
+            if gone(missing.unwrap_or_default(), exists, observed.is_some()) {
+                // Respect a deliberate move home. A vanished window must
+                // never be restored on a subsequently reused window number.
+                app.original = None;
+                tracing::info!(slot, exists, "independent window closed or returned by source");
+                return Err(None);
+            }
+            if missing.is_none() {
                 app.missing_since = Some(now);
                 tracing::info!(
                     slot,
@@ -973,18 +1107,14 @@ impl Owner {
                 let sender = Arc::clone(&group.sender);
                 let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, false)).await;
                 self.input(InputCommand::WindowShareRelease { session_id: id });
-                return Ok(());
-            };
-            if observation_expired(since, now, exists, observed.is_some()) {
-                // Respect a deliberate move home. A vanished window must
-                // never be restored on a subsequently reused window number.
-                app.original = None;
-                tracing::info!(slot, exists, "independent window closed or returned by source");
-                return Err(None);
             }
             return Ok(());
         }
         let window = observed.expect("on-screen observation has bounds");
+        #[cfg(windows)]
+        if let Some(place) = place {
+            app.parked = Some((window.rect, display, place));
+        }
         if app.missing_since.take().is_some() {
             tracing::info!(slot, "independent window observation restored");
             if !matches!(app.visibility, Some((false, _)))
@@ -999,7 +1129,7 @@ impl Owner {
                 let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, true)).await;
                 // A pointer sample sent while AX was unconfirmed was deliberately
                 // discarded. Ask for a fresh sample only for unchanged bounds.
-                if v.source_window.rect == window.rect
+                if app.frame == window.rect
                     && v.geometry.rtp_timestamp.is_some()
                     && self
                         .streams
@@ -1018,11 +1148,11 @@ impl Owner {
                 }
             }
         }
-        if v.source_window.rect == window.rect && requested.is_none() {
+        if app.frame == window.rect && requested.is_none() {
             return Ok(());
         }
-        let mut g =
-            capture::window_geometry(&window, group.revision[slot] + 1).ok_or_else(|| Some(UNAVAILABLE.into()))?;
+        let mut standing = Standing::look(window, group.revision[slot] + 1).ok_or_else(|| Some(UNAVAILABLE.into()))?;
+        let g = &mut standing.geometry;
         if let Some(size) = s.viewer {
             let (w, h) = (g.width, g.height);
             (g.width, g.height) = encode_size(
@@ -1034,21 +1164,20 @@ impl Owner {
                 }),
             );
         }
-        if v.geometry.rect == g.rect && v.geometry.width == g.width && v.geometry.height == g.height {
+        if app.frame == g.rect && v.geometry.width == g.width && v.geometry.height == g.height {
             return Ok(());
         }
         group.next_revision(slot);
-        let sender = Arc::clone(&group.sender);
+        let (sender, g) = (Arc::clone(&group.sender), *g);
         tokio::task::spawn_blocking(move || sender.resize_slot(slot, g))
             .await
             .ok()
             .and_then(Result::ok)
             .ok_or_else(|| Some(UNAVAILABLE.into()))?;
-        s.view.geometry = g;
-        s.view.source_window = window;
+        app.stand(standing);
         app.point = None;
-        s.input_active = false;
-        let view = s.view.clone();
+        app.session.input_active = false;
+        let view = app.session.view.clone();
         self.input(InputCommand::WindowShareRelease {
             session_id: view.id.clone(),
         });
@@ -1059,7 +1188,7 @@ impl Owner {
                 view.peer,
                 &Action::Geometry {
                     id: view.id.clone(),
-                    geometry: g,
+                    geometry: view.geometry,
                     source_display_key: None,
                 },
             )
@@ -1074,20 +1203,109 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
+        WindowRect { x, y, width, height }
+    }
+
+    /// A window on this desktop whose picture has a slot of a connection.
+    fn sent((connection, slot): (u8, usize), application: &str, rect: WindowRect, scale: f64) -> App {
+        let standing = Standing {
+            window: WindowInfo {
+                id: 7,
+                pid: 8,
+                app_name: application.into(),
+                title: String::new(),
+                rect,
+            },
+            geometry: WindowGeometry {
+                revision: 1,
+                rtp_timestamp: None,
+                rect,
+                width: rect.width as u32,
+                height: rect.height as u32,
+            },
+            scale,
+        };
+        let id = format!("af{connection:022x}000001a{slot}");
+        outgoing(DeviceId([4; 32]), id, standing, false)
+    }
+
     #[test]
     fn one_missing_sample_or_a_shelved_but_live_window_does_not_close_the_track() {
-        let start = Instant::now();
-        assert!(!observation_expired(start, start + WATCH, false, false));
-        assert!(!observation_expired(start, start + WATCH, true, true));
-        assert!(!observation_expired(
-            start,
-            start + Duration::from_secs(90),
-            true,
-            false
-        ));
-        assert!(observation_expired(start, start + WINDOW_GRACE, true, true));
-        assert!(observation_expired(start, start + WINDOW_GRACE, false, false));
+        assert!(!gone(WATCH, true, true));
+        assert!(!gone(Duration::from_secs(90), true, false));
+        assert!(gone(WINDOW_GRACE, true, true));
+        assert!(gone(WINDOW_GRACE, false, false));
+        // A Mac can lose sight of a window for a moment. On Windows it is closed.
+        assert_eq!(gone(Duration::ZERO, false, false), cfg!(windows));
+        assert!(!gone(Duration::ZERO, true, false));
     }
+
+    #[test]
+    fn a_window_at_150_percent_arrives_in_points_and_is_clicked_at_the_right_pixel() {
+        let pixels = rect(3840., 2160., 1200., 900.);
+        let mut app = sent((1, 0), "Sample", pixels, 1.5);
+        let points = rect(2560., 1440., 800., 600.);
+        let view = &app.session.view;
+        assert_eq!((view.source_window.rect, view.geometry.rect), (points, points));
+        assert_eq!((view.geometry.width, view.geometry.height), (1200, 900));
+        assert_eq!(app.on_desktop().rect, pixels);
+        assert_eq!(app.under(0., 0.), (3840., 2160.));
+        assert_eq!(app.under(1., 1.), (5039., 3059.));
+
+        let next = sent((1, 0), "Sample", rect(3000., 2000., 640., 480.), 1.);
+        app.stand(Standing {
+            window: next.session.view.source_window.clone(),
+            geometry: next.session.view.geometry,
+            scale: 2.,
+        });
+        assert_eq!(app.session.view.geometry.rect, rect(1500., 1000., 320., 240.));
+        assert_eq!(app.under(1., 1.), (3639., 2479.));
+    }
+
+    #[test]
+    fn a_mac_gets_a_connection_for_every_application_and_windows_fills_the_first_one() {
+        let ids = [1, 2].map(|connection| format!("af{connection:022x}"));
+        let any = rect(0., 0., 640., 480.);
+        let mut windows = vec![
+            sent((1, 0), "Editor", any, 1.),
+            sent((1, 2), "Editor", any, 1.),
+            sent((2, 0), "Browser", any, 1.),
+        ];
+        let free = |windows: &[App], application: Option<&str>| {
+            // The second slot of the first connection no longer works.
+            let usable = [[true, false, true, true], [true; WINDOW_SLOTS]];
+            let connections = ids.iter().map(String::as_str).zip(usable);
+            free_slot(connections, windows, application)
+        };
+        assert_eq!(free(&windows, Some("Editor")), Some((0, 3)));
+        assert_eq!(free(&windows, Some("Browser")), Some((1, 1)));
+        assert_eq!(free(&windows, Some("Terminal")), None);
+        assert_eq!(free(&windows, None), Some((0, 3)));
+        windows.push(sent((1, 3), "Editor", any, 1.));
+        assert_eq!(free(&windows, Some("Editor")), None);
+        assert_eq!(free(&windows, None), Some((1, 1)));
+    }
+
+    #[test]
+    fn the_smallest_window_stands_in_the_corner_and_the_largest_furthest_from_it() {
+        let mut desk = Desk::default();
+        for (slot, (width, height)) in [(800., 600.), (1600., 900.), (300., 900.), (800., 600.)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut app = sent((1, slot), "Sample", rect(0., 0., width, height), 1.);
+            app.original = Some(app.frame);
+            desk.windows.push(app);
+        }
+        let places = |desk: &Desk| (0..4).map(|index| desk.place_in_row(index)).collect::<Vec<_>>();
+        assert_eq!(places(&desk), [1, 3, 0, 2]);
+        // One that is still on its way leaves no gap.
+        desk.windows[2].original = None;
+        assert_eq!(places(&desk)[..2], [0, 2]);
+    }
+
     #[test]
     fn the_unseen_screen_has_the_resolution_of_the_monitor_that_shows_its_windows() {
         let monitor = |key: &str, (w, h): (u32, u32), density: u32| DisplayInfo {

@@ -920,14 +920,16 @@ impl AgentApi for Node {
             .window_share
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
-            .independent_start(peer.0)
+            .independent_start(self, peer.0)
     }
     fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if env!("OINK_RELEASE_VERSION").ends_with("-test") && self.inner.native_services {
+            #[cfg(target_os = "macos")]
             if permission_state(self, PermissionKind::Accessibility) != PermissionState::Granted {
                 return Err(command_err("accessibility_required".into()));
             }
+            #[cfg(target_os = "macos")]
             if permission_state(self, PermissionKind::ScreenRecording) != PermissionState::Granted {
                 return Err(command_err("screen_recording_permission_required".into()));
             }

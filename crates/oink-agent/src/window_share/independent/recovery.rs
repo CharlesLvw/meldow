@@ -59,7 +59,7 @@ impl Owner {
             if let Some(input) = self.handle.input.upgrade() {
                 input.send(InputCommand::WindowShareRelease { session_id: id.clone() });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 app.point = None;
                 if let Some(sender) = self.apps.source.as_ref().and_then(|src| src.sender(&id))
@@ -205,7 +205,7 @@ impl Owner {
         }
         for index in 0..self.apps.windows.len() {
             self.repeat_control(index);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if self.apps.source_active() {
                 // Revalidate the original AX identity and current screen before
                 // allowing capture or input again, even on an unchanged track.

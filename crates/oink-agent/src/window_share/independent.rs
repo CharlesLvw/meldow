@@ -2,12 +2,11 @@
 //! windows. The extended desktop retains its original owner and protocol.
 use super::*;
 mod recovery;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod source;
 
 pub(super) const BUSY: &str = "independent_busy: another screen or window session is open";
-const UNSUPPORTED: &str =
-    "independent_unsupported: use compatible test builds on a directly connected Mac and a Mac or Windows viewer";
+const UNSUPPORTED: &str = "independent_unsupported: use compatible test builds on two directly connected computers";
 
 #[derive(Default, Debug)]
 pub(super) struct Catalog {
@@ -79,10 +78,13 @@ impl Handle {
     pub fn independent_peers(&self) -> Vec<DeviceId> {
         lock(&self.catalog).peers.clone()
     }
-    pub fn independent_start(&self, peer: DeviceId) -> ApiResult<WindowSession> {
+    pub fn independent_start(&self, _node: &Node, peer: DeviceId) -> ApiResult<WindowSession> {
         if !self.independent_peers().contains(&peer) {
             return Err(unavailable(UNSUPPORTED));
         }
+        // This can take seconds, see `start`.
+        #[cfg(windows)]
+        request::verify_local_source(_node).map_err(unavailable)?;
         self.request(|reply| Command::IndependentStart { peer, reply })
     }
     pub fn independent_stop_empty(&self, id: String) -> ApiResult<bool> {
@@ -142,40 +144,50 @@ impl Handle {
 struct App {
     session: Session,
     visibility: Option<(bool, bool)>,
-    #[cfg(target_os = "macos")]
+    /// Its frame in the units of this desktop. The session has it in points, for the viewer.
+    #[cfg(any(target_os = "macos", windows))]
+    frame: WindowRect,
+    /// How it stood when it had last been put in its place on the unseen screen.
+    #[cfg(windows)]
+    parked: Option<source::Parked>,
+    #[cfg(any(target_os = "macos", windows))]
     picker_offer: bool,
     /// It came with a drag and has not shown a picture yet.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     dragged: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     original: Option<WindowRect>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     point: Option<(f64, f64)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     resize_after: Option<Instant>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     missing_since: Option<Instant>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     probe_at: Instant,
 }
 impl App {
     fn new(view: WindowSession) -> Self {
         Self {
+            #[cfg(any(target_os = "macos", windows))]
+            frame: view.source_window.rect,
+            #[cfg(windows)]
+            parked: None,
             session: Session::new(view, false),
             visibility: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             picker_offer: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             dragged: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             original: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             point: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             resize_after: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             missing_since: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             probe_at: Instant::now(),
         }
     }
@@ -201,10 +213,10 @@ pub(super) struct Desk {
     bound: Option<Boot>,
     recovery: Option<recovery::Recovery>,
     windows: Vec<App>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     source: Option<source::Source>,
     /// The window under the left button when it last began to drag something.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     grab: Option<source::Grab>,
 }
 
@@ -213,18 +225,18 @@ impl Desk {
         self.peer().is_some()
     }
     pub(super) fn peer(&self) -> Option<DeviceId> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(s) = &self.source {
             return Some(s.marker.peer);
         }
         self.windows.first().map(|s| s.session.view.peer)
     }
     pub(super) fn source_active(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             self.source.is_some()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             false
         }
@@ -240,7 +252,8 @@ impl Desk {
         self.index(&input.session_id)
             .is_some_and(|i| input.sequence > self.windows[i].session.last_input)
     }
-    fn accept_offer(&self, peer: DeviceId, id: &str, first: bool, multiple: bool) -> bool {
+    /// `first` opens another media connection, up to the `limit`.
+    fn accept_offer(&self, peer: DeviceId, id: &str, first: bool, limit: usize) -> bool {
         let Some(slot) = independent_slot(id) else {
             return false;
         };
@@ -268,7 +281,7 @@ impl Desk {
         if existing {
             return !first;
         }
-        first && (groups.is_empty() || multiple) && groups.len() < MAX_INDEPENDENT_WINDOWS / WINDOW_SLOTS
+        first && groups.len() < limit
     }
 
     pub(super) fn drag_at(&self) -> Option<Instant> {
@@ -278,7 +291,7 @@ impl Desk {
 
 impl Owner {
     pub(super) fn may_stop_empty(&self, id: &str) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(source) = &self.apps.source {
             // Block any later window before retiring this exact unused destination.
             let mut catalog = lock(&self.handle.catalog);
@@ -293,7 +306,7 @@ impl Owner {
 
     /// Only the picker keeps an empty desktop. A drag opens it for its own window, and the
     /// first send of the picker can be rejected after its IPC request succeeded.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn retire_empty(&self, rejected: bool) {
         if let Some(source) = &self.apps.source
             && (rejected || source.opened_by_drag)
@@ -324,7 +337,7 @@ impl Owner {
                 },
             );
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(s) = self.apps.source.as_mut() {
             let last = !self
                 .apps
@@ -333,9 +346,9 @@ impl Owner {
                 .any(|a| independent_group(&a.session.view.id) == independent_group(&view.id));
             s.remove(view, app.original, last).await;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         self.retire_empty(app.picker_offer && view.state == WindowState::Connecting);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let reason = match reason {
             // To the person a drag has failed. No window that they work with was cut off.
             Some(error) if app.dragged => {
@@ -376,7 +389,7 @@ impl Owner {
             let id = app.session.view.id.clone();
             self.close_app(&id, reason.clone(), notify).await;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(source) = self.apps.source.take() {
             let marker = source.finish(reason).await;
             lock(&self.handle.snapshot).publish(&marker, false);
@@ -399,7 +412,7 @@ impl Owner {
             if self.apps.index(&id).is_some() {
                 self.close_app(&id, None, true).await;
             } else {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 if self.apps.source.as_ref().is_some_and(|source| source.marker.id == id) {
                     self.close_apps(None, true).await;
                     break;
@@ -641,7 +654,7 @@ impl Owner {
                 || !self.streams.independent(peer, false)
                 || !self
                     .apps
-                    .accept_offer(peer, &id, sdp.is_some(), self.streams.multiple_window_groups(peer))
+                    .accept_offer(peer, &id, sdp.is_some(), self.streams.window_groups(peer, false))
             {
                 let _ = self.streams.send(
                     peer,
@@ -757,22 +770,22 @@ impl Owner {
                 self.input(InputCommand::WindowShareRelease { session_id: id });
                 self.publish_app(&self.apps.windows[index].session.view);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             action if sending => self.app_control(index, action).await,
             _ => {}
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(super) async fn open_apps(&mut self, _peer: DeviceId) -> ApiResult<WindowSession> {
         Err(unavailable(UNSUPPORTED))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(super) async fn send_app(&mut self, _peer: DeviceId, _id: u32, _pid: i32) -> ApiResult<()> {
         Err(unavailable(UNSUPPORTED))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(super) async fn poll_apps(&mut self) {}
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(super) async fn window_drag(&mut self, _event: WindowDragEvent) {}
 }
 
@@ -801,16 +814,16 @@ mod tests {
     #[test]
     fn only_one_offer_with_sdp_per_group_and_one_window_per_slot() {
         let mut desk = Desk::default();
-        assert!(!desk.accept_offer(PC, &slot(1).id, false, false));
-        assert!(desk.accept_offer(PC, &slot(0).id, true, false));
+        assert!(!desk.accept_offer(PC, &slot(1).id, false, 1));
+        assert!(desk.accept_offer(PC, &slot(0).id, true, 1));
         desk.windows.push(App::new(slot(0)));
-        assert!(!desk.accept_offer(PC, &slot(0).id, false, false));
-        assert!(!desk.accept_offer(PC, &slot(1).id, true, false));
-        assert!(!desk.accept_offer(DeviceId([8; 32]), &slot(2).id, false, false));
-        assert!(!desk.accept_offer(PC, &format!("af{:022x}000001a1", 77), false, false));
+        assert!(!desk.accept_offer(PC, &slot(0).id, false, 1));
+        assert!(!desk.accept_offer(PC, &slot(1).id, true, 1));
+        assert!(!desk.accept_offer(DeviceId([8; 32]), &slot(2).id, false, 1));
+        assert!(!desk.accept_offer(PC, &format!("af{:022x}000001a1", 77), false, 1));
         for i in 1..4 {
             let view = slot(i);
-            assert!(desk.accept_offer(PC, &view.id, false, false));
+            assert!(desk.accept_offer(PC, &view.id, false, 1));
             let action = Action::AppOffer {
                 id: view.id.clone(),
                 window: view.source_window.clone(),
@@ -821,10 +834,10 @@ mod tests {
             assert_eq!(wire::decode(wire::encode(&action).unwrap()).unwrap(), action);
             desk.windows.push(App::new(view));
         }
-        assert!(!desk.accept_offer(PC, &slot(4).id, false, false));
+        assert!(!desk.accept_offer(PC, &slot(4).id, false, 1));
         desk.windows.remove(0);
         let new = format!("af{:022x}000002a0", 54);
-        assert!(desk.accept_offer(PC, &new, false, false));
+        assert!(desk.accept_offer(PC, &new, false, 1));
         assert_ne!(new, slot(0).id);
     }
     #[test]
@@ -835,13 +848,16 @@ mod tests {
         }
         let mut fifth = slot(0);
         fifth.id = format!("af{:022x}000001a0", 77);
-        assert!(!desk.accept_offer(PC, &fifth.id, true, false));
-        assert!(!desk.accept_offer(PC, &fifth.id, false, true));
-        assert!(!desk.accept_offer(DeviceId([9; 32]), &fifth.id, true, true));
-        assert!(desk.accept_offer(PC, &fifth.id, true, true));
+        assert!(!desk.accept_offer(PC, &fifth.id, true, 1));
+        assert!(!desk.accept_offer(PC, &fifth.id, false, 2));
+        assert!(!desk.accept_offer(DeviceId([9; 32]), &fifth.id, true, 2));
+        assert!(desk.accept_offer(PC, &fifth.id, true, 2));
         desk.windows.push(App::new(fifth.clone()));
-        assert!(!desk.accept_offer(PC, &fifth.id, true, true));
-        assert!(desk.accept_offer(PC, &format!("af{:022x}000002a1", 77), false, true));
+        assert!(!desk.accept_offer(PC, &fifth.id, true, 2));
+        assert!(desk.accept_offer(PC, &format!("af{:022x}000002a1", 77), false, 2));
+        let sixth = format!("af{:022x}000001a0", 78);
+        assert!(!desk.accept_offer(PC, &sixth, true, 2));
+        assert!(desk.accept_offer(PC, &sixth, true, 3));
         desk.windows.drain(..WINDOW_SLOTS);
         assert!(desk.index(&fifth.id).is_some());
         assert!(desk.index(&slot(0).id).is_none());

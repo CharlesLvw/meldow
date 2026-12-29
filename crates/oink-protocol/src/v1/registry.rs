@@ -143,6 +143,7 @@ pub const CAPABILITIES: &[&str] = &[
     "meldow.window-resume/1",
     "meldow.display-place/1",
     "meldow.window-carry/1",
+    "meldow.window-apps/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {
