@@ -60,34 +60,22 @@ pub use native::return_windows;
 #[cfg(windows)]
 mod native {
     use super::{Rect, destination};
-    use crate::topology::{Baseline, Target};
+    use crate::{
+        topology::{Baseline, Target},
+        window::{application, identity, top_level},
+    };
     use anyhow::{Context, Result, ensure};
     use std::time::{Duration, Instant};
-    use windows::{
-        Win32::{
-            Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT},
-            Graphics::{
-                Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-                Gdi::{
-                    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromPoint,
-                    MonitorFromWindow,
-                },
-            },
-            Security::{
-                GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-                TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
-            },
-            System::Threading::{
-                GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
-            UI::{
-                HiDpi::{
-                    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-                },
-                WindowsAndMessaging::*,
-            },
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
         },
-        core::BOOL,
+        System::Threading::GetCurrentProcessId,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::*,
+        },
     };
 
     struct Dpi(DPI_AWARENESS_CONTEXT);
@@ -95,46 +83,6 @@ mod native {
         fn drop(&mut self) {
             // SAFETY: this context came from the same worker thread.
             unsafe { SetThreadDpiAwarenessContext(self.0) };
-        }
-    }
-
-    /// User and integrity band must match even when the broker started the
-    /// backend with UIAccess. Medium and medium-plus share one band.
-    fn identity(pid: u32) -> Option<(Vec<u8>, u32)> {
-        let mut token = HANDLE::default();
-        // SAFETY: query-only handles, released immediately after their last use.
-        // Both variable-sized token records and their SIDs fit this aligned buffer.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-            let _ = CloseHandle(process);
-            opened.ok()?;
-            let mut user = [0usize; 32];
-            let mut label = [0usize; 32];
-            let mut n = 0;
-            let read = |kind, buffer: &mut [usize; 32], length| {
-                GetTokenInformation(
-                    token,
-                    kind,
-                    Some(buffer.as_mut_ptr().cast()),
-                    size_of_val(buffer) as u32,
-                    length,
-                )
-            };
-            let ok =
-                read(TokenUser, &mut user, &mut n).is_ok() && read(TokenIntegrityLevel, &mut label, &mut n).is_ok();
-            let _ = CloseHandle(token);
-            if !ok {
-                return None;
-            }
-            let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-            let level = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let last = GetSidSubAuthorityCount(level).read().checked_sub(1)?;
-            let band = GetSidSubAuthority(level, u32::from(last)).read() >> 12;
-            Some((
-                std::slice::from_raw_parts(sid.0.cast(), GetLengthSid(sid) as usize).to_vec(),
-                band,
-            ))
         }
     }
 
@@ -189,47 +137,6 @@ mod native {
         /// Translate only the work-area inset, preserving the monitor origin.
         fn inset(&self) -> (i32, i32) {
             (self.work.x - self.bounds.x, self.work.y - self.bounds.y)
-        }
-    }
-
-    fn application(hwnd: HWND) -> Option<(u32, u32)> {
-        // SAFETY: read-only queries. No request for title text or application messages.
-        unsafe {
-            let mut pid = 0;
-            let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if pid == 0
-                || thread == 0
-                || !IsWindowVisible(hwnd).as_bool()
-                || hwnd == GetShellWindow()
-                || hwnd == GetDesktopWindow()
-                || style & (WS_CHILD.0 | WS_DISABLED.0) != 0
-                || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
-                || (style & WS_CAPTION.0 != WS_CAPTION.0 && ex & WS_EX_APPWINDOW.0 == 0)
-                || GetWindow(hwnd, GW_OWNER).is_ok()
-            {
-                return None;
-            }
-            let mut class = [0u16; 256];
-            let len = GetClassNameW(hwnd, &mut class) as usize;
-            if len == 0
-                || matches!(
-                    String::from_utf16_lossy(&class[..len]).as_str(),
-                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                )
-            {
-                return None;
-            }
-            let mut cloaked = 0u32;
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                std::ptr::from_mut(&mut cloaked).cast(),
-                size_of::<u32>() as u32,
-            )
-            .ok()?;
-            (cloaked == 0).then_some((pid, thread))
         }
     }
 
@@ -301,18 +208,6 @@ mod native {
         }
     }
 
-    fn windows() -> Result<Vec<HWND>> {
-        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
-            // SAFETY: synchronous enumeration borrows the vector in windows().
-            unsafe { (&mut *(data.0 as *mut Vec<HWND>)).push(hwnd) };
-            BOOL(1)
-        }
-        let mut windows = Vec::new();
-        // SAFETY: the vector lives until the last synchronous callback returns.
-        unsafe { EnumWindows(Some(collect), LPARAM(std::ptr::from_mut(&mut windows) as isize))? };
-        Ok(windows)
-    }
-
     fn on_monitor(hwnd: HWND, monitor: &Monitor) -> bool {
         // SAFETY: MonitorFromWindow also handles a minimized window's previous rectangle.
         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == monitor.handle }
@@ -331,7 +226,7 @@ mod native {
         let mut pending = Vec::new();
         let mut left = 0;
         let start = Instant::now();
-        for hwnd in windows()? {
+        for hwnd in top_level()? {
             if !on_monitor(hwnd, &source) {
                 continue;
             }

@@ -6,6 +6,7 @@
 //! it stops. Callback closures must enqueue work and must not destroy their own
 //! capture session from inside the callback.
 
+#[cfg(any(not(windows), test))]
 use anyhow::{Result, bail};
 use oink_foundation::window_share::{WindowGeometry, WindowInfo, WindowRect};
 use std::{
@@ -99,7 +100,7 @@ fn annex_b(avcc: &[u8], length_bytes: usize, parameters: &[u8]) -> Result<Vec<u8
     Ok(result)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn geometry_at_scale(window: &WindowInfo, revision: u64, backing: f64) -> Option<WindowGeometry> {
     if !window.valid() || revision == 0 || !backing.is_finite() || backing <= 0.0 {
         return None;
@@ -651,6 +652,11 @@ mod platform {
         geometry_at_scale(window, revision, scale)
     }
 
+    /// How many desktop units make one point of the viewer.
+    pub fn window_scale(_: &WindowInfo) -> f64 {
+        1.
+    }
+
     /// Raise the selected window and confirm that exact AX object has focus.
     pub fn activate_window(window: &WindowInfo) -> bool {
         // SAFETY: The native code checks the window ID against its owning process.
@@ -1052,14 +1058,18 @@ pub use platform::{
     CaptureSession, VirtualDisplay, activate_window, application_icon_png, ensure_window_focus, is_extended_display,
     left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, return_drop_pointer,
     screenshot, start_display, start_window, window_at_point, window_focused, window_geometry, window_info,
-    window_still_exists, windows,
+    window_scale, window_still_exists, windows,
 };
 
 #[cfg(windows)]
 #[path = "capture/windows/mod.rs"]
 mod platform;
 #[cfg(windows)]
-pub use platform::{CaptureSession, VirtualDisplay, display_key, is_extended_display, start_display};
+pub use platform::{
+    CaptureSession, VirtualDisplay, display_key, ensure_window_focus, is_extended_display, move_window_to_display,
+    observed_window, resize_window, restore_window, start_display, window_at_point, window_geometry, window_info,
+    window_scale, window_still_exists, windows,
+};
 #[cfg(windows)]
 pub(crate) use platform::{CursorSampler, start_sender_display};
 #[cfg(all(test, not(windows)))]
@@ -1074,6 +1084,9 @@ mod windows_overlay;
 #[cfg(all(test, not(windows)))]
 #[path = "capture/windows/convert/pixels.rs"]
 mod windows_pixels;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/window/placement.rs"]
+mod windows_placement;
 #[cfg(any(windows, test))]
 #[path = "capture/windows/rate.rs"]
 mod windows_rate;
@@ -1109,10 +1122,9 @@ impl ReturnOutcome {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod unavailable {
     use super::*;
-    #[cfg(not(windows))]
     mod no_display {
         use super::*;
         #[derive(Debug)]
@@ -1161,7 +1173,6 @@ mod unavailable {
             false
         }
     }
-    #[cfg(not(windows))]
     pub use no_display::*;
     pub fn windows() -> Result<Vec<WindowInfo>> {
         bail!("individual window capture is available on macOS only")
@@ -1172,12 +1183,11 @@ mod unavailable {
     pub fn restore_window(_: &WindowInfo, _: WindowRect) -> bool {
         false
     }
-    #[cfg(not(windows))]
     pub fn start_display(_: u32, _: WindowGeometry, _: FrameCallback, _: ErrorCallback) -> Result<CaptureSession> {
         bail!("display capture is available on macOS only")
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use unavailable::*;
 
 #[cfg(test)]

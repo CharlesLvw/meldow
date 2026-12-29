@@ -1,0 +1,666 @@
+//! The windows of other programs: the list a person chooses from, the place of
+//! a shared window on the extended display and what its input has to know.
+//! Everything is in physical pixels of the desktop.
+//!
+//! A program that hangs must never hold up the caller. Changes are therefore
+//! posted to it, and their effect is awaited for a limited time.
+mod placement;
+
+use super::duplication::Dpi;
+use crate::capture::geometry_at_scale;
+use anyhow::{Context, Result, bail};
+use oink_foundation::window_share::{WindowGeometry, WindowInfo, WindowRect};
+use oink_vdisplay::window::{application, application_even_disabled, cloaked, identity, top_level};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsString, c_void},
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HWND, POINT, RECT},
+        Graphics::{
+            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::{
+                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+                MonitorFromRect, MonitorFromWindow,
+            },
+        },
+        Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
+        System::Threading::{
+            GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+        UI::{
+            HiDpi::{
+                DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
+                GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
+            },
+            WindowsAndMessaging::{
+                GA_ROOT, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup,
+                GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+                IsIconic, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_MAXIMIZE, SW_SHOWNOACTIVATE,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+                SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_THICKFRAME, WindowFromPoint,
+            },
+        },
+    },
+    core::{HSTRING, PWSTR},
+};
+
+const UNAVAILABLE: &str = "window_unavailable: the shared window is no longer available";
+const POLL: Duration = Duration::from_millis(20);
+/// A second for a program to move or to show its window.
+const MOVE: u32 = 50;
+/// Input waits for the focus, so give up sooner.
+const FOCUS: u32 = 10;
+
+/// Looks for the effect of a posted change until it is there.
+fn wait(polls: u32, mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..polls {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(POLL);
+    }
+    done()
+}
+
+fn area(r: RECT) -> WindowRect {
+    WindowRect {
+        x: r.left.into(),
+        y: r.top.into(),
+        width: (r.right - r.left).into(),
+        height: (r.bottom - r.top).into(),
+    }
+}
+
+struct Monitor {
+    handle: HMONITOR,
+    bounds: WindowRect,
+    work: WindowRect,
+    dpi: u32,
+}
+
+impl Monitor {
+    fn read(handle: HMONITOR) -> Option<Self> {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (mut dpi, mut vertical) = (0, 0);
+        // SAFETY: a monitor that has gone fails both queries. The outputs are
+        // local. The backend is per-monitor aware as a process, on which the
+        // reported DPI depends.
+        unsafe {
+            GetMonitorInfoW(handle, &mut info).ok().ok()?;
+            GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical).ok()?;
+        }
+        Some(Self {
+            handle,
+            bounds: area(info.rcMonitor),
+            work: area(info.rcWork),
+            dpi,
+        })
+    }
+
+    /// The one that shows most of the window, or did before it was minimized.
+    fn of(hwnd: HWND) -> Option<Self> {
+        // SAFETY: a read-only query.
+        Self::read(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    fn under(rect: WindowRect) -> Option<Self> {
+        let rect = RECT {
+            left: rect.x as i32,
+            top: rect.y as i32,
+            right: (rect.x + rect.width) as i32,
+            bottom: (rect.y + rect.height) as i32,
+        };
+        // SAFETY: a read-only query with a live rectangle.
+        Self::read(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) })
+    }
+
+    fn scale(&self) -> f64 {
+        f64::from(self.dpi) / 96.
+    }
+}
+
+/// The window's handle, as long as it still belongs to the same process.
+fn owned(window: &WindowInfo) -> Option<HWND> {
+    // Handles are 32 bit values, sign-extended on a 64-bit system.
+    let hwnd = HWND(window.id as i32 as isize as *mut c_void);
+    let mut pid = 0;
+    // SAFETY: the query fails for a stale handle. The out-pointer is a u32.
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (window.valid() && thread != 0 && pid == window.pid as u32).then_some(hwnd)
+}
+
+/// The visible frame. `GetWindowRect` adds invisible borders on three sides.
+fn frame(hwnd: HWND) -> Option<WindowRect> {
+    let mut bounds = RECT::default();
+    // SAFETY: the attribute is a RECT, the size of the output buffer.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            std::ptr::from_mut(&mut bounds).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    read.ok().map(|()| area(bounds)).filter(|frame| frame.valid())
+}
+
+fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: a read-only query.
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+fn is_maximized(hwnd: HWND) -> bool {
+    // SAFETY: a read-only query.
+    unsafe { IsZoomed(hwnd) }.as_bool()
+}
+
+/// The frame a minimized window will have, and whether it will be maximized.
+/// The frame still includes the invisible borders. They cannot be measured
+/// before the window is back.
+fn behind_icon(hwnd: HWND) -> Option<(WindowRect, bool)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure is local and carries its own size.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let monitor = Monitor::of(hwnd)?;
+    if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+        return Some((monitor.work, true));
+    }
+    let normal = area(placement.rcNormalPosition);
+    // Counted from the work area, unlike all other rectangles here.
+    let normal = WindowRect {
+        x: normal.x + monitor.work.x - monitor.bounds.x,
+        y: normal.y + monitor.work.y - monitor.bounds.y,
+        ..normal
+    };
+    Some((normal, false))
+}
+
+/// The program a process runs, `None` when it may not be asked.
+fn program(pid: u32) -> Option<PathBuf> {
+    let mut path = [0u16; 32768];
+    let mut length = path.len() as u32;
+    // SAFETY: a query-only handle, closed after its only use. The length
+    // covers the whole buffer and returns the number of units written.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
+        let _ = CloseHandle(process);
+        read.ok()?;
+    }
+    Some(OsString::from_wide(&path[..length as usize]).into())
+}
+
+/// Meldow's own windows are not for sharing. All its programs are in one folder.
+fn ours(program_path: &Path) -> bool {
+    // SAFETY: a query without arguments.
+    let own = program(unsafe { GetCurrentProcessId() });
+    let own = own.as_deref().and_then(Path::parent).map(Path::as_os_str);
+    let other = program_path.parent().map(Path::as_os_str);
+    own.zip(other)
+        .is_some_and(|(own, other)| own.eq_ignore_ascii_case(other))
+}
+
+/// The description in a program's file, "Microsoft Word" for WINWORD.EXE.
+fn description(program: &Path) -> Option<String> {
+    let path = HSTRING::from(program);
+    // SAFETY: the buffer has the size that the first call asks for. Every
+    // value lies inside it, and its length was reported along with it.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&path, None);
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u32; size.div_ceil(4) as usize];
+        GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()?;
+        let value = |key: &str| {
+            let (mut value, mut length) = (std::ptr::null_mut(), 0);
+            VerQueryValueW(block.as_ptr().cast(), &HSTRING::from(key), &mut value, &mut length)
+                .as_bool()
+                .then_some((value.cast::<u16>(), length as usize))
+        };
+        let (translation, bytes) = value(r"\VarFileInfo\Translation")?;
+        if bytes < 4 {
+            return None;
+        }
+        let [language, page] = translation.cast::<[u16; 2]>().read();
+        let (text, units) = value(&format!(r"\StringFileInfo\{language:04x}{page:04x}\FileDescription"))?;
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(text, units));
+        let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+}
+
+/// The name of the application as a person knows it.
+fn app_name(hwnd: HWND, program: &Path) -> String {
+    let mut class = [0u16; 32];
+    // SAFETY: a read-only query with a local buffer.
+    let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    let name = if String::from_utf16_lossy(&class[..length]) == "ApplicationFrameWindow" {
+        // One system process shows the windows of all these Store apps.
+        title(hwnd)
+    } else {
+        // Every click and scroll step asks for the window under the pointer,
+        // so read each file only once.
+        static NAMES: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+        NAMES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(program.to_owned())
+            .or_insert_with(|| {
+                description(program)
+                    .unwrap_or_else(|| program.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+            })
+            .clone()
+    };
+    // At most the 1024 bytes that a `WindowInfo` takes.
+    name.chars().take(256).collect()
+}
+
+/// Windows keeps a copy of the title, so the program is not asked.
+fn title(hwnd: HWND) -> String {
+    // At most the 4096 bytes of UTF-8 that a `WindowInfo` takes.
+    let mut text = [0u16; 1366];
+    // SAFETY: a read-only query with a local buffer.
+    let length = unsafe { GetWindowTextW(hwnd, &mut text) };
+    String::from_utf16_lossy(&text[..length as usize])
+}
+
+fn describe(hwnd: HWND, pid: u32, app_name: String) -> Option<WindowInfo> {
+    let rect = if is_minimized(hwnd) {
+        behind_icon(hwnd)?.0
+    } else {
+        frame(hwnd)?
+    };
+    let info = WindowInfo {
+        id: hwnd.0 as usize as u32,
+        pid: pid as i32,
+        app_name,
+        title: title(hwnd),
+        rect,
+    };
+    info.valid().then_some(info)
+}
+
+/// The windows a person finds in Alt+Tab, front to back. Without Meldow's own
+/// and those of a program with more rights, which this one cannot control.
+pub fn windows() -> Result<Vec<WindowInfo>> {
+    let _dpi = Dpi::enter()?;
+    // SAFETY: a query without arguments.
+    let me = unsafe { GetCurrentProcessId() };
+    let (user, band) = identity(me).context("cannot verify local token")?;
+    let windows = top_level()?.into_iter().filter_map(|hwnd| {
+        let (pid, _) = application(hwnd)?;
+        let (owner, level) = identity(pid)?;
+        let program = program(pid)?;
+        if owner != user || level > band || ours(&program) {
+            return None;
+        }
+        describe(hwnd, pid, app_name(hwnd, &program))
+    });
+    Ok(windows.take(256).collect())
+}
+
+/// Refresh metadata only for the original window and owning process.
+pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
+    let _dpi = Dpi::enter().ok()?;
+    let hwnd = owned(window)?;
+    let pid = window.pid as u32;
+    let app_name = if window.app_name.is_empty() {
+        app_name(hwnd, &program(pid)?)
+    } else {
+        window.app_name.clone()
+    };
+    describe(hwnd, pid, app_name)
+}
+
+/// The window as it can be seen right now. A window that its own dialog
+/// disables is still observed, or nobody could answer that dialog.
+pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
+    let hwnd = owned(window)?;
+    // SAFETY: a read-only query.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if !visible || is_minimized(hwnd) || cloaked(hwnd) {
+        return None;
+    }
+    window_info(window)
+}
+
+pub fn window_still_exists(window: &WindowInfo) -> bool {
+    owned(window).is_some()
+}
+
+/// The application window that a click here reaches. A menu, a drop-down list,
+/// a tooltip or a dialog counts as the window it belongs to.
+fn application_at(point: POINT) -> Option<(HWND, u32)> {
+    // SAFETY: read-only queries. They return null for a window that is gone.
+    let candidates = unsafe {
+        let hit = WindowFromPoint(point);
+        let front = GetForegroundWindow();
+        let same_thread = GetWindowThreadProcessId(hit, None) == GetWindowThreadProcessId(front, None);
+        [
+            GetAncestor(hit, GA_ROOT),
+            GetAncestor(hit, GA_ROOTOWNER),
+            // Some context menus and tooltips have no owner.
+            if same_thread {
+                GetAncestor(front, GA_ROOTOWNER)
+            } else {
+                HWND::default()
+            },
+        ]
+    };
+    candidates
+        .into_iter()
+        .find_map(|hwnd| application_even_disabled(hwnd).map(|(pid, _)| (hwnd, pid)))
+}
+
+/// Topmost application window at this point. Never look through an overlay.
+pub fn window_at_point(x: f64, y: f64) -> Option<WindowInfo> {
+    let _dpi = Dpi::enter().ok()?;
+    let (hwnd, pid) = application_at(POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    })?;
+    let program = program(pid).filter(|program| !ours(program))?;
+    describe(hwnd, pid, app_name(hwnd, &program))
+}
+
+/// Bring only the selected window or its open dialog to the front, if needed.
+/// Its frame must still match the input mapping both before and after that.
+pub fn ensure_window_focus(window: &WindowInfo, expected: WindowRect) -> bool {
+    let Some(hwnd) = owned(window) else { return false };
+    let Ok(_dpi) = Dpi::enter() else { return false };
+    let in_place = || frame(hwnd) == Some(expected);
+    let dialog = || {
+        // SAFETY: read-only queries.
+        unsafe {
+            let popup = GetLastActivePopup(hwnd);
+            if IsWindowVisible(popup).as_bool() { popup } else { hwnd }
+        }
+    };
+    let in_front = || {
+        // SAFETY: a query without arguments.
+        let front = unsafe { GetForegroundWindow() };
+        front == hwnd || front == dialog()
+    };
+    in_place()
+        && (in_front() || {
+            // SAFETY: the window belongs to the verified process. Activation
+            // is posted to its thread.
+            let _ = unsafe { SetForegroundWindow(dialog()) };
+            wait(FOCUS, in_front) && in_place()
+        })
+}
+
+/// The picture has the window's physical size, within the H.264 budget.
+pub fn window_geometry(window: &WindowInfo, revision: u64) -> Option<WindowGeometry> {
+    geometry_at_scale(window, revision, 1.)
+}
+
+/// How many desktop units make one point of the viewer. This is the scale of
+/// the monitor: the DPI of a window that Windows enlarges stays at 96.
+pub fn window_scale(window: &WindowInfo) -> f64 {
+    let scale = || {
+        let _dpi = Dpi::enter().ok()?;
+        Some(Monitor::of(owned(window)?)?.scale())
+    };
+    scale().unwrap_or(1.)
+}
+
+/// A window without a sizing border has one size, like most dialogs.
+fn resizable(hwnd: HWND) -> bool {
+    // SAFETY: a read-only query.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    style & WS_THICKFRAME.0 != 0
+}
+
+fn post_frame(hwnd: HWND, target: WindowRect) -> bool {
+    let mut window = RECT::default();
+    // SAFETY: a read-only query with a local rectangle.
+    let read = unsafe { GetWindowRect(hwnd, &mut window) };
+    let Some(frame) = frame(hwnd).filter(|_| read.is_ok()) else {
+        return false;
+    };
+    let to = placement::with_borders(target, area(window), frame);
+    let size = if resizable(hwnd) {
+        SET_WINDOW_POS_FLAGS(0)
+    } else {
+        SWP_NOSIZE
+    };
+    // SAFETY: plain values, posted to the thread that owns the window.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            to.x as i32,
+            to.y as i32,
+            to.width as i32,
+            to.height as i32,
+            size | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        )
+    }
+    .is_ok()
+}
+
+/// Returns the frame the program settles on. That can be another one than
+/// `target`: a terminal, for example, only takes whole characters.
+fn set_frame(hwnd: HWND, target: WindowRect) -> Option<WindowRect> {
+    let before = frame(hwnd);
+    let mut now = before;
+    let mut unchanged = 0;
+    let settled = || {
+        let next = frame(hwnd);
+        unchanged = if next == now && next != before {
+            unchanged + 1
+        } else {
+            0
+        };
+        now = next;
+        now == Some(target) || unchanged == 5
+    };
+    if post_frame(hwnd, target) {
+        wait(MOVE, settled);
+    }
+    now
+}
+
+/// The frame of the window once it is neither minimized nor maximized. This
+/// does not activate it.
+fn normal_frame(hwnd: HWND) -> Option<WindowRect> {
+    let mut last = None;
+    let steady = wait(MOVE, || {
+        let normal = !is_minimized(hwnd) && !is_maximized(hwnd);
+        if !normal {
+            // A minimized window may become maximized first, so this repeats.
+            // SAFETY: a request posted to the window's own thread.
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        let now = frame(hwnd).filter(|_| normal);
+        let steady = now.is_some() && now == last;
+        last = now;
+        steady
+    });
+    last.filter(|_| steady)
+}
+
+/// Moves the window to a monitor and waits until it belongs there. A program
+/// that scales its own content chooses a new size on the way.
+fn cross(hwnd: HWND, target: WindowRect, monitor: &Monitor) -> bool {
+    // SAFETY: read-only queries.
+    let scales = unsafe {
+        GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) == DPI_AWARENESS_PER_MONITOR_AWARE
+    };
+    post_frame(hwnd, target)
+        && wait(MOVE, || {
+            // SAFETY: read-only queries.
+            unsafe {
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == monitor.handle
+                    && (!scales || GetDpiForWindow(hwnd) == monitor.dpi)
+            }
+        })
+}
+
+/// Into the lower right corner of `area`. The program has the last word on the
+/// size, so the corner is found once more for the size it took.
+fn park(hwnd: HWND, size: (f64, f64), area: WindowRect) -> bool {
+    let Some(taken) = set_frame(hwnd, placement::corner(size, area)) else {
+        return false;
+    };
+    let flush = placement::corner((taken.width, taken.height), area);
+    taken == flush || set_frame(hwnd, flush).is_some()
+}
+
+/// Parks a normal window on `monitor`, with the size in points it has now.
+fn park_on(hwnd: HWND, now: WindowRect, monitor: &Monitor) -> bool {
+    let Some(from) = Monitor::of(hwnd) else { return false };
+    let size = placement::rescaled(now, from.scale(), monitor.scale());
+    cross(hwnd, placement::corner(size, monitor.work), monitor) && park(hwnd, size, monitor.work)
+}
+
+/// Request a size in desktop units. Read the actual frame back with `window_info`.
+pub fn resize_window(window: &WindowInfo, width: f64, height: f64) -> bool {
+    let resized = || {
+        let _dpi = Dpi::enter().ok()?;
+        let hwnd = owned(window)?;
+        let now = frame(hwnd)?;
+        let valid = WindowRect { width, height, ..now }.valid();
+        if !valid || !resizable(hwnd) || is_minimized(hwnd) || is_maximized(hwnd) {
+            return None;
+        }
+        let area = placement::up_to_corner(now, Monitor::of(hwnd)?.work);
+        Some(park(hwnd, (width, height), area))
+    };
+    resized().unwrap_or(false)
+}
+
+/// Moves `window` onto `display` without activating it. Returns the window's
+/// previous frame for [`restore_window`].
+pub fn move_window_to_display(window: &WindowInfo, display: WindowRect) -> Result<WindowRect> {
+    let _dpi = Dpi::enter()?;
+    let hwnd = owned(window).context(UNAVAILABLE)?;
+    let target = Monitor::under(display)
+        .filter(|monitor| monitor.bounds == display)
+        .context("invalid virtual display bounds")?;
+    let maximized = is_maximized(hwnd) || is_minimized(hwnd) && behind_icon(hwnd).is_some_and(|(_, full)| full);
+    let full = Monitor::of(hwnd).filter(|_| maximized).map(|monitor| monitor.work);
+    let now = normal_frame(hwnd).context("window_move_failed: the shared window could not be moved")?;
+    let home = full.unwrap_or(now);
+    if !park_on(hwnd, now, &target) {
+        restore_window(window, home);
+        bail!("window_move_failed: the shared window did not move to the extended display");
+    }
+    Ok(home)
+}
+
+/// Best effort: the window may have been closed during the share.
+pub fn restore_window(window: &WindowInfo, frame: WindowRect) -> bool {
+    let restored = || {
+        let _dpi = Dpi::enter().ok()?;
+        let hwnd = owned(window)?;
+        let home = Monitor::under(frame)?;
+        let now = normal_frame(hwnd)?;
+        if !placement::was_maximized(frame, home.work) {
+            return Some(cross(hwnd, frame, &home) && set_frame(hwnd, frame).is_some());
+        }
+        // SAFETY: a request posted to the window's own thread.
+        Some(park_on(hwnd, now, &home) && unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) }.as_bool())
+    };
+    restored().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_window::{TITLE, TestWindow, desktop, note, show};
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, SW_SHOWMINNOACTIVE, WINDOW_EX_STYLE, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+
+    /// The monitor under the test's window stands in for the extended display.
+    #[test]
+    fn a_window_is_parked_in_the_corner_and_returns_to_its_place() {
+        const NAME: &str = "parking a window";
+        if !desktop(NAME) {
+            return;
+        }
+        let _dpi = Dpi::enter().unwrap();
+        let mut test = TestWindow::open(80, 60, 420, 320);
+        let shown = normal_frame(test.hwnd()).expect("a window on the screen");
+        let window = window_info(&test.info()).expect("a live window");
+        assert_eq!(window.rect, shown);
+        assert_eq!((window.id, window.pid), (test.info().id, test.info().pid));
+        assert_eq!(window.title, TITLE);
+        assert!(!window.app_name.is_empty());
+        assert_eq!(observed_window(&window).as_ref(), Some(&window));
+        assert!(window_scale(&window) >= 1.);
+        // This program runs from the folder of the test, so its window is never offered.
+        assert!(windows().expect("window list").iter().all(|w| w.id != window.id));
+
+        let screen = Monitor::of(test.hwnd()).expect("monitor");
+        let home = move_window_to_display(&window, screen.bounds).expect("parked window");
+        assert_eq!(home, window.rect);
+        let place = |rect: WindowRect| placement::corner((rect.width, rect.height), screen.work);
+        assert_eq!(window_info(&window).unwrap().rect, place(home));
+        // Refused before anything comes to the front: the frame is another one by now.
+        assert!(!ensure_window_focus(&window, home));
+
+        let larger = WindowRect {
+            width: home.width + 101.,
+            height: home.height + 53.,
+            ..home
+        };
+        assert!(resize_window(&window, larger.width, larger.height));
+        assert_eq!(window_info(&window).unwrap().rect, place(larger));
+        assert!(restore_window(&window, home));
+        assert_eq!(window_info(&window).unwrap().rect, home);
+
+        // SAFETY: a request for the test's own window, which stays inactive.
+        let _ = unsafe { ShowWindowAsync(test.hwnd(), SW_SHOWMINNOACTIVE) };
+        assert!(wait(MOVE, || observed_window(&window).is_none()));
+        assert!(window_still_exists(&window) && !resize_window(&window, home.width, home.height));
+        assert_eq!(window_info(&window).unwrap().rect.y, home.y);
+        assert_eq!(move_window_to_display(&window, screen.bounds).unwrap(), home);
+        assert_eq!(observed_window(&window).unwrap().rect, place(home));
+
+        test.close();
+        assert!(!window_still_exists(&window) && window_info(&window).is_none());
+        note(&format!("RAN: {NAME}"));
+    }
+
+    #[test]
+    fn a_click_on_a_menu_reaches_its_window_even_while_a_dialog_disables_that() {
+        const NAME: &str = "a click on a menu";
+        if !desktop(NAME) {
+            return;
+        }
+        let _dpi = Dpi::enter().unwrap();
+        let popup = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = show(
+            WINDOW_EX_STYLE(0),
+            WS_OVERLAPPEDWINDOW | WS_DISABLED,
+            (90, 70, 300, 200),
+            None,
+        );
+        let menu = show(popup, WS_POPUP, (120, 110, 60, 40), Some(window));
+        let found = application_at(POINT { x: 150, y: 130 });
+        let listed = application(window);
+        // SAFETY: the windows of this thread. The menu goes with its owner.
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!(found, Some((window, std::process::id())), "menu {menu:?}");
+        assert_eq!(listed, None);
+        note(&format!("RAN: {NAME}"));
+    }
+}

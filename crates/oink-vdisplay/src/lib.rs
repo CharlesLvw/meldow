@@ -17,6 +17,8 @@ pub mod settings;
 pub mod task;
 #[cfg(any(windows, test))]
 pub mod topology;
+#[cfg(windows)]
+pub mod window;
 
 pub const DRIVER_VERSION: &str = "26.12.3";
 
