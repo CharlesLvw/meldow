@@ -69,10 +69,10 @@ function isLive(session: WindowSession) {
 }
 
 export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', devices: readonly Device[],
-  permissions: readonly PermissionItem[] = []) {
+  permissions: readonly PermissionItem[] = [], testBuild = false) {
   const [live, setLive] = useState<ReadonlyMap<string, WindowSession>>(new Map());
   const [status, setStatus] = useState<ReadonlyMap<string, DisplayDirections>>(new Map());
-  const [independentPeers, setIndependentPeers] = useState<readonly string[]>([]);
+  const [independentPeers, setIndependentPeers] = useState<readonly string[]>();
   const [windowPeer, setWindowPeer] = useState<string | null>(null);
   const managingPeer = useRef<string | null>(null);
   managingPeer.current = windowPeer;
@@ -146,12 +146,19 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   const sessions = all.filter(s => s.display);
   const windows = all.filter(s => !s.display);
   const host = windows.find(s => s.direction === 'source' && s.source_window.id === HOST_WINDOW_ID);
-  const canStart = platform === 'mac' && !pending && !live.size && !devices.some(d => d.group === 'self' && d.paused);
-  const canOpen = host ? [host.peer] : !canStart ? [] : devices
-    .filter(d => d.os === 'win' && d.group === 'online' && !d.paused && independentPeers.includes(d.id))
-    .map(d => d.id);
+  // A Mac can also be the receiver. The negotiated list, not the OS or
+  // extended-display support, determines which peers can display single windows.
+  const idleMac = enabled && platform === 'mac' && !pending && !live.size;
+  const localPaused = devices.some(d => d.group === 'self' && d.paused);
+  const targets = devices.filter(d => d.group === 'online' && (d.os === 'mac' || d.os === 'win'));
+  const canOpen = host ? [host.peer] : !idleMac || localPaused ? [] : targets
+    .filter(d => !d.paused && independentPeers?.includes(d.id)).map(d => d.id);
+  const explain = testBuild && idleMac && !canOpen.length && targets.length > 0 && independentPeers !== undefined;
   const independent = {
     peers: canOpen,
+    issue: !explain ? undefined : localPaused ? tr('请在右上角的“已暂停”菜单中选择“恢复本机共享”。')
+      : targets.every(d => d.paused) ? tr('请先在接收窗口的电脑上恢复共享。')
+      : shareErrorText('independent_unsupported'),
     host,
     sent: windows.filter(s => s.direction === 'source' && s.source_window.id !== HOST_WINDOW_ID && s.peer === host?.peer),
     selected: windowPeer && canOpen.includes(windowPeer) ? windowPeer : null,
@@ -176,7 +183,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
 
   useEffect(() => {
     setStatus(new Map());
-    setIndependentPeers([]);
+    setIndependentPeers(undefined);
     if (!enabled || !peers) { setLookup('ready'); return; }
     const ids = peers.split(',');
     let active = true;
@@ -228,7 +235,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       window.removeEventListener('focus', refresh);
       off();
     };
-  }, [enabled, peers, localDeviceId, platform]);
+  }, [enabled, peers, localDeviceId, platform, localPaused]);
 
   const windowsSource = platform === 'win' && [...status.values()].some(row => row.give.state !== 'not_offered');
   useEffect(() => {

@@ -381,6 +381,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
             oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
             oink_foundation::window_share::INDEPENDENT_CAPABILITY,
+            oink_foundation::window_share::INDEPENDENT_MAC_VIEWER_CAPABILITY,
             crate::computer_use::CAPABILITY,
             "oink.wallpaper/1",
             "oink.layout.projection/1",
@@ -456,6 +457,10 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
         profile
             .capabilities
             .push(oink_foundation::window_share::INDEPENDENT_CAPABILITY.into());
+        #[cfg(target_os = "macos")]
+        profile
+            .capabilities
+            .push(oink_foundation::window_share::INDEPENDENT_MAC_VIEWER_CAPABILITY.into());
     }
     profile.capabilities.sort();
     profile.capabilities.dedup();
@@ -468,6 +473,25 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
 mod tests {
     use super::*;
     use oink_foundation::window_share::{MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY};
+
+    #[test]
+    fn independent_window_roles_require_a_test_build_and_companions() {
+        use oink_foundation::window_share::{INDEPENDENT_CAPABILITY, INDEPENDENT_MAC_VIEWER_CAPABILITY};
+        let user = application_profile();
+        let prelogin = offer_profile(Profile::Prelogin.components());
+        for (capability, platform) in [
+            (INDEPENDENT_CAPABILITY, cfg!(any(windows, target_os = "macos"))),
+            (INDEPENDENT_MAC_VIEWER_CAPABILITY, cfg!(target_os = "macos")),
+        ] {
+            assert_eq!(
+                user.capabilities.iter().any(|id| id == capability),
+                env!("OINK_RELEASE_VERSION").ends_with("-test") && platform,
+            );
+            assert!(oink_protocol::v1::registry::CAPABILITIES.contains(&capability));
+            assert!(!oink_protocol::v1::registry::BASELINE.contains(&capability));
+            assert!(!prelogin.capabilities.iter().any(|id| id == capability));
+        }
+    }
 
     #[test]
     fn display_directions_are_optional_and_require_companions() {

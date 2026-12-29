@@ -5,7 +5,8 @@ use super::*;
 mod source;
 
 pub(super) const BUSY: &str = "independent_busy: another screen or window session is open";
-const UNSUPPORTED: &str = "independent_unsupported: use compatible test builds on a directly paired Mac and PC";
+const UNSUPPORTED: &str =
+    "independent_unsupported: use compatible test builds on a directly connected Mac and a Mac or Windows viewer";
 
 #[derive(Default, Debug)]
 pub(super) struct Catalog {

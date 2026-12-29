@@ -67,7 +67,8 @@
     "meldow.display-viewer-macos/1",
     "meldow.display-source-windows/1",
     "meldow.computer-use/1",
-    "meldow.independent-windows/1"
+    "meldow.independent-windows/1",
+    "meldow.independent-mac-viewer/1"
   ],
   "diagnostic_events": [
     "protocol-violation/1",

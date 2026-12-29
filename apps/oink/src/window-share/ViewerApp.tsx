@@ -199,7 +199,7 @@ export function ViewerApp() {
     // The native picture ended (decoder, device or connection): so does the session.
     if (!native || !nativeStatus?.error || ended) return;
     setError(nativeStatus.error === 'window_presentation_unavailable'
-      ? tr('无法打开独立窗口，请检查显卡驱动后重试。') : tr('窗口连接已中断'));
+      ? tr('无法显示独立窗口，请关闭后从原 Mac 重新发送。') : tr('窗口连接已中断'));
     void viewer.stop(false).catch(() => {});
   }, [native, nativeStatus?.error, ended]);
   useEffect(() => {
@@ -282,7 +282,9 @@ export function ViewerApp() {
         <p>{status}</p>
         {session?.error && <p className="window-viewer__detail">{shareErrorText(session.error)}</p>}
         {networkBlocked && <>
-          <p className="window-viewer__detail">{tr('macOS 还没有允许 Meldow 使用本地网络。如果屏幕上有 macOS 的询问，请点“允许”；否则请在“系统设置 › 隐私与安全性 › 本地网络”中打开每一个 Meldow。然后重新开启扩展屏。')}</p>
+          <p className="window-viewer__detail">{independent
+            ? tr('请在这台 Mac 的“系统设置 › 隐私与安全性 › 本地网络”中允许 Meldow，然后从原 Mac 重新发送窗口。')
+            : tr('macOS 还没有允许 Meldow 使用本地网络。如果屏幕上有 macOS 的询问，请点“允许”；否则请在“系统设置 › 隐私与安全性 › 本地网络”中打开每一个 Meldow。然后重新开启扩展屏。')}</p>
           <Button size="sm" onClick={() => { void viewer.networkSettings().catch(() => {}); }}>{tr('打开本地网络设置')}</Button>
         </>}
       </div>}
@@ -303,7 +305,7 @@ export function ViewerApp() {
           {fullscreen ? tr('退出全屏') : tr('全屏')}
         </Button>}
         <Button size="sm" className="window-viewer__stop" onClick={() => { void viewer.stop().catch(() => { void shell.close(); }); }}>
-          {ended ? tr('关闭') : display ? tr('停止扩展屏') : independent ? tr('送回 Mac') : tr('停止共享窗口')}
+          {ended ? tr('关闭') : display ? tr('停止扩展屏') : independent ? tr('送回原 Mac') : tr('停止共享窗口')}
         </Button>
       </span>
     </footer>

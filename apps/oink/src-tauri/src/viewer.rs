@@ -564,17 +564,17 @@ async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native
                 if let Some(entry) = entry {
                     entry.native_starting = false;
                 }
-                if group_id(&session).is_some() {
+                if error.downcast_ref::<LocalNetworkBlocked>().is_some() {
+                    // The page's receiver belongs to the same program and would be refused too.
+                    tracing::warn!(view = %label, "viewer needs local network access for this program");
+                    (Some(native_viewer::Status::failed(LOCAL_NETWORK_REQUIRED)), None)
+                } else if group_id(&session).is_some() {
                     tracing::warn!(view = %label, error = %format!("{error:#}"),
                         "independent window presentation could not start");
                     (
                         Some(native_viewer::Status::failed(WINDOW_PRESENTATION_UNAVAILABLE)),
                         None,
                     )
-                } else if error.downcast_ref::<LocalNetworkBlocked>().is_some() {
-                    // The page's receiver belongs to the same program and would be refused too.
-                    tracing::warn!(view = %label, "extended display needs local network access for this program");
-                    (Some(native_viewer::Status::failed(LOCAL_NETWORK_REQUIRED)), None)
                 } else {
                     tracing::info!(view = %label, error = %format!("{error:#}"),
                         "extended display is shown by the page; native presentation did not start");
@@ -1029,6 +1029,12 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         return;
     };
     let visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true);
+    // Hiding the application can leave an ordered Mac window marked visible.
+    // Suspend its track even when WebKit does not publish new bounds.
+    #[cfg(target_os = "macos")]
+    let visible = visible
+        && objc2::MainThreadMarker::new()
+            .is_some_and(|m| !objc2_app_kit::NSApplication::sharedApplication(m).isHidden());
     let scale = window.scale_factor().unwrap_or(1.0);
     let focused = visible && window.is_focused().unwrap_or(false);
     #[cfg(target_os = "macos")]

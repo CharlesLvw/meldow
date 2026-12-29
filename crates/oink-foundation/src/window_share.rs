@@ -27,6 +27,9 @@ pub const MAC_VIEWER_CAPABILITY: &str = "meldow.display-viewer-macos/1";
 pub const WINDOWS_SOURCE_CAPABILITY: &str = "meldow.display-source-windows/1";
 /// Independent Mac windows sharing one four-track video transport.
 pub const INDEPENDENT_CAPABILITY: &str = "meldow.independent-windows/1";
+/// The original four-track capability also covers Mac senders that cannot
+/// receive independent windows. A Mac viewer needs this additional agreement.
+pub const INDEPENDENT_MAC_VIEWER_CAPABILITY: &str = "meldow.independent-mac-viewer/1";
 pub const WINDOW_SLOTS: usize = 4;
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets
@@ -377,6 +380,12 @@ pub enum WindowInputEvent {
     Release,
 }
 impl WindowInput {
+    /// A viewer must leave unsupported HID pages to the local OS. They
+    /// cannot be represented as valid keyboard events on the control lane.
+    pub fn supports_key(code: KeyCode) -> bool {
+        matches!(code.page(), KeyCode::PAGE_KEYBOARD | KeyCode::PAGE_CONSUMER)
+    }
+
     pub fn valid(&self) -> bool {
         valid_session_id(&self.session_id)
             && self.sequence > 0
@@ -385,12 +394,10 @@ impl WindowInput {
                 WindowInputEvent::Pointer { u, v } => {
                     u.is_finite() && v.is_finite() && (0.0..=1.0).contains(u) && (0.0..=1.0).contains(v)
                 }
-                WindowInputEvent::Key { code, .. } | WindowInputEvent::Repeat { code, .. } => {
-                    code.page() == KeyCode::PAGE_KEYBOARD || code.page() == KeyCode::PAGE_CONSUMER
+                WindowInputEvent::Key { code, .. } | WindowInputEvent::Repeat { code, .. } => Self::supports_key(*code),
+                WindowInputEvent::ResolvedKey { physical, code, .. } => {
+                    Self::supports_key(*physical) && Self::supports_key(*code)
                 }
-                WindowInputEvent::ResolvedKey { physical, code, .. } => [physical, code]
-                    .into_iter()
-                    .all(|key| key.page() == KeyCode::PAGE_KEYBOARD || key.page() == KeyCode::PAGE_CONSUMER),
                 WindowInputEvent::Scroll {
                     dx, dy, wheel_steps, ..
                 } => {

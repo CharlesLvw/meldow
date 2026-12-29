@@ -438,6 +438,22 @@ function appWindow(): WindowSession {
   };
 }
 
+it('helps a Mac receiver allow local networking without asking it to start an extended display', async () => {
+  native.attach.mockResolvedValue({ session: appWindow(), language: 'en',
+    native: { ...waiting, sequence: 1, error: 'local_network_permission_required' } });
+  const view = await openViewer();
+  const alert = view.getByRole('alert');
+  expect(alert.textContent).toContain('Local Network');
+  expect(alert.textContent).toContain('send the window again from the original Mac');
+  expect(alert.textContent).not.toContain('extended display');
+  fireEvent.click(view.getByRole('button', { name: 'Open Local Network Settings' }));
+  expect(native.networkSettings).toHaveBeenCalledOnce();
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
+  await publishSession({ ...appWindow(), state: 'closed' });
+  expect(native.close).not.toHaveBeenCalled();
+  expect(view.getByRole('alert')).toBeTruthy();
+});
+
 it('shows a later native track without a second offer and returns only that window', async () => {
   native.attach.mockResolvedValue({ session: appWindow(), language: 'en', native: waiting });
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
@@ -453,7 +469,7 @@ it('shows a later native track without a second offer and returns only that wind
   await publishPicture({ playing: true, presented_revision: 1, error: null });
   expect(latest().media_ready).toBe(true);
   expect(view.queryByRole('status')).toBeNull();
-  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Return to Mac' })); });
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Return to original Mac' })); });
   expect(native.stop).toHaveBeenCalledExactlyOnceWith();
 });
 
@@ -473,7 +489,7 @@ it('reports a failed independent window without giving a four-track offer to the
   expect(Peer.instances).toHaveLength(0);
   expect(native.answer).not.toHaveBeenCalled();
   expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
-  const error = 'Could not open this window. Check the graphics driver and try again.';
+  const error = 'This window could not be displayed. Close it and send it again from the original Mac.';
   expect(view.getByRole('alert').textContent).toBe(error);
   await publishSession({ ...appWindow(), state: 'closed' });
   expect(native.close).not.toHaveBeenCalled();

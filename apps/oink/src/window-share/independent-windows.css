@@ -1,7 +1,7 @@
-.mw-extend.mw-windows:not([data-live]) {
+.mw-extend.mw-windows:not([data-live], [data-unavailable]) {
   background: var(--mw-surface); color: var(--mw-ink); box-shadow: inset 0 0 0 1px var(--mw-line);
 }
-.mw-extend.mw-windows:not([data-live]):hover {
+.mw-extend.mw-windows:not([data-live], [data-unavailable]):hover {
   background: var(--ok-hover); color: var(--ok-accent-text);
 }
 .mw-windows b { font-weight: 550; font-variant-numeric: tabular-nums; }

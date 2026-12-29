@@ -420,7 +420,6 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .min_inner_size(320.0, 240.0)
         // A narrow screen, such as an upright one, is smaller than the picture.
         .prevent_overflow()
-        .center()
         .visible(false)
         .focused(false)
         .decorations(true)
@@ -429,15 +428,27 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .initialization_script(format!(
             "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});"
         ));
+    let slot = oink_foundation::window_share::independent_slot(&session.id).filter(|_| !session.display);
+    // Tauri's default visible title bar extends the backing view underneath
+    // the title. WebKit subtracts that area but the native video cannot.
+    #[cfg(target_os = "macos")]
+    let builder = if slot.is_some() {
+        builder.title_bar_style(tauri::TitleBarStyle::Transparent)
+    } else {
+        builder.center()
+    };
     #[cfg(windows)]
-    let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+    let builder = builder
+        .center()
+        .data_directory(oink_foundation::paths::data_dir().join("WebView2"));
     let window = builder.build()?;
-    #[cfg(windows)]
-    if !session.display
-        && let Some(slot) = oink_foundation::window_share::independent_slot(&session.id)
-        && let Err(error) = place_app_window(&window, slot, (session.geometry.width, session.geometry.height))
-    {
-        tracing::warn!(%error, "could not position application window on the selected monitor");
+    if let Some(slot) = slot {
+        #[cfg(target_os = "macos")]
+        crate::viewer::macos::prepare_application(&window, slot, session.geometry.rect);
+        #[cfg(windows)]
+        if let Err(error) = place_app_window(&window, slot, (session.geometry.width, session.geometry.height)) {
+            tracing::warn!(%error, "could not position application window on the selected monitor");
+        }
     }
     #[cfg(windows)]
     return finish_normal_windows(app, window, true, false);
@@ -628,6 +639,10 @@ fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
     }
     #[cfg(windows)]
     crate::app_icon::prepare_window(_app, window);
+    #[cfg(target_os = "macos")]
+    if crate::viewer::macos::reveal_application(_app, window) {
+        return Ok(());
+    }
     #[cfg(not(windows))]
     window.unminimize()?;
     #[cfg(target_os = "macos")]

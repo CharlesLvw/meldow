@@ -56,6 +56,14 @@ impl DisplayPolicy {
             && (source != Os::Windows || agreement.contains(display::WINDOWS_SOURCE_CAPABILITY))
     }
 
+    fn independent(self, source: Os, viewer: Os, agreement: &v1::admission::Agreement) -> bool {
+        self.test_build
+            && source == Os::Macos
+            && self.supports(source, viewer, agreement)
+            && agreement.contains(display::INDEPENDENT_CAPABILITY)
+            && (viewer != Os::Macos || agreement.contains(display::INDEPENDENT_MAC_VIEWER_CAPABILITY))
+    }
+
     fn availability(
         self,
         source: Os,
@@ -258,15 +266,12 @@ impl WindowStreams {
         } else {
             (self.peer_os(peer), self.local)
         };
-        policy().test_build
-            && !self.paused
-            && source == Os::Macos
-            && viewer == Os::Windows
-            && self.extends(peer)
-            && self.agreed(peer, display::INDEPENDENT_CAPABILITY)
-            && self
-                .current(&self.links.links(), peer)
-                .is_some_and(|l| l.path == LinkPath::Direct && l.remote_address.is_some())
+        !self.paused
+            && self.current(&self.links.links(), peer).is_some_and(|link| {
+                link.path == LinkPath::Direct
+                    && link.remote_address.is_some()
+                    && policy().independent(source, viewer, &link.agreement)
+            })
     }
 
     pub fn independent_peers(&self) -> Vec<DeviceId> {
@@ -537,6 +542,52 @@ mod tests {
     }
 
     #[test]
+    fn independent_windows_require_the_receivers_own_role_on_the_same_link() {
+        use display::{INDEPENDENT_CAPABILITY, INDEPENDENT_MAC_VIEWER_CAPABILITY};
+        let policy = DisplayPolicy {
+            test_build: true,
+            windows_source: true,
+        };
+        let ids = [
+            CAPABILITY,
+            DISPLAY_CAPABILITY,
+            INDEPENDENT_CAPABILITY,
+            MAC_VIEWER_CAPABILITY,
+            INDEPENDENT_MAC_VIEWER_CAPABILITY,
+        ];
+        let agreement = |without: Option<&str>| {
+            Agreement::new(ids.iter().copied().filter(|id| Some(*id) != without).map(str::to_owned)).unwrap()
+        };
+        let all = agreement(None);
+        assert!(policy.independent(Macos, Macos, &all));
+        assert!(policy.independent(Macos, Windows, &all));
+        for omitted in ids {
+            let link = agreement(Some(omitted));
+            assert!(!policy.independent(Macos, Macos, &link), "missing {omitted}");
+            assert_eq!(
+                policy.independent(Macos, Windows, &link),
+                matches!(omitted, MAC_VIEWER_CAPABILITY | INDEPENDENT_MAC_VIEWER_CAPABILITY),
+                "missing {omitted}"
+            );
+        }
+        // A send-only Mac from the first trial still supports the ordinary desktop.
+        let legacy = agreement(Some(INDEPENDENT_MAC_VIEWER_CAPABILITY));
+        assert!(policy.supports(Macos, Macos, &legacy));
+        let release = DisplayPolicy {
+            test_build: false,
+            ..policy
+        };
+        for viewer in [Macos, Windows, Linux, Other] {
+            assert!(!release.independent(Macos, viewer, &all));
+            for source in [Windows, Linux, Other] {
+                assert!(!policy.independent(source, viewer, &all));
+            }
+        }
+        assert!(!policy.independent(Macos, Linux, &all));
+        assert!(!policy.independent(Macos, Other, &all));
+    }
+
+    #[test]
     fn the_old_display_key_capability_alone_never_allows_a_windows_path() {
         let path = r"\\?\DISPLAY#TEST#1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
         let uuid = "12345678-90AB-CDEF-0123-456789ABCDEF";
@@ -548,6 +599,117 @@ mod tests {
         assert!(!key_permitted(Windows, uuid, &new));
         assert!(key_permitted(Windows, path, &new));
         assert!(!key_permitted(Windows, path, &Agreement::default()));
+    }
+
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    #[test]
+    fn paired_macs_negotiate_independent_windows_and_retire_only_the_closed_slot() {
+        use crate::api::AgentApi;
+        use crate::snapshot_tests::{Displays, active, pair, start_with_clip, until};
+        use display::{WindowDirection, WindowGeometry, WindowInfo, WindowRect, WindowState};
+        crate::test_watchdog::run(module_path!(), "independent Mac viewers", Some(6), async {
+            let dir = tempfile::tempdir().unwrap();
+            let mac = |name: &str| {
+                let mut net = oink_test_support::network_config(dir.path().join(name), name, 0);
+                net.os = "macos".into();
+                net
+            };
+            let source = start_with_clip(&mac("source"), &Displays::new("desktop"), None).await;
+            let viewer = start_with_clip(&mac("viewer"), &Displays::new("client"), None).await;
+            pair(&source, &viewer).await;
+            active(&source, &viewer).await;
+            let peer = viewer.id();
+            let links = source.links().unwrap();
+            let table = links.links();
+            let link = table.by_peer(peer).unwrap();
+            assert_eq!(
+                link.agreement.contains(display::INDEPENDENT_MAC_VIEWER_CAPABILITY),
+                policy().test_build
+            );
+            if policy().test_build {
+                until("both Macs can initiate an independent session", || {
+                    source.independent_peers().unwrap().contains(&peer.into())
+                        && viewer.independent_peers().unwrap().contains(&source.id().into())
+                })
+                .await;
+                // Exercise the real W0 lane and receiving owner without starting
+                // a virtual display, capturing windows or attaching native input.
+                let mut sender = WindowStreams::new(links, source.link_config().unwrap(), Macos);
+                sender.link_ready(link.link, peer);
+                let id = |slot| format!("af{:022x}000001a{slot}", 77);
+                let rect = WindowRect {
+                    x: 0.,
+                    y: 0.,
+                    width: 640.,
+                    height: 360.,
+                };
+                let offer = |slot: u32| Action::AppOffer {
+                    id: id(slot),
+                    geometry: WindowGeometry {
+                        revision: 1,
+                        rect,
+                        width: 1280,
+                        height: 720,
+                        rtp_timestamp: None,
+                    },
+                    window: WindowInfo {
+                        id: slot + 1,
+                        pid: 1,
+                        app_name: "Sample".into(),
+                        title: String::new(),
+                        rect,
+                    },
+                    sdp: (slot == 0).then(|| "v=0".into()),
+                };
+                sender.send(peer, &offer(0)).unwrap();
+                let sessions = || viewer.window_share_sessions().unwrap();
+                until("the first slot carries the offer", || {
+                    sessions()
+                        .iter()
+                        .any(|s| s.id == id(0) && s.state == WindowState::Connecting && s.offer_sdp.is_some())
+                })
+                .await;
+                viewer.window_share_answer(id(0), "v=0".into()).unwrap();
+                for slot in 1..4 {
+                    sender.send(peer, &offer(slot)).unwrap();
+                }
+                until("all four slots are Mac viewers", || {
+                    let views = sessions();
+                    views.len() == 4
+                        && views.iter().all(|s| {
+                            !s.display
+                                && s.peer == source.id()
+                                && s.direction == WindowDirection::Viewer
+                                && s.state == WindowState::Ready
+                                && s.offer_sdp.is_none()
+                        })
+                })
+                .await;
+                viewer.window_share_stop(id(0)).unwrap();
+                until("closing the first viewer leaves its siblings", || {
+                    let views = sessions();
+                    views.len() == 3 && views.iter().all(|s| s.id != id(0) && s.state == WindowState::Ready)
+                })
+                .await;
+                for slot in 1..4 {
+                    sender
+                        .send(
+                            peer,
+                            &Action::Close {
+                                id: id(slot),
+                                reason: None,
+                            },
+                        )
+                        .unwrap();
+                }
+                until("all independent viewers have retired", || sessions().is_empty()).await;
+            } else {
+                assert!(source.independent_peers().unwrap().is_empty());
+                assert!(viewer.independent_peers().unwrap().is_empty());
+            }
+            source.shutdown().await;
+            viewer.shutdown().await;
+        });
     }
 
     #[cfg(debug_assertions)]

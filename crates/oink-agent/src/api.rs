@@ -1899,7 +1899,7 @@ pub trait AgentApi: Send + Sync {
             message: "Window sharing unavailable".into(),
         })
     }
-    /// Windows peers that support individual Mac windows over a direct link.
+    /// Directly connected Mac and Windows viewers that can receive individual Mac windows.
     fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(Vec::new())
     }

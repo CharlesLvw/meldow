@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Dialog, DropdownMenu, Icon, MenuItem, Tooltip, type DialogProps } from 'oink-ui';
+import { Button, Dialog, DropdownMenu, Icon, MenuItem, Tooltip, toast, type DialogProps } from 'oink-ui';
 import { ApiFailure, api } from '../api/client';
 import { agent } from '../api/store';
 import type { PermissionItem } from '../api/types';
@@ -23,7 +23,13 @@ function WindowsIcon() {
 }
 
 export function IndependentAction({ control, devices }: { control: Control; devices: Device[] }) {
-  const { peers, select, host, sent } = control;
+  const { peers, select, host, sent, issue } = control;
+  if (issue) return <Tooltip interactive={false} content={issue}>
+    <button className="mw-extend mw-windows" type="button" data-unavailable="" aria-label={tr('独立窗口')}
+      aria-description={issue} onClick={() => toast.info({ id: 'independent-unavailable', title: issue })}>
+      <WindowsIcon/><span>{tr('独立窗口')}</span>
+    </button>
+  </Tooltip>;
   if (!peers.length) return null;
   const choose = peers.length > 1;
   const label = host ? tr('管理独立窗口') : tr('独立窗口');
@@ -159,7 +165,7 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
     : connected && host
     ? [position(host.geometry.rect), tr('拖住窗口标题栏，移到新增的虚拟屏上松开，或从下方选择窗口。')]
       .filter(Boolean).join(currentLanguage() === 'en' ? ' ' : '')
-    : tr('开启后，Mac 会增加一块虚拟屏。拖到那里的窗口将在「{0}」上独立显示，并可用对方的键鼠操作。', deviceLabel(devices, peer));
+    : tr('开启后，这台 Mac 会增加一块虚拟屏。拖到那里的窗口将在「{0}」上独立显示，并可用对方的键鼠操作。', deviceLabel(devices, peer));
   return <Dialog {...({ contained: true } as Partial<DialogProps>)} open container={container}
     size={490} align="start" dismissible={!busy} onOpenChange={open => { if (!open && !running.current) close(); }}
     title={tr('在「{0}」上使用独立窗口', deviceLabel(devices, peer))} description={hint}
@@ -177,7 +183,7 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
     <div className="iw-manager">
       {missing && <p role="status">{missing === 'accessibility'
         ? tr('独立窗口需要键鼠控制权限。') : tr('独立窗口需要屏幕录制权限。')}</p>}
-      {!connected && <p>{tr('最多同时发送 4 个窗口。关闭对方的独立窗口可将原窗口送回 Mac。')}</p>}
+      {!connected && <p>{tr('最多同时发送 4 个窗口。在对方电脑上关闭独立窗口，原窗口会回到这台 Mac。')}</p>}
       {host && !connected && <p role="status">{tr('正在连接')}</p>}
       {error && <p role="alert">{error}</p>}
       {connected && <>

@@ -390,6 +390,14 @@ impl Router {
         };
         // Retired releases belong to the consumed DOWN, never to the viewer OS.
         match &event {
+            // macOS exposes Fn/Globe and Do Not Disturb outside the HID
+            // pages accepted on the window channel. Leave both edges on the
+            // ordinary route. An invalid W0 record would close every viewer.
+            WindowInputEvent::Key { code, .. } | WindowInputEvent::ResolvedKey { code, .. }
+                if !WindowInput::supports_key(*code) =>
+            {
+                return false;
+            }
             WindowInputEvent::Key { code, pressed: false }
             | WindowInputEvent::ResolvedKey {
                 physical: code,
@@ -948,6 +956,7 @@ impl Router {
 mod tests {
     use super::*;
     const MAC: DeviceId = DeviceId([1; 32]);
+    const SECOND_MAC: DeviceId = DeviceId([3; 32]);
     const WIN: DeviceId = DeviceId([2; 32]);
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     fn boot(device_id: DeviceId) -> Boot {
@@ -957,19 +966,26 @@ mod tests {
         }
     }
     fn router(me: DeviceId) -> Router {
+        paired_router(me, WIN)
+    }
+    fn mac_pair() -> (Router, Router) {
+        (paired_router(SECOND_MAC, SECOND_MAC), paired_router(MAC, SECOND_MAC))
+    }
+    fn paired_router(me: DeviceId, second: DeviceId) -> Router {
+        let os = |id| if id == WIN { Os::Windows } else { Os::MacOS };
         let mut r = Router::new(
-            RouterConfig::new(boot(me), "test", if me == MAC { Os::MacOS } else { Os::Windows }),
-            super::super::connection_tests::session_layout(MAC, WIN),
+            RouterConfig::new(boot(me), "test", os(me)),
+            super::super::connection_tests::session_layout(MAC, second),
         );
-        let other = if me == MAC { WIN } else { MAC };
+        let other = if me == MAC { second } else { MAC };
         r.attach_input(boot(other), [other.0[0]; 16], true, false, FeelProfile::default(), 1);
-        r.set_peer_os(other, if other == MAC { Os::MacOS } else { Os::Windows }, 1);
-        r.input_transforms
-            .insert(MAC, oink_foundation::input_transform::InputTransform::initial("macos"));
-        r.input_transforms.insert(
-            WIN,
-            oink_foundation::input_transform::InputTransform::initial("windows"),
-        );
+        r.set_peer_os(other, os(other), 1);
+        for id in [MAC, second] {
+            r.input_transforms.insert(
+                id,
+                oink_foundation::input_transform::InputTransform::initial(os(id).as_str()),
+            );
+        }
         r.focus_scope = Some(r.new_focus_scope());
         r.set_local_displays(vec![DisplayInfo {
             key: "screen".into(),
@@ -1046,13 +1062,138 @@ mod tests {
             })
             .collect()
     }
+    fn independent_surface(slot: usize) -> WindowSurface {
+        WindowSurface {
+            session_id: format!("af{:022x}000001a{slot}", 15),
+            ..surface()
+        }
+    }
+
+    #[test]
+    fn window_share_mac_to_mac_keeps_system_keys_local_and_sends_command_unchanged() {
+        let (mut viewer, mut source) = mac_pair();
+        let window = independent_surface(0);
+        source.set_window_share_source(window.session_id.clone(), SECOND_MAC, geometry());
+        viewer.set_window_share_surface(MAC, window);
+        viewer.out.clear();
+        source.out.clear();
+        let key = |code, pressed| local(InputEvent::Key { code, pressed });
+        for code in [KeyCode::APPLE_FN, KeyCode::new(0x01, 0x9b)] {
+            assert_eq!(viewer.on_local_event(&key(code, true), 1), Disposition::Pass);
+            assert_eq!(viewer.on_local_event(&key(code, false), 2), Disposition::Pass);
+            assert!(take_window(&mut viewer).is_empty());
+        }
+        let command = KeyCode::LEFT_GUI;
+        let c = KeyCode::keyboard(0x06);
+        for (code, pressed) in [(command, true), (c, true), (c, false), (command, false)] {
+            assert_eq!(viewer.on_local_event(&key(code, pressed), 3), Disposition::Swallow);
+            let [input]: [WindowInput; 1] = take_window(&mut viewer).try_into().unwrap();
+            assert!(input.valid());
+            assert_eq!(input.origin, boot(SECOND_MAC));
+            source.window_share_input(input);
+            assert_eq!(
+                std::mem::take(&mut source.out),
+                [Output::Inject(InjectEvent::Key { code, pressed })]
+            );
+        }
+        assert!(source.key_refs.is_empty() && viewer.window_share.key_debt.is_empty());
+    }
+
+    #[test]
+    fn window_share_mac_to_mac_retina_click_and_scroll_end_when_another_window_takes_focus() {
+        let (mut viewer, mut source) = mac_pair();
+        viewer.set_peer_scroll_pixels(MAC, true);
+        source.cfg.settings.remote_scroll_speed = 1.;
+        let first = independent_surface(0);
+        let second = independent_surface(1);
+        // Window bounds are in points even when the picture has twice as many pixels.
+        let display = WindowGeometry {
+            width: 1600,
+            height: 1200,
+            ..geometry()
+        };
+        source.set_window_share_source(first.session_id.clone(), SECOND_MAC, display);
+        source.out.clear();
+        viewer.set_window_share_surface(MAC, first.clone());
+        let button = |pressed| CapturedEvent {
+            source: SourceKind::Mouse,
+            ..local(InputEvent::Button {
+                button: MouseButton::Left,
+                pressed,
+            })
+        };
+        let scroll = |phase| CapturedEvent {
+            source: SourceKind::Touchpad,
+            ..local(InputEvent::Scroll {
+                dx: 0.,
+                dy: -2.5,
+                unit: ScrollUnit::Pixel,
+                phase,
+                wheel_steps: None,
+            })
+        };
+        assert_eq!(viewer.on_local_event(&button(true), 1), Disposition::Swallow);
+        assert_eq!(
+            viewer.on_local_event(&scroll(ScrollPhase::Began), 2),
+            Disposition::Swallow
+        );
+        for input in take_window(&mut viewer) {
+            assert_eq!(input.session_id, first.session_id);
+            source.window_share_input(input);
+        }
+        let down = std::mem::take(&mut source.out);
+        assert!(down.contains(&Output::Inject(InjectEvent::MoveTo {
+            pos: Point::new(250., 270.)
+        })));
+        assert!(down.contains(&Output::Inject(InjectEvent::Button {
+            button: MouseButton::Left,
+            pressed: true
+        })));
+        assert!(down.contains(&Output::Inject(InjectEvent::Scroll {
+            dx: 0.,
+            dy: -2.5,
+            unit: ScrollUnit::Pixel,
+            phase: ScrollPhase::Began
+        })));
+
+        viewer.set_window_share_surface(MAC, second.clone());
+        let focus = take_window(&mut viewer);
+        assert_eq!(focus.len(), 2);
+        assert_eq!(focus[0].session_id, first.session_id);
+        assert_eq!(focus[0].event, WindowInputEvent::Release);
+        source.window_share_input(focus[0].clone());
+        assert!(source.out.contains(&Output::Inject(InjectEvent::Button {
+            button: MouseButton::Left,
+            pressed: false
+        })));
+        assert!(source.out.contains(&Output::Inject(InjectEvent::Scroll {
+            dx: 0.,
+            dy: 0.,
+            unit: ScrollUnit::Pixel,
+            phase: ScrollPhase::Cancelled
+        })));
+        assert_eq!(focus[1].session_id, second.session_id);
+        assert!(focus[1].sequence > focus[0].sequence);
+        source.set_window_share_source(second.session_id, SECOND_MAC, display);
+        assert!(source.window_share_input(focus[1].clone()));
+        assert_eq!(viewer.on_local_event(&button(false), 3), Disposition::Swallow);
+        for phase in [
+            ScrollPhase::Ended,
+            ScrollPhase::MomentumBegan,
+            ScrollPhase::MomentumEnded,
+        ] {
+            assert_eq!(viewer.on_local_event(&scroll(phase), 4), Disposition::Swallow);
+        }
+        assert!(take_window(&mut viewer).is_empty());
+        assert!(source.button_refs.is_empty() && viewer.window_share.button_debt.is_empty());
+    }
+
     #[test]
     fn independent_window_input_sequences_survive_a_b_a_focus_changes() {
         let mut win = router(WIN);
         let mut previous = 0;
         for i in [0, 1, 0, 2, 1, 3, 0] {
-            let mut focus = surface();
-            focus.session_id = format!("af{:022x}000001a{i}", 15);
+            let focus = independent_surface(i);
             win.set_window_share_surface(MAC, focus.clone());
             win.emit_window_input(boot(WIN), WindowInputEvent::Pointer { u: 0.1, v: 0.3 });
             let last = take_window(&mut win).pop().unwrap();
