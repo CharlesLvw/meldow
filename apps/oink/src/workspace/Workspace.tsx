@@ -10,7 +10,7 @@ import type { Screen } from '../arrange/geometry';
 import { Glyph } from '../devices/icons';
 import type { Device } from '../devices/types';
 import { tr, useLanguage } from '../i18n';
-import { displayIssue, extendScreenLabel, offeredDirections } from '../window-share/extendScreen';
+import { displayIssue, extendScreenLabel, offeredDirections, sharingIssue } from '../window-share/extendScreen';
 import type { useDisplayWorkspace } from '../window-share/useDisplayWorkspace';
 import { deviceLabel, inventory, labels } from './labels';
 import './workspace.css';
@@ -46,7 +46,8 @@ export function DisplayAction({ display, devices }: { display: Display; devices:
     if (!row) return [];
     const name = deviceLabel(devices, peer.id);
     return offeredDirections(row).map(direction => ({
-      id: peer.id, direction, label: extendScreenLabel(direction, name), issue: displayIssue(row[direction], name),
+      id: peer.id, direction, label: extendScreenLabel(direction, name),
+      issue: sharingIssue(display.shared, peer.id, direction) ?? displayIssue(row[direction], name),
     }));
   });
   if (!actions.length && peers.length && display.lookup === 'ready') return null;

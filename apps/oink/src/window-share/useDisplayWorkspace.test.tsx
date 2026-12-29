@@ -291,6 +291,54 @@ it.each((['emergency', 'pause', 'incoming', 'unmount'] as const).flatMap(reason 
   expect(result.current.independent.selected).toBeNull();
 });
 
+it.each([
+  { use: 'desktop', shown: 'a window', display: false }, { use: 'windows', shown: 'the desktop', display: true },
+] as const)('goes on preparing to give $use when $shown of the other computer appears here', async ({ use, display }) => {
+  let finish!: (status: { state: string; confirmed: boolean }) => void;
+  harness.driver.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }]);
+  harness.share.independentPeers.mockResolvedValue([mac]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win)));
+  await waitFor(() => expect(result.current.independent.peers).toEqual([mac]));
+  act(() => { if (use === 'desktop') result.current.start(mac, 'give'); else result.current.independent.open(mac); });
+  emit({ ...session('viewer'), display });
+  await act(async () => { finish({ state: 'installed', confirmed: true }); });
+  if (use === 'desktop') expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(mac);
+  else expect(result.current.independent.selected).toBe(mac);
+  expect(harness.hints).not.toHaveBeenCalled();
+});
+
+it.each([
+  { windows: 'given', direction: 'source', closed: 'give', open: 'show' },
+  { windows: 'shown', direction: 'viewer', closed: 'show', open: 'give' },
+] as const)('says why it cannot $closed a desktop beside windows $windows, and can still $open one', async ({ direction, closed, open }) => {
+  harness.share.directions.mockResolvedValue([{ peer: win, give: available, show: available }]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
+  await waitFor(() => expect(result.current.status.get(win)?.show).toEqual(available));
+  emit({ ...session(direction), peer: win, display: false });
+  await act(async () => { result.current.start(win, closed); });
+  expect(harness.hints).toHaveBeenCalledExactlyOnceWith({ id: 'extend-unavailable',
+    title: 'Return the separate windows before extending the desktop.' });
+  expect(harness.share.start).not.toHaveBeenCalled();
+  expect(harness.share.request).not.toHaveBeenCalled();
+  await act(async () => { result.current.start(win, open); });
+  expect(open === 'give' ? harness.share.start : harness.share.request).toHaveBeenCalledExactlyOnceWith(win);
+  expect(harness.hints).toHaveBeenCalledOnce();
+});
+
+it('offers windows only to the computer something is shared with, and gives its reason once they cannot follow', async () => {
+  harness.share.independentPeers.mockResolvedValue([win, third]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
+  await waitFor(() => expect(result.current.independent.peers).toEqual([win, third]));
+  emit({ ...session('viewer'), peer: third });
+  expect(result.current.independent.peers).toEqual([third]);
+  expect(result.current.independent.issue).toBeUndefined();
+  emit({ ...session('viewer'), peer: third, state: 'closed' });
+  emit({ ...session(), peer: third });
+  expect(result.current.independent.peers).toEqual([]);
+  expect(result.current.independent.issue).toContain('Drag the window onto the extended display');
+});
+
 it('skips Windows setup for unsupported directions, paused devices and old peers', async () => {
   harness.share.directions.mockResolvedValue([{ peer: mac, give: update, show: available },
     { peer: third, give: hidden, show: available }]);

@@ -43,7 +43,7 @@ function Workspace({ devices = [mac, pc], platform = 'mac', permissions = [], te
   const control = display.independent;
   return <OinkProvider defaultMotion="reduced">
     <IndependentAction control={control} devices={devices}/>
-    {!control.busy && <DisplayAction display={display} devices={devices}/>}
+    <DisplayAction display={display} devices={devices}/>
     {control.selected && <IndependentDialog control={control} peer={control.selected}
       devices={devices} permissions={permissions} container={null}/>}
     {display.driverPrompt && <DisplaySourceSetup {...display.driverPrompt} container={null}/>}
@@ -303,17 +303,18 @@ it.each([
   expect(await screen.findByText(text)).toBeTruthy();
 });
 
-it('keeps a receiving Mac out of source mode until its final window closes', async () => {
-  const incoming = { ...item(choices[0]), direction: 'viewer' as const, peer: peerMac.id };
-  vi.mocked(windowShare.independentPeers).mockResolvedValue([peerMac.id]);
-  vi.mocked(windowShare.sessions).mockResolvedValue([incoming]);
-  render(<Workspace devices={[mac, peerMac]} testBuild/>);
-  await act(async () => {});
-  expect(screen.queryByRole('button')).toBeNull();
-  expect(windowShare.independentWindows).not.toHaveBeenCalled();
-  act(() => publish({ ...incoming, state: 'closed' }));
+it.each((['mac', 'win'] as const).flatMap(platform => [
+  { platform, shown: 'the desktop', display: true }, { platform, shown: 'a window', display: false },
+]))('sends windows from $platform while it shows $shown of the other computer', async ({ platform, display }) => {
+  const target = platform === 'win' ? peerMac : pc;
+  if (platform === 'win') pcCanGive();
+  render(<Workspace platform={platform} devices={platform === 'win' ? fromPc : [mac, pc]}/>);
+  act(() => publish({ ...item(choices[4]), direction: 'viewer', display, peer: target.id }));
   await click('Separate windows');
-  expect(await screen.findByRole('button', { name: 'Send Notes 1' })).toBeTruthy();
+  await click('Send Notes 1');
+  await screen.findByRole('button', { name: 'Return Notes 1 to this computer' });
+  expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(target.id);
+  expect(windowShare.independentSend).toHaveBeenCalledExactlyOnceWith(target.id, choices[0]);
 });
 
 it('keeps the test action out of an unpaired workspace', async () => {
@@ -323,19 +324,34 @@ it('keeps the test action out of an unpaired workspace', async () => {
   expect(windowShare.independentPeers).not.toHaveBeenCalled();
 });
 
-it('respects an existing display and does not offer a second sharing mode', async () => {
-  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...host, display: true }]);
-  render(<Workspace/>);
-  expect(await screen.findByRole('button', { name: /Stop extending/ })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: 'Separate windows' })).toBeNull();
+it.each([
+  ['mac', [mac, pc]], ['win', fromPc],
+] as const)('says why %s gives no windows beside its own desktop', async (platform, members) => {
+  const hint = vi.spyOn(toast, 'info');
+  if (platform === 'win') pcCanGive();
+  render(<Workspace platform={platform} devices={[...members]}/>);
+  act(() => publish({ ...host, display: true, peer: members[1].id }));
+  await click('Separate windows');
+  expect(hint).toHaveBeenLastCalledWith({ id: 'independent-unavailable',
+    title: 'This computer’s desktop is already extended. Drag the window onto the extended display.' });
+  expect(screen.getByRole('button', { name: /Stop extending/ })).toBeTruthy();
+  expect(windowShare.independentWindows).not.toHaveBeenCalled();
 });
 
-it('does not let an incoming independent viewer start another display or access the source window list', async () => {
-  vi.mocked(windowShare.sessions).mockResolvedValue([{ ...item(choices[0]), direction: 'viewer', peer: mac.id }]);
-  render(<Workspace platform="win" devices={[{ ...pc, group: 'self' }, { ...mac, group: 'online' }]}/>);
-  await waitFor(() => expect(windowShare.sessions).toHaveBeenCalled());
-  expect(screen.queryByRole('button')).toBeNull();
-  expect(windowShare.independentWindows).not.toHaveBeenCalled();
+it('says why the desktop cannot be extended beside single windows, until they are back', async () => {
+  const hint = vi.spyOn(toast, 'info');
+  render(<Workspace/>);
+  act(() => publish(host));
+  const button = await screen.findByRole('button', { name: 'Extend display' });
+  await waitFor(() => expect(button.getAttribute('aria-description')).toContain('Return the separate windows'));
+  expect(button.hasAttribute('data-unavailable')).toBe(true);
+  fireEvent.click(button);
+  expect(hint).toHaveBeenCalledExactlyOnceWith({ id: 'extend-unavailable',
+    title: 'Return the separate windows before extending the desktop.' });
+  expect(windowShare.start).not.toHaveBeenCalled();
+  act(() => publish({ ...host, state: 'closed' }));
+  await click('Extend display');
+  expect(windowShare.start).toHaveBeenCalledExactlyOnceWith(pc.id);
 });
 
 it('disambiguates names and sends to the selected device only', async () => {
