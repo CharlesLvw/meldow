@@ -39,6 +39,9 @@ struct Entry {
     waiting_visible: Option<bool>,
     #[cfg(windows)]
     cloaked: bool,
+    /// Whether no other window lies over this one, as last sampled.
+    #[cfg(windows)]
+    in_front: bool,
     generation: u32,
     bounds: Option<ContentBounds>,
     last_rect: Option<WindowRect>,
@@ -62,6 +65,9 @@ struct Entry {
     /// the surface last accepted input. Each change is logged once.
     page_behind: bool,
     input_ready: bool,
+    /// Whether the window was last seen in full screen, and whether the person
+    /// saw the picture on the whole monitor then. Logged in the same way.
+    covers: (bool, bool),
     /// Dropping the sender stops edge detection on exit or window destruction.
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -318,6 +324,8 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     waiting_visible: None,
                     #[cfg(windows)]
                     cloaked: false,
+                    #[cfg(windows)]
+                    in_front: false,
                     generation: 0,
                     bounds: None,
                     last_rect: None,
@@ -334,6 +342,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     native_starting: false,
                     page_behind: false,
                     input_ready: false,
+                    covers: (false, false),
                     toolbar_watch: None,
                 },
             );
@@ -493,9 +502,41 @@ fn desktop_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
     }
 }
 
+/// Whether the person sees this window and nothing over it, asked at its
+/// centre and at four points around it. The disabled picture window and
+/// click-through overlays of other programs do not count. Nor does the
+/// invisible window that hides this computer's pointer in the middle of a
+/// monitor for as long as the pointer is on another computer.
+#[cfg(windows)]
+fn in_front(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetClassNameW, GetWindowRect, WindowFromPoint,
+    };
+    let mut area = RECT::default();
+    let mut class = [0; 32];
+    // SAFETY: read-only queries with local buffers. A window destroyed between
+    // them only fails them.
+    unsafe {
+        if GetWindowRect(hwnd, &mut area).is_err() {
+            return false;
+        }
+        [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)].into_iter().all(|(x, y)| {
+            let point = POINT {
+                x: area.left + (area.right - area.left) * x / 4,
+                y: area.top + (area.bottom - area.top) * y / 4,
+            };
+            let top = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            let length = GetClassNameW(top, &mut class).max(0) as usize;
+            top == hwnd || class[..length].iter().copied().eq("MeldowCursorCover".encode_utf16())
+        })
+    }
+}
+
 /// Moving between equally sized displays and changing refresh in Windows
-/// need not cause a resize or DPI event. Sample outside the UI and media
-/// threads, including when the page has taken over playback.
+/// need not cause a resize or DPI event, and another window in front never
+/// does. Sample outside the UI and media threads, including when the page has
+/// taken over playback.
 #[cfg(windows)]
 fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, independent: bool) {
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -527,7 +568,13 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, ind
                 // a window being destroyed between samples.
                 let visible = unsafe { IsWindowVisible(handle).as_bool() && !IsIconic(handle).as_bool() };
                 // Virtual desktop switches cloak a window without minimizing it.
-                (display_hz(hwnd), visible, independent && desktop_cloaked(handle))
+                let cloaked = desktop_cloaked(handle);
+                (
+                    display_hz(hwnd),
+                    visible,
+                    independent && cloaked,
+                    visible && !cloaked && in_front(handle),
+                )
             })
             .await;
             {
@@ -540,8 +587,11 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, ind
                 }) else {
                     return;
                 };
-                let Ok((hz, visible, cloaked)) = sample else { continue };
+                let Ok((hz, visible, cloaked, in_front)) = sample else {
+                    continue;
+                };
                 let desktop_changed = std::mem::replace(&mut entry.cloaked, cloaked) != cloaked;
+                let front_changed = std::mem::replace(&mut entry.in_front, in_front) != in_front;
                 let visible = visible && !cloaked && !entry.activity.paused;
                 // Native events normally report the change immediately. If an
                 // update raced the Ready event, retry until the agent accepts it.
@@ -550,7 +600,9 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, ind
                 {
                     entry.refresh_hz = hz;
                     tracing::info!(view = %label, refresh_hz = hz, "viewer monitor refresh changed");
-                } else if entry.group.is_none() || (!desktop_changed && entry.reported_visible == Some(visible)) {
+                } else if !front_changed
+                    && (entry.group.is_none() || (!desktop_changed && entry.reported_visible == Some(visible)))
+                {
                     continue;
                 }
             }
@@ -1227,9 +1279,12 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             (size.width as f64 / scale, size.height as f64 / scale),
         )
     });
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
     #[cfg(target_os = "macos")]
     let on_active_space = macos::on_active_space(&window);
-    let (surface, sequence, sending, resize, notify, waiting_visibility) = {
+    #[cfg(target_os = "macos")]
+    let in_front = macos::in_front(&window);
+    let (surface, covers, sequence, sending, resize, notify, waiting_visibility) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
@@ -1335,6 +1390,26 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 "viewer input surface"
             );
         }
+        #[cfg(windows)]
+        let in_front = entry.in_front;
+        // Tao calls a window full screen as soon as it was asked for. The
+        // toolbar is watched once the window is there.
+        let fullscreen = fullscreen && entry.toolbar_watch.is_some();
+        // The source lets its pointer onto the picture while this holds. The
+        // toolbar and a change of size leave it alone.
+        let covers = fullscreen
+            && in_front
+            && visible
+            && !entry.closing
+            && entry.session.state == WindowState::Ready
+            && entry.native.as_ref().map_or(bounds.media_ready, |native| {
+                let status = native.status();
+                status.playing && status.error.is_none()
+            });
+        if entry.covers != (fullscreen, covers) {
+            entry.covers = (fullscreen, covers);
+            tracing::info!(view = %label, fullscreen, covers, in_front, visible, "viewer over its monitor");
+        }
         entry.surface_sequence = entry.surface_sequence.wrapping_add(1);
         let resize = requested_size(bounds, scale, pixels, entry.refresh_hz)
             .filter(|size| {
@@ -1356,6 +1431,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 visible,
                 media_ready: ready,
             },
+            covers,
             entry.surface_sequence,
             entry.sending.clone(),
             resize,
@@ -1399,6 +1475,11 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             .is_some_and(|entry| entry.surface_sequence == sequence);
         if !current {
             return;
+        }
+        // Only the agent knows the monitors. It passes on what changes.
+        let (id, area) = (surface.session_id.clone(), surface.content_rect);
+        if let Err(error) = api.window_share_viewer_place(id, area, covers) {
+            tracing::debug!(%error, "viewer place was not accepted");
         }
         if let Err(error) = api.window_share_surface(surface) {
             tracing::debug!(%error, "viewer surface was not accepted");
@@ -1466,8 +1547,9 @@ pub(crate) fn shutdown(app: &AppHandle) {
 #[cfg(all(test, windows))]
 mod full_screen_windows_tests {
     use tao::{
+        dpi::PhysicalPosition,
         event_loop::EventLoopBuilder,
-        platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows},
+        platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows},
         window::{Fullscreen, Window, WindowBuilder},
     };
     use windows::Win32::{
@@ -1524,6 +1606,26 @@ mod full_screen_windows_tests {
         assert!(shown(&viewer), "the viewer must stay visible in full screen");
         viewer.set_fullscreen(None);
         assert!(shown(&viewer), "the viewer must stay visible after leaving full screen");
+    }
+
+    #[test]
+    fn only_the_cover_of_the_parked_pointer_may_lie_over_a_viewer() {
+        let event_loop = EventLoopBuilder::new().with_any_thread(true).build();
+        // All in one place, each over the one before.
+        let window = |class: &str| {
+            WindowBuilder::new()
+                .with_window_classname(class)
+                .with_always_on_top(true)
+                .with_position(PhysicalPosition::new(0, 0))
+                .build(&event_loop)
+                .expect("test window")
+        };
+        let viewer = window("Viewer");
+        assert!(super::in_front(hwnd(&viewer)));
+        let _cover = window("MeldowCursorCover");
+        assert!(super::in_front(hwnd(&viewer)));
+        let _other = window("Other");
+        assert!(!super::in_front(hwnd(&viewer)));
     }
 }
 

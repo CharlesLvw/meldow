@@ -3,7 +3,9 @@
 use super::{Viewers, monitor_hz, refresh_surface};
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindow, NSWindowOrderingMode, NSWindowTabbingMode};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSScreen, NSWindow, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowTabbingMode,
+};
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
 };
@@ -121,6 +123,12 @@ pub(crate) fn reveal_application(app: &AppHandle, window: &WebviewWindow) -> boo
 
 pub(super) fn on_active_space(window: &WebviewWindow) -> bool {
     native_window(window).is_some_and(|w| w.isOnActiveSpace())
+}
+
+/// AppKit answers no for a window on a Space that no monitor shows, behind
+/// other windows, and while the screen is locked or asleep.
+pub(super) fn in_front(window: &WebviewWindow) -> bool {
+    native_window(window).is_some_and(|w| w.occlusionState().contains(NSWindowOcclusionState::Visible))
 }
 
 pub(super) fn display_hz(window: &WebviewWindow) -> Option<u32> {
