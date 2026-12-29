@@ -21,42 +21,65 @@ pub fn user_event(event: &crate::api::ApiEvent) -> bool {
     matches!(event, crate::api::ApiEvent::EmergencyStop(stop) if stop.local)
 }
 
+/// The window and the process of the interface, which may get the foreground from here.
+///
 /// A hook callback alone owns no foreground permission. Our installed backend
 /// has a real UIAccess token, for which Windows documents foreground control.
-/// Delegate only for an explicit local open shortcut, never for background IPC.
+/// Delegate only for what the person does here: the local open shortcut, or a
+/// window that they let go over this computer. Never for background IPC.
 /// Check both the real token and ASFW's result; do not infer permission from a
 /// manifest, injection, or receipt of a hook event. Windows 10/11 documented
 /// mechanism; interactive verification is pending.
 #[cfg(windows)]
-pub(crate) fn open_from_hotkey() -> std::io::Result<()> {
+fn interface() -> std::io::Result<(windows::Win32::Foundation::HWND, u32)> {
     use windows::{
-        Win32::{
-            Foundation::{LPARAM, WPARAM},
-            UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW},
-        },
+        Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId},
         core::HSTRING,
     };
     if !oink_winsvc::backend::uiaccess()? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "open shortcut requires backend UIAccess",
+            "foreground control requires backend UIAccess",
         ));
     }
     let title = HSTRING::from(window_title(&oink_foundation::paths::data_dir()));
-    // SAFETY: all strings remain live; these calls inspect a native HWND and
-    // post scalar values. No UI object or borrowed pointer crosses processes.
-    unsafe {
+    let mut pid = 0;
+    // SAFETY: all strings remain live; these calls only inspect a native HWND.
+    let hwnd = unsafe {
         let hwnd = FindWindowW(&HSTRING::from(WINDOW_CLASS), &title)?;
-        let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return Err(std::io::Error::other("UI foreground owner unavailable"));
-        }
+        hwnd
+    };
+    if pid == 0 {
+        return Err(std::io::Error::other("UI foreground owner unavailable"));
+    }
+    Ok((hwnd, pid))
+}
+
+#[cfg(windows)]
+pub(crate) fn open_from_hotkey() -> std::io::Result<()> {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW},
+    };
+    let (hwnd, pid) = interface()?;
+    // SAFETY: both calls take scalar values. No UI object or borrowed pointer
+    // crosses processes.
+    unsafe {
         handoff(
             || AllowSetForegroundWindow(pid),
             || PostMessageW(Some(hwnd), OPEN_MESSAGE, WPARAM(0), LPARAM(0)),
         )?;
     }
+    Ok(())
+}
+
+/// Lets the interface bring one of its windows to the front.
+#[cfg(windows)]
+pub(crate) fn allow_interface() -> std::io::Result<()> {
+    let (_, pid) = interface()?;
+    // SAFETY: takes a process number only.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) }?;
     Ok(())
 }
 

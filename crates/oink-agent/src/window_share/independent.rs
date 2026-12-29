@@ -697,6 +697,11 @@ impl Owner {
                 self.close_app(&id, reason, false).await;
             }
             Action::AppReleased { .. } if !sending && v.held.is_some() => {
+                // The window comes to the front now. Windows lets it only with this grant.
+                #[cfg(windows)]
+                if let Err(error) = crate::backend::foreground::allow_interface() {
+                    tracing::info!(%error, "the interface may not come to the front");
+                }
                 let view = &mut self.apps.windows[index].session.view;
                 view.held = None;
                 let view = view.clone();
