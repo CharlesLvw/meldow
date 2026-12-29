@@ -1,6 +1,8 @@
-//! The program that shows an extended display on a Mac. macOS gives every process
-//! one icon in the Dock and names it after the file of its bundle, so the screen
-//! runs in a copy of the interface program that carries the name of the screen.
+//! The program that shows the screen or an application of another computer on a
+//! Mac. macOS gives every process one icon in the Dock and names it after the file
+//! of its bundle, so each runs in a copy of the interface program with its name.
+use objc2_app_kit::NSRunningApplication;
+use objc2_foundation::NSBundle;
 use std::io::{Error, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -19,8 +21,21 @@ pub fn is_copy(executable: &Path) -> bool {
         .is_some_and(|folder| folder.ends_with(FOLDER))
 }
 
-/// The copy for the screen called `name`. It is made anew for another build of
-/// the interface program, and copies of other builds are deleted.
+/// Whether the person is in such a copy now. The interface program asks this,
+/// and the copies have its identifier.
+pub fn one_is_active() -> bool {
+    let Some(identifier) = NSBundle::mainBundle().bundleIdentifier() else {
+        return false;
+    };
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&identifier)
+        .iter()
+        .filter(|running| running.isActive())
+        .filter_map(|running| running.executableURL()?.path())
+        .any(|path| is_copy(Path::new(&path.to_string())))
+}
+
+/// The copy called `name`. It is made anew for another build of the interface
+/// program, and copies of other builds are deleted.
 pub(super) fn prepare(helper: &Path, data_dir: &Path, name: &str) -> Result<PathBuf> {
     let folder = data_dir.join(FOLDER);
     let copy = folder.join(file_name(name));

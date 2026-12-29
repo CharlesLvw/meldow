@@ -351,6 +351,15 @@ impl WindowSession {
     pub fn dragged(&self) -> bool {
         self.held.is_some() || self.released.is_some()
     }
+
+    /// Names what one viewer process on a Mac shows: an extended display by
+    /// itself, or all single windows of one media connection, which processes
+    /// cannot share. Only the first is a whole session id.
+    pub fn viewer_key(&self) -> &str {
+        independent_group(&self.id)
+            .filter(|_| !self.display)
+            .unwrap_or(&self.id)
+    }
 }
 
 /// The pointer's global position, as the viewer's system counts it: points from

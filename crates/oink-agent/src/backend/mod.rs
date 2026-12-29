@@ -1,8 +1,8 @@
 //! Native sharing host and its independent UI client.
 //!
 //! macOS: the LSUIElement backend owns input, overlays and the status item. One
-//! on-demand Tauri process owns both normal windows and the nonactivating panel,
-//! and an extended display runs in a process of its own (`viewer_app`).
+//! on-demand Tauri process owns both normal windows and the nonactivating panel.
+//! What comes from another computer runs in processes of its own (`viewer_app`).
 //! Windows: the SYSTEM service creates a user-session UIAccess backend; the
 //! normal-user Tauri process owns the tray and all WebViews. Neither platform
 //! automatically restarts a dead backend. UI loss never stops sharing.
@@ -82,7 +82,7 @@ pub const MAC_BACKEND_EXECUTABLE: &str = "meldow-backend";
 /// Started by "reopen Meldow": wait for the previous instance to release its single
 /// instance lock, then start as if opened by the user.
 pub const REOPEN_FLAG: &str = "--reopen";
-/// With a session id: this interface process shows that extended display and nothing else.
+/// With a `WindowSession::viewer_key`: this interface process shows what that names and nothing else.
 pub const VIEWER_ARGUMENT: &str = "--viewer=";
 
 /// Why the backend (macOS) or the tray-and-UI process (Windows) was started.
@@ -130,12 +130,9 @@ fn wake_viewer() {
     static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let Ok(node) = node() else { return };
     let mut started = STARTED.lock().unwrap();
-    wake(
-        &mut started,
-        window_sessions(&node),
-        |session| start_display(&node, session),
-        |session| deliver_ui(ApiEvent::WindowShare { session }),
-    );
+    wake(&mut started, &window_sessions(&node), |session| {
+        start_viewer(&node, session)
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -147,47 +144,55 @@ fn window_sessions(node: &Node) -> Vec<WindowSession> {
         .unwrap_or_default()
 }
 
-/// Each waiting offer goes to the process that shows it: an extended display to
-/// one of its own, started once, and a single window to the interface.
+/// Starts one process for each viewer with a waiting offer. Later windows of a
+/// connection come without an offer, and the process that shows it takes them.
 #[cfg(any(target_os = "macos", all(test, debug_assertions)))]
 fn wake(
     started: &mut Vec<String>,
-    sessions: Vec<WindowSession>,
-    mut own_process: impl FnMut(&WindowSession) -> std::io::Result<()>,
-    mut interface: impl FnMut(WindowSession) -> std::io::Result<()>,
+    sessions: &[WindowSession],
+    mut start: impl FnMut(&WindowSession) -> std::io::Result<()>,
 ) {
-    started.retain(|id| sessions.iter().any(|session| session.id == *id));
-    for session in sessions.into_iter().filter(viewer_offer) {
-        let result = if !session.display {
-            interface(session)
-        } else if started.contains(&session.id) {
-            Ok(())
-        } else {
-            own_process(&session).map(|()| started.push(session.id))
-        };
-        if let Err(error) = result {
-            tracing::error!(%error, "could not start the viewer");
+    started.retain(|key| sessions.iter().any(|session| session.viewer_key() == key));
+    for session in sessions.iter().filter(|session| viewer_offer(session)) {
+        if started.iter().any(|key| key == session.viewer_key()) {
+            continue;
+        }
+        match start(session) {
+            Ok(()) => started.push(session.viewer_key().to_owned()),
+            Err(error) => tracing::error!(%error, "could not start the viewer"),
         }
     }
 }
 
-/// Show an extended display in a process of its own: macOS gives an icon in the
-/// Dock and a place in Command+Tab to processes, not to windows.
+/// macOS gives an icon in the Dock and a place in Command+Tab to processes, not
+/// to windows. So an extended display gets a process of its own, and so do the
+/// windows of an application.
 #[cfg(target_os = "macos")]
-fn start_display(node: &Node, session: &WindowSession) -> std::io::Result<()> {
+fn start_viewer(node: &Node, session: &WindowSession) -> std::io::Result<()> {
     let helper = ui_helper(&std::env::current_exe()?)?;
-    // Whoever asked for the screen in Meldow's window waits for it. Any other
-    // start leaves the active application in front.
-    let foreground = macos::running_application(&helper).is_some_and(|interface| interface.isActive());
-    let name = crate::native_controls::extended_display(&session.source_window.app_name, node.interface_language());
-    let id = session.id.clone();
+    let source = &session.source_window.app_name;
+    // Whoever asked for the screen in Meldow's window waits for it, and whoever
+    // drags a window here wants it in front. Any other start leaves the active
+    // application there.
+    let (name, foreground) = if session.display {
+        (
+            crate::native_controls::extended_display(source, node.interface_language()),
+            macos::running_application(&helper).is_some_and(|interface| interface.isActive()),
+        )
+    } else {
+        (
+            format!("{source} · {}", node.device_name(session.peer)),
+            session.dragged(),
+        )
+    };
+    let key = session.viewer_key().to_owned();
     let copy = viewer_app::prepare(&helper, &oink_foundation::paths::data_dir(), &name)
-        .and_then(|copy| open_viewer(&copy, foreground, &id).map(|()| copy));
+        .and_then(|copy| open_viewer(&copy, foreground, &key).map(|()| copy));
     let copy = match copy {
         Ok(copy) => copy,
         Err(error) => {
-            tracing::warn!(%error, "the extended display starts without a program of its own");
-            return open_viewer(&helper, foreground, &id);
+            tracing::warn!(%error, "the viewer starts without a program of its own");
+            return open_viewer(&helper, foreground, &key);
         }
     };
     // `open` also succeeds when the program ends at once, for example because
@@ -198,10 +203,10 @@ fn start_display(node: &Node, session: &WindowSession) -> std::io::Result<()> {
         tokio::task::spawn_blocking(move || {
             let waiting = window_sessions(&node)
                 .iter()
-                .any(|session| session.id == id && viewer_offer(session));
+                .any(|session| session.viewer_key() == key && viewer_offer(session));
             if waiting && macos::running_application(&copy).is_none() {
-                tracing::warn!("the program of the extended display ended at once; starting the interface program");
-                if let Err(error) = open_viewer(&helper, foreground, &id) {
+                tracing::warn!("the program of the viewer ended at once; starting the interface program");
+                if let Err(error) = open_viewer(&helper, foreground, &key) {
                     tracing::error!(%error, "could not start the viewer");
                 }
             }
@@ -211,12 +216,12 @@ fn start_display(node: &Node, session: &WindowSession) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn open_viewer(app: &std::path::Path, foreground: bool, session: &str) -> std::io::Result<()> {
+fn open_viewer(app: &std::path::Path, foreground: bool, key: &str) -> std::io::Result<()> {
     viewer_app::run(&mut viewer_launch_command(
         app,
         &oink_foundation::paths::data_dir(),
         foreground,
-        session,
+        key,
     ))
 }
 
@@ -274,11 +279,7 @@ impl UiDelivery {
 
     fn request(&mut self, event: ApiEvent, running: bool) -> bool {
         if !self.ready || !running {
-            // The UI reads current sessions as it subscribes. Queuing an
-            // offer here could revive a closed viewer or lose a panel click.
-            if !matches!(event, ApiEvent::WindowShare { .. }) {
-                self.pending = Some(event);
-            }
+            self.pending = Some(event);
             false
         } else {
             true
@@ -447,20 +448,20 @@ fn ui_launch_command(
     command
 }
 
-/// The start of a process for one extended display.
+/// The start of a process that shows what comes from another computer.
 #[cfg(target_os = "macos")]
 fn viewer_launch_command(
     app: &std::path::Path,
     data_dir: &std::path::Path,
     foreground: bool,
-    session: &str,
+    key: &str,
 ) -> std::process::Command {
     let mut command = ui_launch_command(app, data_dir, foreground, true);
     // A start in the background already ends with arguments for the program.
     if foreground {
         command.arg("--args");
     }
-    command.arg(format!("{VIEWER_ARGUMENT}{session}"));
+    command.arg(format!("{VIEWER_ARGUMENT}{key}"));
     command
 }
 
@@ -582,7 +583,7 @@ mod startup_tests {
     }
 
     #[test]
-    fn only_an_incoming_offer_wakes_the_display_viewer() {
+    fn only_an_incoming_offer_starts_a_viewer() {
         let mut session = incoming_display();
         assert!(viewer_offer(&session));
         for state in [WindowState::Ready, WindowState::Closed, WindowState::Failed] {
@@ -597,74 +598,56 @@ mod startup_tests {
         assert!(!viewer_offer(&session));
         session.offer_sdp = Some("invalid".into());
         assert!(!viewer_offer(&session));
-        // The interface ends a minute after its last window, so a single
-        // window has to wake it as well.
-        let window = WindowSession {
+    }
+
+    #[test]
+    fn an_extended_display_and_the_windows_of_one_connection_start_one_process_each() {
+        let mut started = Vec::new();
+        let mut starts = |sessions: &[&WindowSession], opens: bool| {
+            let sessions: Vec<_> = sessions.iter().copied().cloned().collect();
+            let mut keys = Vec::new();
+            wake(&mut started, &sessions, |session| {
+                keys.push(session.viewer_key().to_owned());
+                if opens {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("open"))
+                }
+            });
+            keys
+        };
+        let display = incoming_display();
+        assert_eq!(starts(&[&display], false), [display.id.as_str()]);
+        assert_eq!(
+            starts(&[&display], true),
+            [display.id.as_str()],
+            "a failed start is tried again"
+        );
+        assert!(starts(&[&display], true).is_empty(), "one process shows a session");
+        let next = WindowSession {
+            id: "b".repeat(32),
+            ..incoming_display()
+        };
+        assert_eq!(starts(&[&next], true), [next.id.as_str()]);
+
+        let window = |connection: &str, slot| WindowSession {
+            id: format!("af{}000001a{slot}", connection.repeat(22)),
             display: false,
             ..incoming_display()
         };
-        assert!(viewer_offer(&window));
-    }
-
-    #[test]
-    fn an_extended_display_starts_one_process_and_a_single_window_the_interface() {
-        let mut started = Vec::new();
-        let mut event = |session: &WindowSession, opens: bool| {
-            let (mut processes, mut interface) = (0, 0);
-            wake(
-                &mut started,
-                vec![session.clone()],
-                |_| {
-                    processes += 1;
-                    if opens {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::other("open"))
-                    }
-                },
-                |_| {
-                    interface += 1;
-                    Ok(())
-                },
-            );
-            (processes, interface)
+        let first = window("1", 0);
+        assert_eq!(starts(&[&first], true), [&first.id[..24]]);
+        let sibling = WindowSession {
+            state: WindowState::Ready,
+            offer_sdp: None,
+            ..window("1", 1)
         };
-        let display = incoming_display();
-        assert_eq!(event(&display, false), (1, 0));
-        assert_eq!(event(&display, true), (1, 0), "a failed start is tried again");
-        assert_eq!(event(&display, true), (0, 0), "one process shows a session");
-        let next = WindowSession {
-            id: "b".repeat(32),
-            ..display.clone()
-        };
-        assert_eq!(event(&next, true), (1, 0));
-        let window = WindowSession {
-            display: false,
-            ..display
-        };
-        assert_eq!(event(&window, true), (0, 1));
-    }
-
-    #[test]
-    fn waking_the_viewer_does_not_foreground_main_or_replay_an_old_offer() {
-        let offer = ApiEvent::WindowShare {
-            session: incoming_display(),
-        };
-        assert!(!opens_window(&offer));
-        let mut ui = UiDelivery::default();
-        assert!(!ui.request(offer.clone(), false));
-        assert!(ui.pending.is_none());
-        assert!(!ui.request(ApiEvent::ShowWindow, false));
-        assert!(!ui.request(offer.clone(), true));
-        assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
-        assert!(ui.ready().is_none());
-        #[cfg(target_os = "macos")]
-        {
-            assert!(!ui.should_launch(&offer, true));
-            assert!(ui.should_launch(&offer, false));
-            ui.starting = Some(std::time::Instant::now());
-            assert!(!ui.should_launch(&offer, false));
-        }
+        assert!(starts(&[&first, &sibling], true).is_empty());
+        // The process goes on while one of its windows is there.
+        assert!(starts(&[&sibling], true).is_empty());
+        assert!(starts(&[&first, &sibling], true).is_empty());
+        let other = window("2", 0);
+        assert_eq!(starts(&[&sibling, &other], true), [&other.id[..24]]);
     }
 
     #[test]
@@ -697,6 +680,12 @@ mod startup_tests {
         assert!(ui.pending.is_none());
         assert!(!ui.request(ApiEvent::ShowWindow, false));
         assert!(matches!(ui.ready(), Some(ApiEvent::ShowWindow)));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(ui.should_launch(&ApiEvent::TogglePanel(anchor), false));
+            ui.starting = Some(std::time::Instant::now());
+            assert!(!ui.should_launch(&ApiEvent::TogglePanel(anchor), false));
+        }
     }
 
     #[test]
@@ -772,6 +761,9 @@ mod startup_tests {
     #[test]
     fn only_local_emergency_and_explicit_request_open_the_window() {
         assert!(opens_window(&ApiEvent::ShowWindow));
+        assert!(!opens_window(&ApiEvent::WindowShare {
+            session: incoming_display(),
+        }));
         for local in [false, true] {
             assert_eq!(
                 opens_window(&ApiEvent::EmergencyStop(crate::api::EmergencyStop {

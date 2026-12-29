@@ -66,8 +66,8 @@ def main():
     native = once(native, received, received + """
         crate::trial::highreso::observe(&shared.label, current.0, seconds, received, &stats, p95, gaps);""")
     shell = (ui / "shell.rs").read_text(encoding="utf-8")
-    shell = once(shell, "crate::viewer::creation_failed(&handle, &label);",
-                 'crate::trial::failure("create_webview",error); crate::viewer::creation_failed(&handle, &label);')
+    shell = once(shell, "crate::viewer::remove(&handle, &label);",
+                 'crate::trial::failure("create_webview",error); crate::viewer::remove(&handle, &label);')
     shell = once(shell, 'fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {',
                  'fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> { crate::trial::mark("create_viewer");')
     attach = ') -> Result<Attached, ApiError> {'

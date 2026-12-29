@@ -181,7 +181,8 @@ pub(crate) fn reveal_application(app: &AppHandle, window: &WebviewWindow) -> boo
             .any(|s| s.ns_window().ok() == Some(Retained::as_ptr(&key).cast_mut().cast()))
     {
         native.orderWindow_relativeTo(NSWindowOrderingMode::Below, key.windowNumber());
-    } else if application.isActive() || application.isHidden() {
+    } else if application.isActive() || application.isHidden() || oink_agent::backend::viewer_app::one_is_active() {
+        // That may be the viewer of another process. This stays below its window.
         native.orderFront(None);
     } else {
         // A receiver often runs in the background. Put the incoming picture
@@ -231,9 +232,10 @@ pub(crate) fn minimize(app: &AppHandle, window: &WebviewWindow) {
 
 /// The process of an extended display is hidden. Command+Tab brings it back,
 /// but not a minimized window, and macOS may open such a window by itself when
-/// it activates the application after another one has quit.
+/// it activates the application after another one has quit. An application can
+/// have several windows here, and the others stay.
 fn put_away(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
-    if super::own_process(app) {
+    if super::display_process(app) {
         app.hide()
     } else {
         window.minimize()
@@ -255,23 +257,13 @@ pub(super) fn stay_windowed(app: &AppHandle, label: &str) {
     }
 }
 
-/// Takes a viewer that left full screen out of the Dock again. Its own tile
-/// does the same, but there is none when macOS minimizes windows into the
-/// application's icon. The icon of an extended display is for its window alone.
-pub(crate) fn bring_back(app: &AppHandle) -> bool {
-    let away: Vec<_> = app
-        .state::<Viewers>()
-        .entries
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, entry)| entry.away.is_some() || entry.session.display)
-        .map(|(label, _)| label.clone())
-        .collect();
-    away.iter()
-        .filter_map(|label| app.get_webview_window(label))
-        .find(|window| window.is_minimized().unwrap_or(false))
-        .is_some_and(|window| window.unminimize().is_ok())
+/// Takes a viewer out of the Dock again. Its own tile does the same, but there
+/// is none when macOS minimizes windows into the application's icon.
+pub(crate) fn bring_back(app: &AppHandle) {
+    let mut windows = app.webview_windows().into_values();
+    if let Some(window) = windows.find(|window| window.is_minimized().unwrap_or(false)) {
+        let _ = window.unminimize();
+    }
 }
 
 fn tell_page(app: &AppHandle, label: &str, fullscreen: bool) {
@@ -281,7 +273,7 @@ fn tell_page(app: &AppHandle, label: &str, fullscreen: bool) {
 pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let center = NSNotificationCenter::defaultCenter();
     // The end of what `put_away` does.
-    let back = if super::own_process(app) {
+    let back = if super::display_process(app) {
         "NSApplicationDidUnhideNotification"
     } else {
         "NSWindowDidDeminiaturizeNotification"

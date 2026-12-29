@@ -1,23 +1,24 @@
-//! The process that shows one extended display on a Mac, beside the interface.
+//! The process that shows what comes from another computer on a Mac, beside the
+//! interface: one extended display, or the single windows of one connection.
 //! The Dock and Command+Tab know processes and not windows, so only this gives
-//! the screen of the other computer an icon of its own. The backend starts it
-//! from a copy of this program, see `oink_agent::backend::viewer_app`.
+//! that screen or application an icon of its own. The backend starts it from a
+//! copy of this program, see `oink_agent::backend::viewer_app`.
 use std::sync::Arc;
 
 use oink_agent::api::{AgentApi, ApiEvent, UiPreferences};
 use oink_foundation::window_share::{WindowSession, WindowState};
 use tauri::{AppHandle, Manager};
 
-/// The session to show. The interface is started without one.
-pub(crate) fn session() -> Option<String> {
+/// The `WindowSession::viewer_key` to show. The interface is started without one.
+pub(crate) fn shown() -> Option<String> {
     std::env::args().find_map(|arg| {
         arg.strip_prefix(oink_agent::backend::VIEWER_ARGUMENT)
             .map(str::to_owned)
     })
 }
 
-/// An entry that the person kept in the Dock starts the copy without a session.
-/// There is no screen to show then, so it opens Meldow.
+/// An entry that the person kept in the Dock starts the copy without a key.
+/// There is nothing to show then, so it opens Meldow.
 pub(crate) fn opens_meldow_instead() -> bool {
     if !std::env::current_exe().is_ok_and(|program| oink_agent::backend::viewer_app::is_copy(&program)) {
         return false;
@@ -36,10 +37,10 @@ pub(crate) fn opens_meldow_instead() -> bool {
 }
 
 /// Everything else that `app::run` sets up belongs to the interface.
-pub(crate) fn setup(app: &AppHandle, id: String) -> tauri::Result<()> {
+pub(crate) fn setup(app: &AppHandle, key: String) -> tauri::Result<()> {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         // At the next login macOS starts again what was open, but without the
-        // session. That would open Meldow's window.
+        // key. That would open Meldow's window.
         objc2_app_kit::NSApplication::sharedApplication(mtm).disableRelaunchOnLogin();
     }
     crate::native_menu::install(app, oink_agent::config::UiLanguage::Auto)?;
@@ -47,19 +48,19 @@ pub(crate) fn setup(app: &AppHandle, id: String) -> tauri::Result<()> {
         crate::native_menu::window_command(app, event.id().as_ref());
         match event.id().as_ref() {
             "shell-main" => open_meldow(app),
-            "shell-stop-display" => app.exit(0),
+            "shell-end-viewer" => app.exit(0),
             _ => {}
         }
     });
     crate::app_icon::initialize(app);
     let remote = app.state::<crate::app::Backend>().remote.clone();
     let remote = remote.expect("run() connects before the event loop");
-    let (events, shown) = (app.clone(), id.clone());
+    let (events, shown) = (app.clone(), key.clone());
     remote.subscribe(Arc::new(move |event: &ApiEvent| match event {
-        ApiEvent::WindowShare { session } if session.id == shown => {
+        ApiEvent::WindowShare { session } if session.viewer_key() == shown => {
             crate::viewer::update(&events, session);
             if over(session) {
-                end_without_window(&events);
+                leave(&events);
             }
         }
         ApiEvent::UiPreferences(preferences) => apply(&events, preferences),
@@ -77,11 +78,13 @@ pub(crate) fn setup(app: &AppHandle, id: String) -> tauri::Result<()> {
                     apply(&app, &preferences);
                 }
                 let sessions = remote.window_share_sessions().unwrap_or_default();
-                if let Some(session) = open_session(&sessions, &id) {
-                    crate::viewer::update(&app, session);
-                } else {
-                    tracing::info!("the extended display is over already");
+                let open = open_sessions(&sessions, &key);
+                if open.is_empty() {
+                    tracing::info!("what this process shows is over already");
                     app.exit(0);
+                }
+                for session in open {
+                    crate::viewer::update(&app, session);
                 }
             },
             |end| {
@@ -97,18 +100,21 @@ fn over(session: &WindowSession) -> bool {
     matches!(session.state, WindowState::Closed | WindowState::Failed)
 }
 
-fn open_session<'a>(sessions: &'a [WindowSession], id: &str) -> Option<&'a WindowSession> {
-    sessions.iter().find(|session| session.id == id && !over(session))
+fn open_sessions<'a>(sessions: &'a [WindowSession], key: &str) -> Vec<&'a WindowSession> {
+    let open = |session: &&WindowSession| session.viewer_key() == key && !over(session);
+    sessions.iter().filter(open).collect()
 }
 
-/// A window stays and says that its display has ended. When there is none in
-/// sight, because it was not ready yet or was put away, its icon goes at once.
-fn end_without_window(app: &AppHandle) {
+/// Ends the process when nothing goes on here. A window stays and says that its
+/// session has ended. When there is none in sight, because it was not ready yet
+/// or was put away, the icon goes at once.
+pub(crate) fn leave(app: &AppHandle) {
     crate::app::on_main(app, |app| {
         let hidden = objc2::MainThreadMarker::new()
             .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isHidden());
         let mut windows = app.webview_windows().into_values();
-        if hidden || !windows.any(|window| window.is_visible().unwrap_or(false)) {
+        let in_sight = !hidden && windows.any(|window| window.is_visible().unwrap_or(false));
+        if !in_sight && !crate::viewer::busy(app) {
             app.exit(0);
         }
     });
@@ -135,15 +141,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_or_finished_session_leaves_nothing_to_show() {
-        let id = "a".repeat(32);
-        let mut sessions = [crate::viewer::tests::application(id.clone())];
-        assert!(open_session(&sessions, &id).is_some());
-        assert!(open_session(&sessions, &"b".repeat(32)).is_none());
-        for state in [WindowState::Closed, WindowState::Failed] {
-            sessions[0].state = state;
-            assert!(open_session(&sessions, &id).is_none());
-        }
-        assert!(open_session(&[], &id).is_none());
+    fn missing_or_finished_sessions_leave_nothing_to_show() {
+        let group = format!("af{}", "1".repeat(22));
+        let window = |slot| crate::viewer::tests::application(format!("{group}000001a{slot}"));
+        let mut sessions = [window(0), window(1)];
+        assert_eq!(open_sessions(&sessions, &group).len(), 2);
+        assert!(open_sessions(&sessions, &"b".repeat(32)).is_empty());
+        sessions[0].state = WindowState::Closed;
+        assert_eq!(open_sessions(&sessions, &group), [&sessions[1]]);
+        sessions[1].state = WindowState::Failed;
+        assert!(open_sessions(&sessions, &group).is_empty());
     }
 }

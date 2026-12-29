@@ -248,9 +248,9 @@ async fn open_diagnostics_folder(window: tauri::WebviewWindow, state: State<'_, 
 
 pub fn run() {
     oink_agent::logs::init_ui();
-    // On a Mac a second process beside the interface shows an extended display.
+    // On a Mac processes beside the interface show what comes from another computer.
     #[cfg(target_os = "macos")]
-    let viewer = crate::viewer_process::session();
+    let viewer = crate::viewer_process::shown();
     #[cfg(windows)]
     let viewer: Option<String> = None;
     tracing::info!(
@@ -383,8 +383,8 @@ pub fn run() {
         })
         .setup(|app| {
             #[cfg(target_os = "macos")]
-            if let Some(session) = viewer {
-                crate::viewer_process::setup(app.handle(), session)?;
+            if let Some(key) = viewer {
+                crate::viewer_process::setup(app.handle(), key)?;
                 return Ok(());
             }
             app.manage(crate::sponsor::SponsorList::start());
@@ -600,10 +600,12 @@ pub fn run() {
         if let tauri::RunEvent::Reopen {
             has_visible_windows, ..
         } = event
-            && (has_visible_windows || !crate::viewer::macos::bring_back(handle))
-            && !crate::viewer::own_process(handle)
         {
-            show_main(handle);
+            if !crate::viewer::own_process(handle) {
+                show_main(handle);
+            } else if !has_visible_windows {
+                crate::viewer::macos::bring_back(handle);
+            }
         }
         let _ = (handle, event);
     });

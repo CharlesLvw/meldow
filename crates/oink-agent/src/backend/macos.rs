@@ -91,8 +91,8 @@ fn bundle_identifier(app: &std::path::Path) -> std::io::Result<Retained<NSString
         .ok_or_else(|| std::io::Error::other("UI helper bundle identifier unavailable"))
 }
 
-/// The running application of exactly this bundle. The copies for extended
-/// displays have the identifier of the interface program as well.
+/// The running application of exactly this bundle. Its copies, see `viewer_app`,
+/// have the identifier of the interface program as well.
 pub(super) fn running_application(app: &std::path::Path) -> Option<Retained<NSRunningApplication>> {
     // One bundle can have several paths, and AppKit may spell a name differently.
     let identity = |path: &std::path::Path| std::fs::metadata(path).ok().map(|file| (file.dev(), file.ino()));

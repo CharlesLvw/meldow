@@ -21,6 +21,7 @@ struct MenuLabels {
     minimize: String,
     close_window: String,
     stop_display: String,
+    send_back: String,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -67,17 +68,16 @@ pub fn install(app: &AppHandle, language: UiLanguage) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "shell-main", &labels.open, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "shell-quit", &labels.quit, true, Some("CmdOrCtrl+Q"))?;
     let separator = PredefinedMenuItem::separator(app)?;
-    // The process of an extended display ends that display when it quits, not Meldow.
-    let display = crate::viewer::own_process(app);
-    let product = if display {
-        let stop = MenuItem::with_id(
-            app,
-            "shell-stop-display",
-            &labels.stop_display,
-            true,
-            Some("CmdOrCtrl+Q"),
-        )?;
-        Submenu::with_items(app, "Meldow", true, &[&open, &separator, &stop])?
+    // A process beside the interface ends what it shows when it quits, not Meldow.
+    let viewer = crate::viewer::own_process(app);
+    let product = if viewer {
+        let label = if crate::viewer::display_process(app) {
+            &labels.stop_display
+        } else {
+            &labels.send_back
+        };
+        let end = MenuItem::with_id(app, "shell-end-viewer", label, true, Some("CmdOrCtrl+Q"))?;
+        Submenu::with_items(app, "Meldow", true, &[&open, &separator, &end])?
     } else {
         Submenu::with_items(app, "Meldow", true, &[&about, &open, &separator, &quit])?
     };
@@ -113,7 +113,7 @@ pub fn install(app: &AppHandle, language: UiLanguage) -> tauri::Result<()> {
             )?,
         ],
     )?;
-    let menu = if display {
+    let menu = if viewer {
         Menu::with_items(app, &[&product, &window])?
     } else {
         Menu::with_items(app, &[&product, &edit, &window])?
@@ -173,6 +173,7 @@ mod tests {
                 &labels.minimize,
                 &labels.close_window,
                 &labels.stop_display,
+                &labels.send_back,
                 &labels.paste,
                 &labels.select_all,
             ] {

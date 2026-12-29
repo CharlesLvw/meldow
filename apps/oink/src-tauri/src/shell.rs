@@ -78,7 +78,7 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
             let result = result.map_err(|error| error.to_string());
             if let Err(error) = &result {
                 tracing::error!(view = label, %error, "could not open product window");
-                crate::viewer::creation_failed(&handle, &label);
+                crate::viewer::remove(&handle, &label);
             }
             if let Some(reply) = reply {
                 let _ = reply.send(result);
@@ -476,8 +476,8 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     let Some(session) = crate::viewer::preparing(app, label, generation) else {
         return Ok(());
     };
-    // The backend starts the process of an extended display in the background
-    // unless the person asked for that display on this computer.
+    // The backend starts a process for a viewer in the background unless the
+    // person asked for that display on this computer, or dragged the window here.
     let own_process = crate::viewer::own_process(app);
     let activation = if own_process && !std::env::args().any(|arg| arg == "--background") {
         Activation::User
@@ -751,6 +751,8 @@ fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
     }
     #[cfg(target_os = "macos")]
     if crate::viewer::macos::reveal_application(_app, window) {
+        // For the same reason as below.
+        crate::app_icon::dock(_app, true);
         return Ok(());
     }
     #[cfg(not(windows))]
@@ -838,10 +840,11 @@ pub(crate) fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 pub fn sync_activation(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
-        let normal = app
-            .webview_windows()
-            .keys()
-            .any(|label| View::from_label(label).is_some_and(View::normal) || crate::viewer::registered(app, label));
+        // A viewer also counts while its window is still being made.
+        let normal = crate::viewer::busy(app)
+            || app.webview_windows().keys().any(|label| {
+                View::from_label(label).is_some_and(View::normal) || crate::viewer::registered(app, label)
+            });
         let policy = if normal {
             tauri::ActivationPolicy::Regular
         } else {

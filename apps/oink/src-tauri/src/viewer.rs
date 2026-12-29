@@ -6,8 +6,8 @@ pub(crate) mod macos;
 use crate::native_viewer::{self, NativeViewer, Subscription, WindowGroup};
 use oink_agent::api::{AgentApi, ApiError, PermissionKind};
 use oink_foundation::window_share::{
-    ViewerSize, WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface, independent_group,
-    independent_slot,
+    MAX_INDEPENDENT_WINDOWS, ViewerSize, WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface,
+    independent_group, independent_slot,
 };
 use oink_video::receiver::LocalNetworkBlocked;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,11 +23,14 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
 #[derive(Default)]
 pub(crate) struct Viewers {
-    /// The session of an extended display that this process shows, see `viewer_process`.
+    /// The `WindowSession::viewer_key` that a process beside the interface shows,
+    /// see `viewer_process`.
     only: Option<String>,
     next: AtomicU64,
     entries: Mutex<HashMap<String, Entry>>,
     retired: Mutex<VecDeque<(oink_foundation::DeviceId, String)>>,
+    /// Stop requests on their way to the backend. Such a process ends after them.
+    stopping: AtomicUsize,
 }
 impl Viewers {
     pub(crate) fn new(only: Option<String>) -> Self {
@@ -204,16 +207,25 @@ pub(crate) fn registered(app: &AppHandle, label: &str) -> bool {
     app.state::<Viewers>().entries.lock().unwrap().contains_key(label)
 }
 
-/// Whether this process shows an extended display, and is not the interface.
+/// Whether this process shows what comes from another computer, and is not the interface.
 pub(crate) fn own_process(app: &AppHandle) -> bool {
     app.state::<Viewers>().only.is_some()
 }
 
-/// Such a process ends with its window, after the backend has heard of it.
-fn leave(app: &AppHandle) {
-    if own_process(app) {
-        app.exit(0);
-    }
+/// Whether that is an extended display, and not the windows of an application.
+#[cfg(target_os = "macos")]
+pub(crate) fn display_process(app: &AppHandle) -> bool {
+    let only = &app.state::<Viewers>().only;
+    only.as_deref()
+        .is_some_and(oink_foundation::window_share::valid_session_id)
+}
+
+/// Whether a session goes on here, or the backend still has to hear of its end.
+#[cfg(target_os = "macos")]
+pub(crate) fn busy(app: &AppHandle) -> bool {
+    let registry = app.state::<Viewers>();
+    let entries = registry.entries.lock().unwrap();
+    registry.stopping.load(Ordering::Relaxed) > 0 || entries.values().any(Entry::live)
 }
 
 /// The id of the taskbar button. The windows of one application share it.
@@ -295,32 +307,56 @@ pub(crate) fn preparing(app: &AppHandle, label: &str, generation: u32) -> Option
     Some(entry.session.clone())
 }
 
-pub(crate) fn creation_failed(app: &AppHandle, label: &str) {
-    let entry = app.state::<Viewers>().entries.lock().unwrap().remove(label);
-    if let Some(mut entry) = entry {
-        if let Some(native) = entry.native.take() {
-            native.close();
-        }
-        if let Ok(api) = api(app) {
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = api.window_share_stop(entry.session.id);
-                leave(&app);
-            });
-        }
+/// The window is gone, or could not be made. The backend hears of it.
+pub(crate) fn remove(app: &AppHandle, label: &str) {
+    let registry = app.state::<Viewers>();
+    let mut entries = registry.entries.lock().unwrap();
+    let Some(mut entry) = entries.remove(label) else {
+        return;
+    };
+    registry.stopping.fetch_add(1, Ordering::Relaxed);
+    drop(entries);
+    if let Some(native) = entry.native.take() {
+        native.close();
     }
+    // A queued Ready/Geometry event must not reopen a window the user
+    // already closed while its backend stop is still in flight.
+    let mut retired = registry.retired.lock().unwrap();
+    retired.push_back((entry.session.peer, entry.session.id.clone()));
+    if retired.len() > 128 {
+        retired.pop_front();
+    }
+    drop(retired);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _serial = entry.sending.lock().unwrap();
+        if let Ok(api) = api(&app) {
+            let _ = api.window_share_stop(entry.session.id);
+        }
+        app.state::<Viewers>().stopping.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        crate::viewer_process::leave(&app);
+    });
+}
+
+/// Where the first window goes. The processes of a Mac do not know each other's
+/// windows, so the random id of the connection keeps them apart.
+fn first_position(session: &WindowSession) -> usize {
+    if cfg!(windows) {
+        return 0;
+    }
+    let digit = session.viewer_key().chars().last();
+    digit.and_then(|digit| digit.to_digit(16)).unwrap_or_default() as usize
 }
 
 /// Reserve a place even while a new viewer's WebView is still loading.
 /// Existing windows never move when another one closes.
-fn vacant_position(used: impl Iterator<Item = usize>) -> usize {
-    let mut taken = [false; oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS];
-    for position in used {
-        if let Some(entry) = taken.get_mut(position) {
-            *entry = true;
-        }
-    }
-    taken.iter().position(|&used| !used).unwrap_or_default()
+fn vacant_position(first: usize, used: impl Iterator<Item = usize>) -> usize {
+    let used: Vec<_> = used.collect();
+    (first..first + MAX_INDEPENDENT_WINDOWS)
+        .map(|position| position % MAX_INDEPENDENT_WINDOWS)
+        .find(|position| !used.contains(position))
+        .unwrap_or_default()
 }
 
 pub(crate) fn placement_index(app: &AppHandle, label: &str) -> Option<usize> {
@@ -343,12 +379,13 @@ fn awaiting_offer(session: &WindowSession) -> bool {
     session.state == WindowState::Connecting && session.offer_sdp.is_none() && group_id(session).is_none()
 }
 
-/// On a Mac each extended display has a process of its own, and with it an icon
-/// in the Dock. The interface shows everything else.
+/// On a Mac the interface shows none of this. An extended display has a process
+/// of its own, and so do the windows of an application, each with an icon in the
+/// Dock.
 fn shown_here(only: Option<&str>, session: &WindowSession) -> bool {
     match only {
-        Some(id) => session.id == id,
-        None => !(cfg!(target_os = "macos") && session.display),
+        Some(key) => session.viewer_key() == key,
+        None => cfg!(windows),
     }
 }
 
@@ -410,9 +447,10 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     .find_map(|other| other.group.clone())
                     .unwrap_or_default()
             });
-            let placement = group
-                .as_ref()
-                .map(|_| vacant_position(entries.values().filter(|e| !e.closing).filter_map(|e| e.placement)));
+            let placement = group.as_ref().map(|_| {
+                let used = entries.values().filter(|e| !e.closing).filter_map(|e| e.placement);
+                vacant_position(first_position(value), used)
+            });
             entries.insert(
                 label.clone(),
                 Entry {
@@ -1646,29 +1684,7 @@ pub(crate) fn window_event(app: &AppHandle, label: &str, event: &tauri::WindowEv
         return;
     }
     if matches!(event, tauri::WindowEvent::Destroyed) {
-        let mut entry = app.state::<Viewers>().entries.lock().unwrap().remove(label);
-        if let Some(native) = entry.as_mut().and_then(|entry| entry.native.take()) {
-            native.close();
-        }
-        if let Some(entry) = entry
-            && let Ok(api) = api(app)
-        {
-            // A queued Ready/Geometry event must not reopen a window the user
-            // already closed while its backend stop is still in flight.
-            let registry = app.state::<Viewers>();
-            let mut retired = registry.retired.lock().unwrap();
-            retired.push_back((entry.session.peer, entry.session.id.clone()));
-            if retired.len() > 128 {
-                retired.pop_front();
-            }
-            drop(retired);
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let _serial = entry.sending.lock().unwrap();
-                let _ = api.window_share_stop(entry.session.id);
-                leave(&app);
-            });
-        }
+        remove(app, label);
         return;
     }
     if matches!(event, tauri::WindowEvent::CloseRequested { .. })
@@ -1829,22 +1845,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_extended_display_on_a_mac_is_shown_by_the_process_started_for_it() {
-        let window = application("a".repeat(32));
+    fn a_viewer_on_a_mac_is_shown_by_the_process_started_for_it() {
+        let window = |connection: &str, slot| application(format!("af{}000001a{slot}", connection.repeat(22)));
+        let (first, sibling, other) = (window("1", 0), window("1", 3), window("2", 0));
+        // The random id of a display can look like that of a window.
         let display = WindowSession {
-            id: "b".repeat(32),
             display: true,
-            ..window.clone()
+            ..first.clone()
         };
-        let next = WindowSession {
-            id: "c".repeat(32),
-            ..display.clone()
-        };
-        assert!(shown_here(None, &window));
-        assert_eq!(shown_here(None, &display), cfg!(windows));
-        let only = Some(display.id.as_str());
-        assert!(shown_here(only, &display));
-        assert!(!shown_here(only, &window) && !shown_here(only, &next));
+        for session in [&first, &display] {
+            assert_eq!(shown_here(None, session), cfg!(windows));
+        }
+        let shown = |only: &WindowSession, session| shown_here(Some(only.viewer_key()), session);
+        assert!(shown(&first, &first) && shown(&first, &sibling));
+        assert!(!shown(&first, &other) && !shown(&first, &display));
+        assert!(shown(&display, &display));
+        assert!(!shown(&display, &first) && !shown(&display, &sibling));
     }
 
     #[test]
@@ -1866,9 +1882,12 @@ pub(crate) mod tests {
 
     #[test]
     fn viewer_placement_is_not_repeated_per_connection_and_reuses_holes() {
-        assert_eq!(vacant_position([].into_iter()), 0);
-        assert_eq!(vacant_position([2, 0, 3, 1].into_iter()), 4);
-        assert_eq!(vacant_position([4, 2, 3, 0].into_iter()), 1);
+        assert_eq!(vacant_position(0, [].into_iter()), 0);
+        assert_eq!(vacant_position(0, [2, 0, 3, 1].into_iter()), 4);
+        assert_eq!(vacant_position(0, [4, 2, 3, 0].into_iter()), 1);
+        assert_eq!(vacant_position(14, [15, 14].into_iter()), 0);
+        let window = application(format!("af{}f000001a0", "0".repeat(21)));
+        assert_eq!(first_position(&window), if cfg!(windows) { 0 } else { 15 });
     }
 
     #[test]
