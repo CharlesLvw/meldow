@@ -5,7 +5,8 @@ use oink_foundation::Rect;
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GUI_INMOVESIZE, GUITHREADINFO, GetClipCursor, GetGUIThreadInfo, GetSystemMetrics, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 fn owner() -> &'static Mutex<Ownership> {
@@ -39,7 +40,17 @@ pub(super) fn application() -> windows::core::Result<Option<Rect>> {
             f64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN)),
         )
     };
-    Ok(owner.application(rect(clip), desktop))
+    Ok(owner.application(rect(clip), desktop).filter(|_| !window_moves()))
+}
+/// While someone moves or resizes the window in front, Windows itself keeps the pointer off the
+/// taskbar. No application asks for that, and the window may be on its way to another computer.
+fn window_moves() -> bool {
+    let mut front = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the system fills in the initialized buffer.
+    unsafe { GetGUIThreadInfo(0, &mut front) }.is_ok() && front.flags.contains(GUI_INMOVESIZE)
 }
 /// A remote-game source lease hides our cursor, not the application's retained
 /// confinement. Keep the underlying clip so another owner's game mode cannot
