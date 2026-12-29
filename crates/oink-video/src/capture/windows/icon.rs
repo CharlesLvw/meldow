@@ -248,7 +248,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let (width, height, pixels) = read.unwrap();
         assert_eq!((width, height), (64, 64));
-        for pixel in pixels.chunks_exact(4) {
+        for pixel in pixels.as_chunks::<4>().0 {
             let alike = pixel.iter().zip(COLOUR).all(|(a, b)| a.abs_diff(b) <= 2);
             assert!(alike, "{pixel:?}");
         }
@@ -268,7 +268,7 @@ mod tests {
             Err(error) => return note(&format!("SKIP: {NAME}: {error}")),
         };
         // A colour brighter than its alpha would mean that the alpha is straight.
-        for pixel in pixels.chunks_exact(4) {
+        for pixel in pixels.as_chunks::<4>().0 {
             assert!(pixel[..3].iter().all(|colour| *colour <= pixel[3]), "{pixel:?}");
         }
         note(&format!("RAN: {NAME}: {width} x {height}"));
