@@ -53,18 +53,31 @@ pub fn identity(pid: u32) -> Option<(Vec<u8>, u32)> {
     }
 }
 
-/// The process and thread of a visible application window that takes input.
-pub fn application(hwnd: HWND) -> Option<(u32, u32)> {
+/// Whether the window takes input. Its own modal dialog disables it.
+pub fn enabled(hwnd: HWND) -> bool {
     // SAFETY: a read-only query.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    if style & WS_DISABLED.0 != 0 {
-        return None;
-    }
-    application_even_disabled(hwnd)
+    style & WS_DISABLED.0 == 0
 }
 
-/// As [`application`], but also a window that its own modal dialog disables.
-pub fn application_even_disabled(hwnd: HWND) -> Option<(u32, u32)> {
+/// As [`switchable`], but only a window that takes input and has a title bar or
+/// asks for a taskbar button. The return of windows leaves the rest to Windows.
+pub fn application(hwnd: HWND) -> Option<(u32, u32)> {
+    // SAFETY: read-only queries.
+    let (style, ex) = unsafe {
+        (
+            GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+        )
+    };
+    let ordinary = style & WS_CAPTION.0 == WS_CAPTION.0 || ex & WS_EX_APPWINDOW.0 != 0;
+    switchable(hwnd).filter(|_| ordinary && enabled(hwnd))
+}
+
+/// The process and thread of a window that Alt+Tab shows. That does not ask for
+/// a title bar, many programs draw their own. The window's own modal dialog may
+/// disable it.
+pub fn switchable(hwnd: HWND) -> Option<(u32, u32)> {
     // SAFETY: read-only queries. No request for title text or application messages.
     unsafe {
         let mut pid = 0;
@@ -78,7 +91,6 @@ pub fn application_even_disabled(hwnd: HWND) -> Option<(u32, u32)> {
             || hwnd == GetDesktopWindow()
             || style & WS_CHILD.0 != 0
             || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
-            || (style & WS_CAPTION.0 != WS_CAPTION.0 && ex & WS_EX_APPWINDOW.0 == 0)
             || GetWindow(hwnd, GW_OWNER).is_ok()
         {
             return None;

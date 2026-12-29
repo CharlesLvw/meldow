@@ -10,7 +10,7 @@ use super::duplication::Dpi;
 use crate::capture::geometry_at_scale;
 use anyhow::{Context, Result, bail};
 use oink_foundation::window_share::{WindowGeometry, WindowInfo, WindowRect};
-use oink_vdisplay::window::{application, application_even_disabled, cloaked, identity, top_level};
+use oink_vdisplay::window::{cloaked, enabled, identity, switchable, top_level};
 use std::{
     collections::BTreeMap,
     ffi::{OsString, c_void},
@@ -294,6 +294,12 @@ fn describe(hwnd: HWND, pid: u32, app_name: String) -> Option<WindowInfo> {
     info.valid().then_some(info)
 }
 
+/// The process of a window for the list. A window that its own dialog disables
+/// has to wait for that.
+fn selectable(hwnd: HWND) -> Option<u32> {
+    switchable(hwnd).filter(|_| enabled(hwnd)).map(|(pid, _)| pid)
+}
+
 /// The windows a person finds in Alt+Tab, front to back. Without Meldow's own
 /// and those of a program with more rights, which this one cannot control.
 pub fn windows() -> Result<Vec<WindowInfo>> {
@@ -302,7 +308,7 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
     let me = unsafe { GetCurrentProcessId() };
     let (user, band) = identity(me).context("cannot verify local token")?;
     let windows = top_level()?.into_iter().filter_map(|hwnd| {
-        let (pid, _) = application(hwnd)?;
+        let pid = selectable(hwnd)?;
         let (owner, level) = identity(pid)?;
         let program = program(pid)?;
         if owner != user || level > band || ours(&program) {
@@ -363,7 +369,7 @@ fn application_at(point: POINT) -> Option<(HWND, u32)> {
     };
     candidates
         .into_iter()
-        .find_map(|hwnd| application_even_disabled(hwnd).map(|(pid, _)| (hwnd, pid)))
+        .find_map(|hwnd| switchable(hwnd).map(|(pid, _)| (hwnd, pid)))
 }
 
 /// Topmost application window at this point. Never look through an overlay.
@@ -584,6 +590,7 @@ pub fn restore_window(window: &WindowInfo, frame: WindowRect) -> bool {
 mod tests {
     use super::super::test_window::{TITLE, TestWindow, desktop, note, show};
     use super::*;
+    use oink_vdisplay::window::application;
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, SW_SHOWMINNOACTIVE, WINDOW_EX_STYLE, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
@@ -656,11 +663,31 @@ mod tests {
         );
         let menu = show(popup, WS_POPUP, (120, 110, 60, 40), Some(window));
         let found = application_at(POINT { x: 150, y: 130 });
-        let listed = application(window);
+        let listed = selectable(window);
         // SAFETY: the windows of this thread. The menu goes with its owner.
         let _ = unsafe { DestroyWindow(window) };
         assert_eq!(found, Some((window, std::process::id())), "menu {menu:?}");
         assert_eq!(listed, None);
+        note(&format!("RAN: {NAME}"));
+    }
+
+    #[test]
+    fn a_window_without_a_title_bar_is_offered_and_found_under_the_pointer() {
+        const NAME: &str = "a window without a title bar";
+        if !desktop(NAME) {
+            return;
+        }
+        let _dpi = Dpi::enter().unwrap();
+        let window = show(WS_EX_TOPMOST, WS_POPUP, (560, 70, 120, 90), None);
+        let found = application_at(POINT { x: 620, y: 115 });
+        let listed = selectable(window);
+        let returned = application(window);
+        // SAFETY: the window of this thread.
+        let _ = unsafe { DestroyWindow(window) };
+        let me = std::process::id();
+        assert_eq!((found, listed), (Some((window, me)), Some(me)));
+        // It is left to Windows when the extended display goes, as before.
+        assert_eq!(returned, None);
         note(&format!("RAN: {NAME}"));
     }
 }
