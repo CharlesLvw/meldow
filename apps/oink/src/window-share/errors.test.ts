@@ -32,6 +32,18 @@ it.each(['en', 'zh-Hans'] as const)('translates source errors without assuming t
   setLanguage('en');
 });
 
+it.each([
+  ['independent_gives_screen', '这台电脑的桌面已经扩展过去了，把窗口直接拖到扩展屏上就行。',
+    'This computer’s desktop is already extended. Drag the window onto the extended display.'],
+  ['independent_gives_windows', '请先送回独立窗口，再扩展桌面。', 'Return the separate windows before extending the desktop.'],
+  ['independent_other_peer', '正在和另一台电脑共享，请先停止。', 'Sharing with another computer is in progress. Stop it first.'],
+])('says in both languages what %s asks for', (marker, zh, en) => {
+  setLanguage('zh-Hans');
+  expect(shareErrorText(marker + ': backend detail')).toBe(zh);
+  setLanguage('en');
+  expect(shareErrorText(marker + ': backend detail')).toBe(en);
+});
+
 it('recognizes only the local network refusal among native failures', () => {
   expect(needsLocalNetwork('local_network_permission_required')).toBe(true);
   expect(needsLocalNetwork('the H.264 decoder keeps failing')).toBe(false);

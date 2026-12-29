@@ -676,7 +676,7 @@ export function App() {
         onGameMode: (id, mode) => { void invoke(id, 'game', mode); }, onSpeaker: speaker, onMicrophone: microphone, onGrantPermission: grantDevicePermission,
         onPause: (id, paused) => { void invoke(id, 'pause', paused); }, onLeave: setLeaveId,
         onEditAddress: id => { const device=devices.find(d=>d.id===id); if(device)void address.open(device); },
-        onExtendScreen: view === 'main' && !display.independent.busy ? display.start : undefined,
+        onExtendScreen: view === 'main' ? display.start : undefined,
         windowPeers: display.independent.peers,
         onWindows: display.independent.open,
         hostingWindows: !!display.independent.host,
@@ -756,7 +756,7 @@ export function App() {
               <Tooltip interactive={false} placement="bottom" content={tr('自动靠拢')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('自动靠拢')} aria-pressed={compactLayout} disabled={savingLayout} onClick={toggleCompact}><CompactIcon/></Button></Tooltip>
             </div>
             <IndependentAction control={display.independent} devices={devices}/>
-            {!display.independent.busy && <DisplayAction display={display} devices={devices}/>}
+            <DisplayAction display={display} devices={devices}/>
           </header>
           <div className="disp__canvas" ref={canvas} aria-busy={savingLayout}>
             <Arrangement platform={platform}
