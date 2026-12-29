@@ -131,12 +131,16 @@ impl Monitor {
 
 /// The window's handle, as long as it still belongs to the same process.
 pub(super) fn owned(window: &WindowInfo) -> Option<HWND> {
+    handle(window.id, window.pid).filter(|_| window.valid())
+}
+
+pub(super) fn handle(id: u32, pid: i32) -> Option<HWND> {
     // Handles are 32 bit values, sign-extended on a 64-bit system.
-    let hwnd = HWND(window.id as i32 as isize as *mut c_void);
-    let mut pid = 0;
+    let hwnd = HWND(id as i32 as isize as *mut c_void);
+    let mut owner = 0;
     // SAFETY: the query fails for a stale handle. The out-pointer is a u32.
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    (window.valid() && thread != 0 && pid == window.pid as u32).then_some(hwnd)
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+    (thread != 0 && owner == pid as u32).then_some(hwnd)
 }
 
 /// The visible frame. `GetWindowRect` adds invisible borders on three sides.
@@ -189,7 +193,7 @@ fn behind_icon(hwnd: HWND) -> Option<(WindowRect, bool)> {
 }
 
 /// The program a process runs, `None` when it may not be asked.
-fn program(pid: u32) -> Option<PathBuf> {
+pub(super) fn program(pid: u32) -> Option<PathBuf> {
     let mut path = [0u16; 32768];
     let mut length = path.len() as u32;
     // SAFETY: a query-only handle, closed after its only use. The length
@@ -243,13 +247,18 @@ fn description(program: &Path) -> Option<String> {
     }
 }
 
-/// The name of the application as a person knows it.
-fn app_name(hwnd: HWND, program: &Path) -> String {
+/// Many Store apps have no window of their own. One system process shows them
+/// all, each in a frame.
+pub(super) fn in_store_frame(hwnd: HWND) -> bool {
     let mut class = [0u16; 32];
     // SAFETY: a read-only query with a local buffer.
     let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-    let name = if String::from_utf16_lossy(&class[..length]) == "ApplicationFrameWindow" {
-        // One system process shows the windows of all these Store apps.
+    String::from_utf16_lossy(&class[..length]) == "ApplicationFrameWindow"
+}
+
+/// The name of the application as a person knows it.
+fn app_name(hwnd: HWND, program: &Path) -> String {
+    let name = if in_store_frame(hwnd) {
         title(hwnd)
     } else {
         // Every click and scroll step asks for the window under the pointer,
