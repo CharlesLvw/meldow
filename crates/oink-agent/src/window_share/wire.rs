@@ -33,6 +33,11 @@ pub(crate) enum Action {
     AppReleased {
         id: String,
     },
+    /// Source → viewer: the icon of the window's application.
+    AppIcon {
+        id: String,
+        png: String,
+    },
     /// Reconfirm a specific live window after its control lane was replaced.
     /// This message never opens, selects or authorizes a new window.
     AppResume {
@@ -80,6 +85,7 @@ impl Action {
             Self::RequestDisplay { id }
             | Self::AppOffer { id, .. }
             | Self::AppReleased { id }
+            | Self::AppIcon { id, .. }
             | Self::AppResume { id, .. }
             | Self::AppVisibility { id, .. }
             | Self::Offer { id, .. }
@@ -111,6 +117,7 @@ impl Action {
                         && held.is_none_or(valid_hold)
                 }
                 Self::AppReleased { id } => independent_slot(id).is_some(),
+                Self::AppIcon { id, png } => independent_slot(id).is_some() && valid_icon(png),
                 Self::AppResume { id, ticket, .. } => independent_slot(id).is_some() && valid_session_id(ticket),
                 Self::AppVisibility { id, .. } => independent_slot(id).is_some(),
                 Self::Offer {
@@ -344,6 +351,25 @@ mod tests {
         let released = Action::AppReleased { id: id.clone() };
         assert_eq!(decode(encode(&released).unwrap()).unwrap(), released);
         assert!(encode(&Action::AppReleased { id: "a".repeat(32) }).is_err());
+    }
+
+    #[test]
+    fn the_largest_icon_fits_one_message_and_nothing_but_a_picture_passes() {
+        let icon = |png: String| Action::AppIcon {
+            id: "af0123456789abcdef012345000001a0".into(),
+            png,
+        };
+        let largest = format!("{:A<1$}", "iVBORw0KGgo", MAX_ICON_BYTES);
+        let action = icon(largest.clone());
+        let bytes = v1::frame::encode(&encode(&action).unwrap(), v1::limits::RELIABLE_FRAME).unwrap();
+        let decoded = v1::frame::OpaqueFrame::parse_exact(&bytes, v1::limits::RELIABLE_FRAME)
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decode(decoded).unwrap(), action);
+        for png in [largest + "A", String::new(), "PHN2Zz4=".into(), "iVBORw0KGgo\"".into()] {
+            assert!(encode(&icon(png)).is_err());
+        }
     }
 
     #[test]

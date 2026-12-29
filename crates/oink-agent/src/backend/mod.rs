@@ -464,6 +464,7 @@ mod startup_tests {
             source_display_key: None,
             place: None,
             held: None,
+            icon: None,
         }
     }
 

@@ -31,6 +31,8 @@ export interface WindowSession {
   place?: ViewerPlace | null;
   /** Viewer only: the window hangs on the pointer, held at this share of its width, until the person lets go. */
   held?: number | null;
+  /** Viewer only: the icon of the window's application, a PNG as Base64 text. */
+  icon?: string | null;
 }
 /** `monitor` is a display key of the viewing computer. */
 export interface ViewerPlace { monitor: string; covers: boolean }

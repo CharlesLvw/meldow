@@ -427,7 +427,7 @@ pub(crate) async fn independent_window_icons(
     }
     #[cfg(target_os = "macos")]
     return tauri::async_runtime::spawn_blocking(move || {
-        picker_icons(windows, oink_video::capture::application_icon_png)
+        picker_icons(windows, |id, pid| oink_video::capture::application_icon_png(id, pid, 64))
     })
     .await
     .unwrap_or_default();

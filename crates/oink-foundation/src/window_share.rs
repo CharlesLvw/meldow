@@ -5,6 +5,7 @@ use crate::{
     session::Boot,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// The W0 lane and its window-session messages, as first released.
 pub const CAPABILITY: &str = "oink.window-share/1";
@@ -39,8 +40,11 @@ pub const WINDOW_RESUME_CAPABILITY: &str = "meldow.window-resume/1";
 pub const WINDOW_GROUPS_CAPABILITY: &str = "meldow.window-groups/1";
 /// The viewer reports which of its monitors shows the picture.
 pub const VIEWER_PLACE_CAPABILITY: &str = "meldow.display-place/1";
-/// The viewer takes a window that is still under the pointer's button.
+/// The viewer takes a window that is still under the pointer's button, and the
+/// icon of a window's application.
 pub const WINDOW_CARRY_CAPABILITY: &str = "meldow.window-carry/1";
+/// Base64 text of an icon. It has to fit one message of the control lane.
+pub const MAX_ICON_BYTES: usize = 15 * 1024;
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets
 /// a fresh suffix, so an old viewer cannot issue commands for its successor.
@@ -334,11 +338,23 @@ pub struct WindowSession {
     /// Viewer only: the window hangs on the pointer until the person lets go. See [`valid_hold`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<f64>,
+    /// Viewer only: the icon of the window's application. See [`valid_icon`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Arc<str>>,
 }
 
 /// Where along the width of its title bar the pointer holds a window, from 0 to 1.
 pub fn valid_hold(share: f64) -> bool {
     (0.0..=1.0).contains(&share)
+}
+
+/// A PNG as Base64 text, recognized by its signature.
+pub fn valid_icon(png: &str) -> bool {
+    png.len() <= MAX_ICON_BYTES
+        && png.starts_with("iVBORw0KGgo")
+        && png
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -294,7 +294,8 @@ impl WindowStreams {
             .collect()
     }
 
-    /// The peer takes a window out of a drag: it follows the pointer there.
+    /// The peer takes a window out of a drag, where it follows the pointer, and
+    /// the icon of its application.
     pub fn window_carry(&self, peer: DeviceId, sending: bool) -> bool {
         self.independent(peer, sending) && self.agreed(peer, display::WINDOW_CARRY_CAPABILITY)
     }
@@ -305,7 +306,7 @@ impl WindowStreams {
             // that it can send Close rather than leaving the peer waiting.
             Action::AppOffer { held: Some(_), .. } if outbound => self.window_carry(peer, true),
             Action::AppOffer { .. } => self.independent(peer, outbound),
-            Action::AppReleased { .. } => self.window_carry(peer, outbound),
+            Action::AppReleased { .. } | Action::AppIcon { .. } => self.window_carry(peer, outbound),
             Action::AppResume { .. } => self.resume_peer(peer).is_some(),
             Action::AppVisibility { .. } => self.independent(peer, !outbound),
             Action::ViewerPlace { .. } => self.agreed(peer, display::VIEWER_PLACE_CAPABILITY),

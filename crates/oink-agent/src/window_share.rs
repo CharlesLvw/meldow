@@ -188,6 +188,7 @@ fn placeholder(peer: DeviceId, id: String, name: &str, direction: WindowDirectio
         source_display_key: None,
         place: None,
         held: None,
+        icon: None,
     }
 }
 
@@ -1210,6 +1211,7 @@ impl Owner {
                 source_display_key: None,
                 place: None,
                 held: None,
+                icon: None,
             };
             self.session = Some(Session::new(view, false));
             self.publish();
@@ -2075,6 +2077,7 @@ mod tests {
             source_display_key: None,
             place: None,
             held: None,
+            icon: None,
         };
         let input = WindowInput {
             session_id: id,

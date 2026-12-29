@@ -635,6 +635,7 @@ impl Owner {
                 source_display_key: None,
                 place: None,
                 held,
+                icon: None,
             };
             if self.apps.windows.is_empty() {
                 self.apps.bound = self.streams.resume_peer(peer);
@@ -679,6 +680,12 @@ impl Owner {
             Action::AppReleased { .. } if !sending && v.held.is_some() => {
                 let view = &mut self.apps.windows[index].session.view;
                 view.held = None;
+                let view = view.clone();
+                self.publish_app(&view);
+            }
+            Action::AppIcon { png, .. } if !sending => {
+                let view = &mut self.apps.windows[index].session.view;
+                view.icon = Some(png.into());
                 let view = view.clone();
                 self.publish_app(&view);
             }

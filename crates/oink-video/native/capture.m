@@ -410,18 +410,18 @@ static BOOL shareable_record(NSDictionary *record) {
 
 // Render only the selected application's own icon. No window image,
 // document thumbnail or filesystem path crosses the picker boundary.
-static char *icon_png(NSImage *image) {
-    if (!image) return NULL;
-    NSRect proposed = NSMakeRect(0, 0, 64, 64);
+static char *icon_png(NSImage *image, uint32_t edge) {
+    if (!image || edge < 16 || edge > 256) return NULL;
+    NSRect proposed = NSMakeRect(0, 0, edge, edge);
     CGImageRef source = [image CGImageForProposedRect:&proposed context:nil hints:nil];
     if (!source) return NULL;
     CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!rgb) return NULL;
-    CGContextRef context = CGBitmapContextCreate(NULL, 64, 64, 8, 256, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGContextRef context = CGBitmapContextCreate(NULL, edge, edge, 8, edge * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(rgb);
     if (!context) return NULL;
     CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-    CGContextDrawImage(context, CGRectMake(0, 0, 64, 64), source);
+    CGContextDrawImage(context, CGRectMake(0, 0, edge, edge), source);
     CGImageRef scaled = CGBitmapContextCreateImage(context);
     CGContextRelease(context);
     if (!scaled) return NULL;
@@ -432,12 +432,12 @@ static char *icon_png(NSImage *image) {
     return strdup([data base64EncodedStringWithOptions:0].UTF8String);
 }
 
-char *oink_window_icon_png(uint32_t windowID, int32_t expectedPID) {
+char *oink_window_icon_png(uint32_t windowID, int32_t expectedPID, uint32_t edge) {
     @autoreleasepool {
         NSDictionary *record = owned_window_record(windowID, expectedPID);
         if (!shareable_record(record)) return NULL;
         NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:expectedPID];
-        return icon_png(owner.icon);
+        return icon_png(owner.icon, edge);
     }
 }
 

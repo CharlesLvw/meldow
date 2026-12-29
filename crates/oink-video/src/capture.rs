@@ -161,7 +161,7 @@ mod platform {
         fn oink_window_return_drop_pointer(display: NativeRect, x: f64, y: f64) -> bool;
         fn oink_window_at_point(x: f64, y: f64) -> *mut c_char;
         fn oink_window_info(window: u32, expected_pid: i32) -> *mut c_char;
-        fn oink_window_icon_png(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_icon_png(window: u32, expected_pid: i32, edge: u32) -> *mut c_char;
         fn oink_window_observed(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_still_exists(window: u32, expected_pid: i32) -> bool;
         fn oink_window_ensure_focus(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
@@ -584,14 +584,15 @@ mod platform {
         parse_window(unsafe { take_string(oink_window_at_point(x, y)) })
     }
 
-    /// A small application icon for the local picker, never part of signaling.
-    pub fn application_icon_png(id: u32, pid: i32) -> Option<String> {
+    /// The icon of the window's application, `edge` pixels wide and high, as
+    /// Base64 PNG.
+    pub fn application_icon_png(id: u32, pid: i32, edge: u32) -> Option<String> {
         if id == 0 || id == u32::MAX || pid <= 0 {
             return None;
         }
         // SAFETY: the native function verifies both IDs and transfers one
         // optional strdup-owned string, which take_string frees exactly once.
-        unsafe { take_string(oink_window_icon_png(id, pid)) }
+        unsafe { take_string(oink_window_icon_png(id, pid, edge)) }
     }
 
     /// Refresh metadata only for the original window and owning process.

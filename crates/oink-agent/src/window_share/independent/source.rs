@@ -190,6 +190,14 @@ fn same_window(w: &WindowInfo, other: &WindowInfo) -> bool {
     w.id == other.id && w.pid == other.pid
 }
 
+/// The largest icon of the window's application that fits one message.
+fn application_icon(w: &WindowInfo) -> Option<String> {
+    [128, 96, 64]
+        .into_iter()
+        .filter_map(|edge| capture::application_icon_png(w.id, w.pid, edge))
+        .find(|png| valid_icon(png))
+}
+
 /// The mode that gives the unseen screen the resolution of the viewer's monitor: its main one
 /// until a window has reported its place. A Windows monitor only tells its scale with the size
 /// of a window.
@@ -425,6 +433,7 @@ impl Owner {
             source_display_key: None,
             place: None,
             held: None,
+            icon: None,
         };
         let mut app = App::new(view.clone());
         app.original = Some(home);
@@ -453,7 +462,22 @@ impl Owner {
             "independent window sent"
         );
         self.publish_app(&view);
+        self.send_icon(&view).await;
         Ok(())
+    }
+
+    /// The viewer shows a window under the icon of its application. It follows
+    /// the offer, as both together can exceed one message. A window works
+    /// without it.
+    async fn send_icon(&mut self, view: &WindowSession) {
+        if !self.streams.window_carry(view.peer, true) {
+            return;
+        }
+        let window = view.source_window.clone();
+        if let Ok(Some(png)) = tokio::task::spawn_blocking(move || application_icon(&window)).await {
+            let id = view.id.clone();
+            let _ = self.streams.send(view.peer, &Action::AppIcon { id, png });
+        }
     }
 
     pub(super) async fn app_control(&mut self, index: usize, action: Action) {
