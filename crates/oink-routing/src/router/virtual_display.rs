@@ -62,6 +62,26 @@ impl Router {
             .or_else(|| self.nearest_placed(cursor).map(|at| at.local))
     }
 
+    /// The system joins the picture and an own screen wherever the two touch natively. On the
+    /// desk the way leads to another height there, or to another screen. A held button keeps
+    /// the crossing of the system, because what it drags follows the cursor.
+    pub(super) fn across_picture(&self, from: &ScreenPos, to: &ScreenPos, delta: (f64, f64)) -> Option<ScreenPos> {
+        if from.screen == to.screen
+            || from.screen.device != to.screen.device
+            || ![from, to].iter().any(|p| self.layout.is_virtual_display(&p.screen))
+            || self.dragging()
+        {
+            return None;
+        }
+        // Twice the way, because on the first pixel the cursor has hardly left its screen.
+        let exit = self.layout.first_portal_native(from, (2. * delta.0, 2. * delta.1))?.to;
+        let there = self.own_picture(ScreenPos::new(
+            ScreenId::new(exit.screen.device, exit.screen.display),
+            exit.local,
+        ));
+        (there.screen.device == self.me()).then_some(there)
+    }
+
     /// The picture has left its monitor. The pointer on it goes on as the pointer of that
     /// monitor's computer at the same spot, or returns to a screen of this computer.
     pub(super) fn leave_virtual_display(&mut self, before: &dyn LayoutQuery) {
