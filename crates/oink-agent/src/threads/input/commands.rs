@@ -364,6 +364,7 @@ mod tests {
                 focused: true,
                 visible: true,
                 media_ready: true,
+                covered: false,
             },
         };
         let release = |session_id: &str| InputCommand::WindowShareRelease {

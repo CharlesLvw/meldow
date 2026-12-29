@@ -795,6 +795,7 @@ mod tests {
             focused,
             visible: true,
             media_ready: true,
+            covered: false,
         }
     }
     #[test]

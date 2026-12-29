@@ -438,20 +438,30 @@ impl Router {
         if !capture && self.window_share.viewer.as_ref().is_some_and(|v| v.active) {
             self.release_window_viewer_input();
         }
+        // Only the pointer is somewhere else then. The person may be typing
+        // while a notification comes up under a pointer at rest.
+        let points_at_picture = capture
+            && self
+                .window_share
+                .viewer
+                .as_ref()
+                .is_some_and(|v| !v.surface.covered || !v.buttons.is_empty());
         let sequence_owner = match &event {
             WindowInputEvent::Scroll { phase, .. } => Some(
                 self.window_share
                     .scrolls
                     .entry(origin)
                     .or_default()
-                    .route(*phase, capture),
+                    .route(*phase, points_at_picture),
             ),
             WindowInputEvent::Gesture { gesture, .. } => {
                 if matches!(gesture, Gesture::SmartMagnify) {
-                    Some(SequenceOwner::new(capture))
+                    Some(SequenceOwner::new(points_at_picture))
                 } else {
                     if gesture.starts() {
-                        self.window_share.gestures.insert(origin, SequenceOwner::new(capture));
+                        self.window_share
+                            .gestures
+                            .insert(origin, SequenceOwner::new(points_at_picture));
                     }
                     let owner = self
                         .window_share
@@ -477,7 +487,7 @@ impl Router {
                 SequenceOwner::Local => false,
             };
         }
-        if !capture {
+        if !capture || (!points_at_picture && matches!(event, WindowInputEvent::Button { .. })) {
             return false;
         }
         let viewer = self.window_share.viewer.as_mut().unwrap();
@@ -1018,6 +1028,7 @@ mod tests {
             focused: true,
             visible: true,
             media_ready: true,
+            covered: false,
         }
     }
     fn geometry() -> WindowGeometry {
@@ -1456,6 +1467,46 @@ mod tests {
         };
         assert_eq!(win.on_local_event(&down, 4), Disposition::Pass);
         assert!(take_window(&mut win).is_empty());
+    }
+    #[test]
+    fn a_click_on_what_lies_over_the_picture_stays_here_and_a_key_does_not() {
+        let mut win = viewer();
+        let covered = |covered| WindowSurface { covered, ..surface() };
+        let button = |pressed| {
+            local(InputEvent::Button {
+                button: MouseButton::Left,
+                pressed,
+            })
+        };
+        let wheel = CapturedEvent {
+            source: SourceKind::Mouse,
+            ..local(InputEvent::Scroll {
+                dx: 0.,
+                dy: -1.,
+                unit: ScrollUnit::Pixel,
+                phase: ScrollPhase::None,
+                wheel_steps: None,
+            })
+        };
+        let key = local(InputEvent::Key {
+            code: KeyCode::keyboard(4),
+            pressed: true,
+        });
+        // A drag that began in the picture goes on over the taskbar.
+        assert_eq!(win.on_local_event(&button(true), 1), Disposition::Swallow);
+        win.set_window_share_surface(MAC, covered(true));
+        assert!(win.window_viewer_dragging());
+        assert_eq!(win.on_local_event(&button(false), 2), Disposition::Swallow);
+        take_window(&mut win);
+        for event in [button(true), button(false), wheel.clone()] {
+            assert_eq!(win.on_local_event(&event, 3), Disposition::Pass);
+        }
+        assert!(take_window(&mut win).is_empty());
+        assert_eq!(win.on_local_event(&key, 4), Disposition::Swallow);
+        win.set_window_share_surface(MAC, covered(false));
+        for event in [wheel, button(true)] {
+            assert_eq!(win.on_local_event(&event, 5), Disposition::Swallow);
+        }
     }
     #[test]
     fn window_share_blur_balances_source_press_and_rejects_late_geometry() {

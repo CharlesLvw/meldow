@@ -87,6 +87,10 @@ struct Entry {
     covers: (bool, bool),
     /// Dropping the sender stops edge detection on exit or window destruction.
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Whether the pointer is on something that lies over the window, as last
+    /// sampled. The sampling goes on while the window has the focus.
+    covered: bool,
+    cover_watch: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(target_os = "macos")]
     away: Option<Away>,
 }
@@ -530,6 +534,8 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     input_ready: false,
                     covers: (false, false),
                     toolbar_watch: None,
+                    covered: false,
+                    cover_watch: None,
                     #[cfg(target_os = "macos")]
                     away: None,
                 },
@@ -708,34 +714,92 @@ fn desktop_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
 }
 
 /// Whether the person sees this window and nothing over it, asked at its
-/// centre and at four points around it. The disabled picture window and
-/// click-through overlays of other programs do not count. Nor does the
-/// invisible window that hides this computer's pointer in the middle of a
-/// monitor for as long as the pointer is on another computer.
+/// centre and at four points around it.
 #[cfg(windows)]
 fn in_front(hwnd: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClassNameW, GetWindowRect, WindowFromPoint,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut area = RECT::default();
+    // SAFETY: a read-only query with a local buffer. It fails for a window that
+    // is gone.
+    if unsafe { GetWindowRect(hwnd, &mut area) }.is_err() {
+        return false;
+    }
+    [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)].into_iter().all(|(x, y)| {
+        let point = POINT {
+            x: area.left + (area.right - area.left) * x / 4,
+            y: area.top + (area.bottom - area.top) * y / 4,
+        };
+        on_top(hwnd, point)
+    })
+}
+
+/// The disabled picture window and click-through overlays of other programs do
+/// not count as something above. Nor does the invisible window that hides this
+/// computer's pointer in the middle of a monitor for as long as the pointer is
+/// on another computer.
+#[cfg(windows)]
+fn on_top(hwnd: windows::Win32::Foundation::HWND, point: windows::Win32::Foundation::POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetClassNameW, WindowFromPoint};
     let mut class = [0; 32];
-    // SAFETY: read-only queries with local buffers. A window destroyed between
+    // SAFETY: read-only queries with a local buffer. A window destroyed between
     // them only fails them.
     unsafe {
-        if GetWindowRect(hwnd, &mut area).is_err() {
-            return false;
-        }
-        [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)].into_iter().all(|(x, y)| {
-            let point = POINT {
-                x: area.left + (area.right - area.left) * x / 4,
-                y: area.top + (area.bottom - area.top) * y / 4,
-            };
-            let top = GetAncestor(WindowFromPoint(point), GA_ROOT);
-            let length = GetClassNameW(top, &mut class).max(0) as usize;
-            top == hwnd || class[..length].iter().copied().eq("MeldowCursorCover".encode_utf16())
-        })
+        let top = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        let length = GetClassNameW(top, &mut class).max(0) as usize;
+        top == hwnd || class[..length].iter().copied().eq("MeldowCursorCover".encode_utf16())
     }
+}
+
+/// Whether a click would go to something that lies over the window.
+#[cfg(windows)]
+fn covered(window: &WebviewWindow) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    let Some(hwnd) = native_parent(window).map(|parent| HWND(parent as _)) else {
+        return false;
+    };
+    let mut point = POINT::default();
+    let mut area = RECT::default();
+    // SAFETY: read-only queries with local buffers for a live window.
+    let known = unsafe { GetCursorPos(&mut point).is_ok() && GetWindowRect(hwnd, &mut area).is_ok() };
+    known
+        && (area.left..area.right).contains(&point.x)
+        && (area.top..area.bottom).contains(&point.y)
+        && !on_top(hwnd, point)
+}
+
+/// No event tells a window that the pointer has gone onto the Dock, the taskbar
+/// or a notification above it. The router has to know before the click.
+fn watch_cover(app: &AppHandle, label: &str) -> tokio::sync::oneshot::Sender<()> {
+    #[cfg(target_os = "macos")]
+    use macos::covered;
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stopped => return,
+                _ = tokio::time::sleep(Duration::from_millis(90)) => {}
+            }
+            let label = label.clone();
+            crate::app::on_main(&app, move |app| {
+                let covered = app.get_webview_window(&label).is_some_and(|window| covered(&window));
+                let changed = app
+                    .state::<Viewers>()
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get_mut(&label)
+                    .is_some_and(|entry| std::mem::replace(&mut entry.covered, covered) != covered);
+                if changed {
+                    refresh_surface(app, &label);
+                }
+            });
+        }
+    });
+    stop
 }
 
 /// Moving between equally sized displays and changing refresh in Windows
@@ -1581,6 +1645,10 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         schedule_idle(entry, app, label, change.deadline);
         let visible = visible && !entry.activity.paused;
         let focused = focused && visible;
+        if focused != entry.cover_watch.is_some() {
+            entry.cover_watch = focused.then(|| watch_cover(app, label));
+            entry.covered = false;
+        }
         if let Some(native) = &entry.native {
             native.set_refresh_hz(entry.refresh_hz);
             // The picture window covers exactly the picture, in client pixels,
@@ -1673,6 +1741,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 focused,
                 visible,
                 media_ready: ready,
+                covered: entry.covered,
             },
             covers,
             entry.surface_sequence,

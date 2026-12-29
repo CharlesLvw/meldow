@@ -203,6 +203,17 @@ pub(super) fn in_front(window: &WebviewWindow) -> bool {
     native_window(window).is_some_and(|w| w.occlusionState().contains(NSWindowOcclusionState::Visible))
 }
 
+/// Whether a click would go to something that lies over the window.
+pub(super) fn covered(window: &WebviewWindow) -> bool {
+    let (Some(mtm), Some(native)) = (MainThreadMarker::new(), native_window(window)) else {
+        return false;
+    };
+    let (pointer, frame) = (NSEvent::mouseLocation(), native.frame());
+    (frame.origin.x..frame.origin.x + frame.size.width).contains(&pointer.x)
+        && (frame.origin.y..frame.origin.y + frame.size.height).contains(&pointer.y)
+        && NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(pointer, 0, mtm) != native.windowNumber()
+}
+
 pub(super) fn display_hz(window: &WebviewWindow) -> Option<u32> {
     let screen = native_window(window)?.screen()?;
     Some(monitor_hz(screen.maximumFramesPerSecond().try_into().ok()?))
