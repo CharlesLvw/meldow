@@ -105,8 +105,10 @@ fn open_session<'a>(sessions: &'a [WindowSession], id: &str) -> Option<&'a Windo
 /// sight, because it was not ready yet or was put away, its icon goes at once.
 fn end_without_window(app: &AppHandle) {
     crate::app::on_main(app, |app| {
+        let hidden = objc2::MainThreadMarker::new()
+            .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isHidden());
         let mut windows = app.webview_windows().into_values();
-        if !windows.any(|window| window.is_visible().unwrap_or(false)) {
+        if hidden || !windows.any(|window| window.is_visible().unwrap_or(false)) {
             app.exit(0);
         }
     });

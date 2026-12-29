@@ -201,7 +201,7 @@ pub(super) fn display_hz(window: &WebviewWindow) -> Option<u32> {
     Some(monitor_hz(screen.maximumFramesPerSecond().try_into().ok()?))
 }
 
-/// A window in full screen cannot be minimized. A viewer leaves full screen
+/// A window in full screen cannot be put away. A viewer leaves full screen
 /// first, and `watch_displays` takes it from there to the Dock and back.
 pub(crate) fn minimize(app: &AppHandle, window: &WebviewWindow) {
     let leaves = window.is_fullscreen().unwrap_or(false)
@@ -218,9 +218,20 @@ pub(crate) fn minimize(app: &AppHandle, window: &WebviewWindow) {
     let _ = if leaves {
         window.set_fullscreen(false)
     } else {
-        window.minimize()
+        put_away(app, window)
     };
     refresh_surface(app, window.label());
+}
+
+/// The process of an extended display is hidden. Command+Tab brings it back,
+/// but not a minimized window, and macOS may open such a window by itself when
+/// it activates the application after another one has quit.
+fn put_away(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
+    if super::own_process(app) {
+        app.hide()
+    } else {
+        window.minimize()
+    }
 }
 
 /// AppKit may refuse full screen in the middle of another animation. The
@@ -263,6 +274,12 @@ fn tell_page(app: &AppHandle, label: &str, fullscreen: bool) {
 
 pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let center = NSNotificationCenter::defaultCenter();
+    // The end of what `put_away` does.
+    let back = if super::own_process(app) {
+        "NSApplicationDidUnhideNotification"
+    } else {
+        "NSWindowDidDeminiaturizeNotification"
+    };
     [
         ("NSWindowDidChangeScreenNotification", None),
         // A minimized window may no longer get WebKit visibility events.
@@ -293,7 +310,7 @@ pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn
                 {
                     continue;
                 }
-                if name == "NSWindowDidDeminiaturizeNotification" {
+                if name == back {
                     let returns = app
                         .state::<Viewers>()
                         .entries
@@ -325,8 +342,8 @@ pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn
                         // restores the window's style after this notification.
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            crate::app::on_main(&app, move |_| {
-                                let _ = window.minimize();
+                            crate::app::on_main(&app, move |app| {
+                                let _ = put_away(app, &window);
                             });
                         });
                     } else {

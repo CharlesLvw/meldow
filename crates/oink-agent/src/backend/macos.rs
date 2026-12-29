@@ -117,15 +117,13 @@ fn request_window() {
     // covers a helper that has not been started yet (public AppKit contract).
     // Read the helper shipped beside this backend, so an isolated development
     // bundle never gives activation to an unrelated installed UI.
-    match std::env::current_exe().and_then(|entry| ui_helper_identifier(&entry)) {
-        Ok(identifier) => {
-            let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&identifier);
-            if let Some(helper) = running.firstObject() {
-                app.yieldActivationToApplication(&helper);
-            } else {
-                app.yieldActivationToApplicationWithBundleIdentifier(&identifier);
-            }
-        }
+    let helper = std::env::current_exe().and_then(|entry| {
+        let running = running_application(&super::ui_helper(&entry)?);
+        Ok((ui_helper_identifier(&entry)?, running))
+    });
+    match helper {
+        Ok((_, Some(running))) => app.yieldActivationToApplication(&running),
+        Ok((identifier, None)) => app.yieldActivationToApplicationWithBundleIdentifier(&identifier),
         Err(error) => tracing::warn!(%error, "could not resolve UI helper activation identity"),
     }
     if let Err(error) = super::show_ui() {
