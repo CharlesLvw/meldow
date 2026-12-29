@@ -538,11 +538,9 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .data_directory(oink_foundation::paths::data_dir().join("WebView2"));
     // The person waits for this one under their pointer. It is shown there as
     // soon as it exists, before its page is ready.
-    if let Some(share) = session.held {
-        crate::viewer::held::follow(app, label, share, session.geometry.rect);
-    }
+    crate::viewer::held::follow(app, label, &session);
     #[cfg(windows)]
-    let builder = if session.held.is_some() {
+    let builder = if session.dragged() {
         builder.window_classname(crate::viewer::held::window_class(label))
     } else {
         builder
@@ -552,7 +550,7 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         #[cfg(target_os = "macos")]
         crate::viewer::macos::prepare_application(&window, slot, session.geometry.rect);
         #[cfg(windows)]
-        if session.held.is_none()
+        if !session.dragged()
             && let Err(error) = place_app_window(&window, slot, session.geometry.rect)
         {
             tracing::warn!(%error, "could not position application window on the selected monitor");

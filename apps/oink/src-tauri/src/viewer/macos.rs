@@ -10,7 +10,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
 };
-use oink_foundation::window_share::{WINDOW_SLOTS, WindowRect};
+use oink_foundation::window_share::{WINDOW_SLOTS, WindowRect, WindowRelease};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
 fn native_window(window: &WebviewWindow) -> Option<Retained<NSWindow>> {
@@ -103,6 +103,12 @@ fn held_frame(pointer: (f64, f64), share: f64, source: WindowRect, work: NSRect,
 pub(super) fn pointer() -> Option<(f64, f64)> {
     let point = NSEvent::mouseLocation();
     Some((point.x, -point.y))
+}
+
+/// AppKit counts from the lower left corner of the primary screen, its first one.
+pub(super) fn released(release: WindowRelease) -> Option<(f64, f64)> {
+    let primary = NSScreen::screens(MainThreadMarker::new()?).firstObject()?;
+    Some((release.x, release.y - primary.frame().size.height))
 }
 
 /// `true` once the window is in its place.

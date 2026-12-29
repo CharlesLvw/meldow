@@ -339,9 +339,29 @@ pub struct WindowSession {
     /// Viewer only: the window hangs on the pointer until the person lets go. See [`valid_hold`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<f64>,
+    /// Viewer only: where the person let go of it, for a viewer that has no window yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<WindowRelease>,
     /// Viewer only: the icon of the window's application. See [`valid_icon`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<Arc<str>>,
+}
+impl WindowSession {
+    /// The person brings the window here with the pointer, or just did.
+    pub fn dragged(&self) -> bool {
+        self.held.is_some() || self.released.is_some()
+    }
+}
+
+/// The pointer's global position, as the viewer's system counts it: points from
+/// the upper left corner of the primary screen on a Mac, pixels on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowRelease {
+    pub x: f64,
+    pub y: f64,
+    /// What [`WindowSession::held`] was.
+    pub share: f64,
 }
 
 /// Where along the width of its title bar the pointer holds a window, from 0 to 1.

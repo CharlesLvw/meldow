@@ -31,9 +31,13 @@ export interface WindowSession {
   place?: ViewerPlace | null;
   /** Viewer only: the window hangs on the pointer, held at this share of its width, until the person lets go. */
   held?: number | null;
+  /** Viewer only: where they let go of it, for a viewer that has no window yet. */
+  released?: WindowRelease | null;
   /** Viewer only: the icon of the window's application, a PNG as Base64 text. */
   icon?: string | null;
 }
+/** The pointer in the units of the viewer's system. `share` is what `held` was. */
+export interface WindowRelease { x: number; y: number; share: number }
 /** `monitor` is a display key of the viewing computer. */
 export interface ViewerPlace { monitor: string; covers: boolean }
 export interface ViewerBounds {

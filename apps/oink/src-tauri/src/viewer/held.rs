@@ -4,7 +4,7 @@
 #[cfg(target_os = "macos")]
 use super::macos as native;
 use super::{Entry, Viewers};
-use oink_foundation::window_share::WindowRect;
+use oink_foundation::window_share::WindowSession;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -13,12 +13,21 @@ const STEP: Duration = Duration::from_millis(4);
 
 /// Follows from before the window exists until the person lets go. The thread
 /// of the windows cannot do it: it is busy while it creates a web view, and
-/// Windows shows the window before that is done.
-pub(crate) fn follow(app: &AppHandle, label: &str, share: f64, source: WindowRect) {
+/// Windows shows the window before that is done. Someone who has let go before
+/// this program heard of the window finds it in that place.
+pub(crate) fn follow(app: &AppHandle, label: &str, session: &WindowSession) {
+    let released = session.released.filter(|_| session.held.is_none());
+    let Some(share) = session.held.or(released.map(|release| release.share)) else {
+        return;
+    };
+    let source = session.geometry.rect;
+    let mut hold = Hold {
+        pointer: released.and_then(native::released),
+        placed: None,
+    };
     let app = app.clone();
     let label = label.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut hold = Hold::default();
         // The last move may still take a few steps after the release.
         let mut patience = 25;
         while let Some(held) = is_held(&app, &label) {
@@ -102,7 +111,8 @@ pub(crate) fn window_class(label: &str) -> String {
 
 #[cfg(windows)]
 mod native {
-    use super::{WindowRect, corner, window_class};
+    use super::{corner, window_class};
+    use oink_foundation::window_share::{WindowRect, WindowRelease};
     use tauri::{AppHandle, WebviewWindow};
     use windows::Win32::{
         Foundation::{HWND, POINT, RECT},
@@ -125,6 +135,10 @@ mod native {
         // SAFETY: a read-only query with a local out-pointer.
         unsafe { GetCursorPos(&mut point) }.ok()?;
         Some((point.x.into(), point.y.into()))
+    }
+
+    pub(super) fn released(release: WindowRelease) -> Option<(f64, f64)> {
+        Some((release.x, release.y))
     }
 
     /// `true` once the window is in its place. Its thread carries this out
@@ -261,13 +275,20 @@ mod tests {
         assert_eq!(hold.wanted(false, Some(away)), Some(second));
         hold.placed = Some(second);
         assert_eq!(hold.wanted(false, Some(away)), None);
+        // Let go before there was a window.
+        let mut hold = Hold {
+            pointer: Some(first),
+            placed: None,
+        };
+        assert_eq!(hold.wanted(false, Some(away)), Some(first));
     }
 }
 
 /// A real window, as in the full-screen tests of the viewer.
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{WindowRect, native, window_class};
+    use super::{native, window_class};
+    use oink_foundation::window_share::WindowRect;
     use tao::{
         event_loop::EventLoopBuilder,
         platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows},

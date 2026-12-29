@@ -1823,6 +1823,7 @@ pub(crate) mod tests {
             source_display_key: None,
             place: None,
             held: None,
+            released: None,
             icon: None,
         }
     }

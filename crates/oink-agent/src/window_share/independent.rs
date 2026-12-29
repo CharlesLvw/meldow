@@ -634,6 +634,7 @@ impl Owner {
                 source_display_key: None,
                 place: None,
                 held,
+                released: None,
                 icon: None,
             };
             if self.apps.windows.is_empty() {

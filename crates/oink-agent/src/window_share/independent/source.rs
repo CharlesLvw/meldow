@@ -433,6 +433,7 @@ impl Owner {
             source_display_key: None,
             place: None,
             held: None,
+            released: None,
             icon: None,
         };
         let mut app = App::new(view.clone());
