@@ -179,6 +179,8 @@ pub(crate) fn sample(label: &str, value: Rate) {
 #[derive(Default, serde::Serialize)]
 struct Report {
     diagnostics: Diagnostics,
+    periods: Vec<highreso::Sample>,
+    contrast: [[u64; 6]; 4],
     answered: bool,
     ready: [bool; 4],
     focused: [bool; 4],
@@ -248,8 +250,8 @@ fn session(i: usize) -> WindowSession {
     let rect = WindowRect {
         x: 0.,
         y: 0.,
-        width: 640.,
-        height: 360.,
+        width: 1500.,
+        height: 940.,
     };
     WindowSession {
         id: format!("af{:022x}{:06x}a{i}", 1_u32, i + 1),
@@ -263,8 +265,8 @@ fn session(i: usize) -> WindowSession {
         },
         geometry: WindowGeometry {
             rect,
-            width: 640,
-            height: 360,
+            width: 1500,
+            height: 940,
             revision: 1,
             rtp_timestamp: None,
         },
@@ -294,7 +296,7 @@ pub(crate) fn start(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut report = Report::default();
-        let result = tokio::time::timeout(Duration::from_secs(130), serve(&app, &out, tx, rx, &mut report)).await;
+        let result = tokio::time::timeout(Duration::from_secs(330), serve(&app, &out, tx, rx, &mut report)).await;
         let ok = matches!(result, Ok(Ok(())));
         if !ok {
             failure(report.stage, "");
@@ -313,9 +315,11 @@ fn snapshot(out: &std::path::Path, report: &mut Report) {
         use std::sync::atomic::Ordering::Relaxed;
         report.diagnostics.lit_bitmaps = oink_present::TRIAL_LIT.load(Relaxed);
         report.diagnostics.lit_after_paint = oink_present::TRIAL_DC_LIT.load(Relaxed);
+        report.contrast = *oink_present::TRIAL_STRIPES.lock().unwrap();
         report.diagnostics.gdi_blits = oink_present::TRIAL_BLITS.load(Relaxed);
         report.diagnostics.gdi_zero_or_error = oink_present::TRIAL_EMPTY_BLITS.load(Relaxed);
     }
+    report.periods = highreso::snapshot();
     report.rates = *RATES.lock().unwrap();
     let _ = fs::write(
         out.join("receiver-summary.tmp"),
@@ -399,7 +403,7 @@ async fn serve(
                     }
                     if !ready && report.ready.iter().all(|value| *value) {
                         report.stage="desktop";
-                        ready=true;
+                        ready=true; highreso::begin(); sender.focus(0);
                         fs::write(out.join("receiver-trial.ready"),b"ready")?;
                     }
                 }
@@ -435,6 +439,7 @@ async fn serve(
                             index[i]=0;
                         }
                     }
+                    if !highreso::send(i) { continue; }
                     let encoded=EncodedFrame { data:cards[i][index[i]].to_vec(), duration:FRAME, timestamp:Instant::now(), geometry:session(i).geometry };
                     if let Err(error)=sender.push_encoded(i,encoded) {
                         if report.stopped.iter().filter(|x|**x).count()<3 {return Err(error);}
@@ -448,4 +453,108 @@ async fn serve(
     ensure!(ready && report.anchored.iter().all(|v| *v));
     report.stage = "complete";
     Ok(())
+}
+
+// This module runs only in the instrumented, synthetic Windows desktop trial.
+pub(crate) mod highreso {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static PAINT_BASE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static REPORTS: Mutex<Vec<Sample>> = Mutex::new(Vec::new());
+
+    pub(crate) fn begin() {
+        let _ = EPOCH.set(Instant::now());
+    }
+
+    // Let the four pictures settle. Exclude an observation when it straddles
+    // a transition. Reuse the normal post-measurement UI probe afterwards.
+    fn phase(time: f64) -> Option<&'static str> {
+        if time < 0.0 {
+            None
+        } else if time < 6.0 {
+            Some("idle")
+        } else if time < 66.0 {
+            Some("one")
+        } else if time < 126.0 {
+            Some("four")
+        } else if time < 132.0 {
+            Some("rest")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn send(slot: usize) -> bool {
+        match EPOCH.get().and_then(|t| phase(t.elapsed().as_secs_f64())) {
+            Some("idle" | "rest") => false,
+            Some("one") => slot == 0,
+            _ => true,
+        }
+    }
+
+    #[derive(Clone, serde::Serialize)]
+    pub(super) struct Sample {
+        phase: &'static str,
+        slot: usize,
+        seconds: f64,
+        received: u64,
+        decoded: u64,
+        presented: u64,
+        superseded: u64,
+        dropped: u64,
+        rescaled: u64,
+        frame: (u32, u32),
+        destination: (u32, u32),
+        p95_ms: f64,
+        gaps: usize,
+        first_packet_to_renderer_ms: f64,
+        decode_ms: f64,
+        paint_calls: u64,
+    }
+
+    pub(super) fn snapshot() -> Vec<Sample> {
+        REPORTS.lock().unwrap().clone()
+    }
+
+    pub(crate) fn observe(
+        label: &str,
+        end: Instant,
+        seconds: f64,
+        received: u64,
+        stats: &oink_present::Stats,
+        p95_ms: f64,
+        gaps: usize,
+    ) {
+        let Some(slot) = super::slot_from_label(label) else {
+            return;
+        };
+        let count = oink_present::TRIAL_PAINT[slot].load(std::sync::atomic::Ordering::Relaxed);
+        let paint_calls = count.saturating_sub(PAINT_BASE[slot].swap(count, std::sync::atomic::Ordering::Relaxed));
+        let Some(epoch) = EPOCH.get() else { return };
+        let end = end.saturating_duration_since(*epoch).as_secs_f64();
+        let Some(stage) = phase(end) else { return };
+        if phase(end - seconds) != Some(stage) {
+            return;
+        }
+        REPORTS.lock().unwrap().push(Sample {
+            phase: stage,
+            paint_calls,
+            first_packet_to_renderer_ms: stats.total.mean_ms(stats.presented),
+            decode_ms: stats.decode.mean_ms(stats.decoded),
+            slot,
+            seconds,
+            received,
+            decoded: stats.decoded,
+            presented: stats.presented,
+            superseded: stats.superseded,
+            dropped: stats.dropped,
+            rescaled: stats.scaled,
+            frame: stats.picture,
+            destination: stats.destination,
+            p95_ms,
+            gaps,
+        });
+    }
 }

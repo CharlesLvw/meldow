@@ -34,8 +34,13 @@ try {
     }
     if (Test-Path -LiteralPath $ready) {
         $measure = Join-Path (Split-Path $PSScriptRoot -Parent) 'measure-windows.ps1'
-        & powershell.exe -NoProfile -File $measure -Seconds 15 -OutFile (Join-Path $out 'resources.csv')
-        if ($LASTEXITCODE -ne 0) { Write-Warning 'Resource counters unavailable' }
+        & powershell.exe -NoProfile -File $measure -Seconds 135 -OutFile (Join-Path $out 'resources.csv')
+        if ($LASTEXITCODE -ne 0) { throw 'Resource sampling failed.' }
+        # The sampler creates a fresh CSV immediately before starting its timer.
+        $start = (Get-Item -LiteralPath (Join-Path $out 'resources.csv')).CreationTimeUtc
+        $offset = ($start - (Get-Item -LiteralPath $ready).LastWriteTimeUtc).TotalSeconds
+        [ordered]@{sampler_offset_s=$offset;idle_s=6;one_s=60;four_s=60;rest_s=6} |
+            ConvertTo-Json | Out-File -Encoding ascii -NoClobber -FilePath (Join-Path $out 'timing.json')
     }
     & powershell.exe -NoProfile -File $probe -ViewerProcessId $ui.Id -TimeoutSeconds 120 -ReadyFile $ready -OutFile $result
     if ($LASTEXITCODE -ne 0) {
@@ -65,7 +70,7 @@ try {
     $summary = Join-Path $work 'receiver-summary.json'
     if (Test-Path -LiteralPath $summary) {
         Copy-Item -LiteralPath $summary -Destination $out
-        Get-Content -LiteralPath $summary -Raw | Write-Output
+        Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json | Select-Object -ExcludeProperty periods | ConvertTo-Json -Depth 5
     }
     Remove-Item -LiteralPath $work -Recurse -ErrorAction SilentlyContinue
 }
