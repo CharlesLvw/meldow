@@ -29,12 +29,15 @@ function ExtendIcon({ stop = false }: { stop?: boolean }) {
 export function DisplayAction({ display, devices }: { display: Display; devices: Device[] }) {
   const copy = labels[useLanguage()];
   const current = devices.find(d => display.active.has(d.id));
-  const busy = !!display.pending || display.live.sessions.some(s => s.state === 'connecting');
+  // Nothing connects while the window picker is only waiting for its driver.
+  const connecting = (!!display.pending && display.pending.use !== 'windows')
+    || display.live.sessions.some(s => s.state === 'connecting');
+  const busy = connecting || !!display.pending;
   if (current) {
     const target = deviceLabel(devices, current.id);
     return <Tooltip interactive={false} content={copy.stop + ' · ' + target}>
       <button className="mw-extend" data-live="" type="button" onClick={() => display.stop(current.id)}
-        aria-label={copy.stop + ' · ' + target}><ExtendIcon stop/>{busy ? copy.waiting : copy.stop}</button>
+        aria-label={copy.stop + ' · ' + target}><ExtendIcon stop/>{connecting ? copy.waiting : copy.stop}</button>
     </Tooltip>;
   }
   const peers = devices.filter(d => d.group === 'online');
@@ -49,7 +52,7 @@ export function DisplayAction({ display, devices }: { display: Display; devices:
   if (!actions.length && peers.length && display.lookup === 'ready') return null;
   if (actions.length > 1) {
     return <DropdownMenu placement="bottom-end" matchTriggerWidth={false}
-      trigger={<button className="mw-extend" type="button" disabled={busy}><ExtendIcon/>{busy ? copy.waiting : copy.extend}<Icon name="chevron-down"/></button>}>
+      trigger={<button className="mw-extend" type="button" disabled={busy}><ExtendIcon/>{connecting ? copy.waiting : copy.extend}<Icon name="chevron-down"/></button>}>
       {actions.map(action => <MenuItem key={action.id + action.direction} icon={<ExtendIcon/>}
         onSelect={() => display.start(action.id, action.direction)}>
         {action.label}
@@ -67,7 +70,7 @@ export function DisplayAction({ display, devices }: { display: Display; devices:
   return <Tooltip interactive={false} content={hint}>
     <button className="mw-extend" type="button" disabled={busy} aria-description={hint}
       data-unavailable={!target || !!target.issue || undefined} onClick={press}>
-      <ExtendIcon/>{busy ? copy.waiting : target?.direction === 'show' ? copy.show : copy.extend}
+      <ExtendIcon/>{connecting ? copy.waiting : target?.direction === 'show' ? copy.show : copy.extend}
     </button>
   </Tooltip>;
 }

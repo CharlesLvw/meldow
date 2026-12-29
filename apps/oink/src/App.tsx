@@ -678,7 +678,7 @@ export function App() {
         onEditAddress: id => { const device=devices.find(d=>d.id===id); if(device)void address.open(device); },
         onExtendScreen: view === 'main' && !display.independent.busy ? display.start : undefined,
         windowPeers: display.independent.peers,
-        onWindows: display.independent.select,
+        onWindows: display.independent.open,
         hostingWindows: !!display.independent.host,
         onStopExtendScreen: display.stop,
         activeExtendedScreens: display.active,

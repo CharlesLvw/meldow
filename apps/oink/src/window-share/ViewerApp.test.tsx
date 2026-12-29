@@ -8,7 +8,7 @@ import type { NativeStatus, WindowSession } from './types';
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
   minimize: vi.fn(), networkSettings: vi.fn(),
-  ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(),
+  ready: vi.fn(), close: vi.fn(), listen: vi.fn(), unlisten: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
   pause: null as null | ((event: { payload: string }) => void),
@@ -19,17 +19,21 @@ const native = vi.hoisted(() => ({
 vi.mock('./api', () => ({ viewer: native }));
 vi.mock('../api/client', () => ({ shell: { ready: native.ready, close: native.close } }));
 vi.mock('../window/ready', () => ({ revealWhenReady: () => () => {} }));
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn(async (name: string, callback: (event: { payload: never }) => void) => {
-    if (name === 'viewer-session') native.session = callback as (event: { payload: WindowSession }) => void;
-    if (name === 'viewer-native') native.picture = callback as (event: { payload: NativeStatus }) => void;
-    if (name === 'viewer-paused') native.pause = callback as (event: { payload: string }) => void;
-    if (name === 'viewer-start-visible') native.startVisible = callback as (event: { payload: boolean }) => void;
-    if (name === 'viewer-fullscreen') native.screen = callback as (event: { payload: boolean }) => void;
-    if (name === 'viewer-toolbar') native.toolbar = callback as (event: { payload: boolean }) => void;
-    return native.unlisten;
-  }),
-}));
+async function listen(name: string, callback: (event: { payload: never }) => void, label?: string) {
+  native.listen(name, label);
+  if (name === 'viewer-session') native.session = callback as (event: { payload: WindowSession }) => void;
+  if (name === 'viewer-native') native.picture = callback as (event: { payload: NativeStatus }) => void;
+  if (name === 'viewer-paused') native.pause = callback as (event: { payload: string }) => void;
+  if (name === 'viewer-start-visible') native.startVisible = callback as (event: { payload: boolean }) => void;
+  if (name === 'viewer-fullscreen') native.screen = callback as (event: { payload: boolean }) => void;
+  if (name === 'viewer-toolbar') native.toolbar = callback as (event: { payload: boolean }) => void;
+  return native.unlisten;
+}
+// As in the package: without a window's label it hears the events of all windows.
+vi.mock('@tauri-apps/api/event', () => ({ listen: (name: string, callback: () => void) => listen(name, callback) }));
+vi.mock('@tauri-apps/api/webviewWindow', () => ({ getCurrentWebviewWindow: () => ({
+  listen: (name: string, callback: () => void) => listen(name, callback, 'viewer-1'),
+}) }));
 vi.mock('oink-ui', () => ({
   OinkProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
   Button: ({ children, onClick }: { children: ReactNode; onClick: () => void }) =>
@@ -100,7 +104,7 @@ async function openViewer() {
   let view: ReturnType<typeof render>;
   await act(async () => {
     view = render(<ViewerApp />);
-    await import('@tauri-apps/api/event');
+    await import('@tauri-apps/api/webviewWindow');
   });
   return view!;
 }
@@ -108,6 +112,15 @@ async function openViewer() {
 async function publishSession(next: WindowSession) {
   await act(async () => { native.session?.({ payload: next }); });
 }
+
+it('hears the events of its own window only, until it is gone', async () => {
+  const view = await openViewer();
+  expect(native.listen.mock.calls).toEqual(['viewer-session', 'viewer-native', 'viewer-toolbar', 'viewer-fullscreen',
+    'viewer-paused', 'viewer-start-visible'].map(name => [name, 'viewer-1']));
+  expect(native.unlisten).not.toHaveBeenCalled();
+  view.unmount();
+  expect(native.unlisten).toHaveBeenCalledTimes(6);
+});
 
 it('keeps the answered receiver and its deadline alive when the native session clears the offer', async () => {
   const view = await openViewer();
@@ -469,7 +482,7 @@ it('helps a Mac receiver allow local networking without asking it to start an ex
   const view = await openViewer();
   const alert = view.getByRole('alert');
   expect(alert.textContent).toContain('Local Network');
-  expect(alert.textContent).toContain('send the window again from the original Mac');
+  expect(alert.textContent).toContain('send the window again from the original computer');
   expect(alert.textContent).not.toContain('extended display');
   fireEvent.click(view.getByRole('button', { name: 'Open Local Network Settings' }));
   expect(native.networkSettings).toHaveBeenCalledOnce();
@@ -494,7 +507,7 @@ it('shows a later native track without a second offer and returns only that wind
   await publishPicture({ playing: true, presented_revision: 1, error: null });
   expect(latest().media_ready).toBe(true);
   expect(view.queryByRole('status')).toBeNull();
-  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Return to original Mac' })); });
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Send back' })); });
   expect(native.stop).toHaveBeenCalledExactlyOnceWith();
 });
 
@@ -514,7 +527,7 @@ it('reports a failed independent window without giving a four-track offer to the
   expect(Peer.instances).toHaveLength(0);
   expect(native.answer).not.toHaveBeenCalled();
   expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
-  const error = 'This window could not be displayed. Close it and send it again from the original Mac.';
+  const error = 'This window could not be displayed. Close it and send it again from the original computer.';
   expect(view.getByRole('alert').textContent).toBe(error);
   await publishSession({ ...appWindow(), state: 'closed' });
   expect(native.close).not.toHaveBeenCalled();

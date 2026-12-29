@@ -24,7 +24,7 @@ function WindowsIcon() {
 }
 
 export function IndependentAction({ control, devices }: { control: Control; devices: Device[] }) {
-  const { peers, select, host, sent, issue } = control;
+  const { peers, open, host, sent, issue, waiting } = control;
   if (issue) return <Tooltip interactive={false} content={issue}>
     <button className="mw-extend mw-windows" type="button" data-unavailable="" aria-label={tr('独立窗口')}
       aria-description={issue} onClick={() => toast.info({ id: 'independent-unavailable', title: issue })}>
@@ -35,13 +35,13 @@ export function IndependentAction({ control, devices }: { control: Control; devi
   const choose = peers.length > 1;
   const label = host ? tr('管理独立窗口') : tr('独立窗口');
   const button = <button className="mw-extend mw-windows" type="button" data-live={host ? '' : undefined}
-    aria-label={label} onClick={choose ? undefined : () => select(peers[0])}>
+    aria-label={label} disabled={waiting} onClick={choose ? undefined : () => open(peers[0])}>
     <WindowsIcon/><span>{tr('独立窗口')}</span>
     {host && sent.length > 0 && <b>{sent.length}</b>}
     {choose && <Icon name="chevron-down"/>}
   </button>;
   if (choose) return <DropdownMenu placement="bottom-end" matchTriggerWidth={false} trigger={button}>
-    {peers.map(id => <MenuItem key={id} icon={<WindowsIcon/>} onSelect={() => select(id)}>
+    {peers.map(id => <MenuItem key={id} icon={<WindowsIcon/>} onSelect={() => open(id)}>
       {tr('在「{0}」上使用独立窗口', deviceLabel(devices, id))}
     </MenuItem>)}
   </DropdownMenu>;
@@ -85,6 +85,7 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
   const [opening, setOpening] = useState(false);
   const [windows, setWindows] = useState<SharedWindow[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  const [menus, setMenus] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const running = useRef(false);
@@ -133,7 +134,9 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
     else if (managedHost.current) select(null);
   }, [host?.id, busy, select]);
 
-  // Enumerate only in this Mac's open manager. The receiver sees only sent windows.
+  useEffect(() => { void windowShare.independentWindowMenus().then(setMenus).catch(() => {}); }, []);
+
+  // Enumerate only in this computer's open manager. The receiver sees only sent windows.
   useEffect(() => {
     if (missing) {
       preparing.current?.abort();
@@ -246,8 +249,8 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
           <WindowLabel win={s.source_window} load={loadIcon}/>
           {s.state === 'connecting' && <span role="status">{tr('正在连接')}</span>}
           <Button size="sm" disabled={!!busy} loading={busy === s.id}
-            aria-label={tr('将「{0}」送回 Mac', name(s.source_window))}
-            onClick={() => void run(s.id, () => windowShare.stop(s.id))}>{tr('送回 Mac')}</Button>
+            aria-label={tr('将「{0}」送回本机', name(s.source_window))}
+            onClick={() => void run(s.id, () => windowShare.stop(s.id))}>{tr('送回本机')}</Button>
         </div>)}</div>
       </section>}
       {!missing && <section>
@@ -257,7 +260,7 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
         </div>
         {listError ? <p role="alert">{tr('无法更新窗口列表')} · {listError}</p>
           : !available ? <p role="status">{tr('正在查找窗口…')}</p>
-          : available.length === 0 ? <p>{tr('在 Mac 上打开要发送的窗口，然后刷新列表。')}</p>
+          : available.length === 0 ? <p>{tr('在这台电脑上打开要发送的窗口，然后刷新列表。')}</p>
           : <div className="iw-list">{available.map(w => <div className="iw-row" key={windowKey(w)}>
             <WindowLabel win={w} load={loadIcon}/>
             <Button size="sm" disabled={(!!host && !connected) || !!busy || waiting} loading={busy === windowKey(w)}
@@ -265,6 +268,7 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
               onClick={() => start(w)}>{tr('发送')}</Button>
           </div>)}</div>}
       </section>}
+      {!menus && <p>{tr('这个 Windows 版本投过去的画面里没有下拉菜单和弹出窗口，Windows 11 24H2 起才有。')}</p>}
     </div>
   </Dialog>;
 }

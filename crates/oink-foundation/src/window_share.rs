@@ -345,6 +345,10 @@ pub struct WindowSession {
     /// Viewer only: the icon of the window's application. See [`valid_icon`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<Arc<str>>,
+    /// Viewer only: the source's window is minimized, and so is the viewer's
+    /// until the person brings that one back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
 }
 impl WindowSession {
     /// The person brings the window here with the pointer, or just did.

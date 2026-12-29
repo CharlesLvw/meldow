@@ -35,6 +35,8 @@ export interface WindowSession {
   released?: WindowRelease | null;
   /** Viewer only: the icon of the window's application, a PNG as Base64 text. */
   icon?: string | null;
+  /** Viewer only: the source's window is minimized, and so is the viewer's until the person brings that one back. */
+  minimized?: boolean;
 }
 /** The pointer in the units of the viewer's system. `share` is what `held` was. */
 export interface WindowRelease { x: number; y: number; share: number }

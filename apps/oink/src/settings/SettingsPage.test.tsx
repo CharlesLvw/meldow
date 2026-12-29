@@ -20,7 +20,7 @@ beforeAll(() => {
   HTMLElement.prototype.scrollTo = () => {};
   HTMLElement.prototype.scrollIntoView = () => {};
 });
-afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('boot', null); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('audio',null); });
+afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('boot', null); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('audio',null); agent.adopt('displayDriver',null); });
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
 const perms: Record<PermissionId, PermState> = { accessibility: 'granted', network: 'not_required', files: 'granted', audio: 'granted', screen: 'granted' };
 const view = (platform: 'mac' | 'win' = 'mac', settings = prefs) => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={settings} capsIme={false} query="" jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
@@ -341,13 +341,17 @@ it.each([
 });
 
 it.each([
-  ['zh-Hans','把窗口拖到另一台电脑',['拖到屏幕边缘，再按 ⌘ 或 Ctrl','先按住右侧 ⌘ 或 Ctrl 再拖','不按键，顶住屏幕边缘半秒']],
-  ['en','Drag windows to another computer',['At the edge, press ⌘ or Ctrl','Hold right ⌘ or Ctrl, then drag','No key, push for half a second']],
-] as const)('offers three ways to drag a window to another computer in %s', async (language,label,ways) => {
+  ['zh-Hans','mac','把窗口拖到另一台电脑',['拖到屏幕边缘，再按 ⌘ 或 Ctrl','先按住右侧 ⌘ 或 Ctrl 再拖','不按键，顶住屏幕边缘半秒']],
+  ['en','mac','Drag windows to another computer',['At the edge, press ⌘ or Ctrl','Hold right ⌘ or Ctrl, then drag','No key, push for half a second']],
+  ['zh-Hans','win','把窗口拖到另一台电脑',['拖到屏幕边缘，再按 Ctrl','先按住右侧 Ctrl 再拖','不按键，顶住屏幕边缘半秒']],
+  ['en','win','Drag windows to another computer',['At the edge, press Ctrl','Hold right Ctrl, then drag','No key, push for half a second']],
+] as const)('offers three ways to drag a window to another computer in %s on %s', async (language,platform,label,ways) => {
   setLanguage(language);
-  agent.adopt('boot',{platform:'macos',version:'1.0.0-test',build:null,backend:'agent'});
+  agent.adopt('boot',{platform:platform==='mac'?'macos':'windows',version:'1.0.0-test',build:null,backend:'agent'});
+  vi.spyOn(backend,'displayDriverStatus').mockResolvedValue({state:'installed',confirmed:true});
   const set=vi.fn();
-  const {container}=render(view('mac',{...prefs,set}));
+  const {container}=render(view(platform,{...prefs,set}));
+  await waitFor(()=>expect(container.querySelector('[data-item="windowDrag"]')).not.toBeNull());
   const row=container.querySelector<HTMLElement>('[data-item="windowDrag"]')!;
   const select=within(row).getByRole('combobox',{name:label});
   expect(select.textContent).toContain(ways[0]);

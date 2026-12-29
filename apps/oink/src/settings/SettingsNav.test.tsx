@@ -74,13 +74,18 @@ it('lists the file service permission and the uninstall only in a build that shi
 });
 
 it.each([
-  ['mac', '1.0.0-test', true],
-  ['mac', '1.0.0', false],
-  ['win', '1.0.0-test', false],
-] as const)('lists dragging windows across only where they can be given away: %s, version %s', (platform, version, listed) => {
+  ['mac', '1.0.0-test', null, true],
+  ['mac', '1.0.0', null, false],
+  ['win', '1.0.0-test', 'installed', true],
+  ['win', '1.0.0-test', 'not_installed', true],
+  ['win', '1.0.0-test', 'unsupported', false],
+  ['win', '1.0.0-test', null, false],
+  ['win', '1.0.0', 'installed', false],
+] as const)('lists dragging windows across only where they can be given away: %s, version %s, driver %s', (platform, version, driver, listed) => {
   setLanguage('en');
   const { entries } = settingsIndex(platform, '', {
     ...agent.get(), boot: { platform: platform === 'mac' ? 'macos' : 'windows', version, build: null, backend: 'agent' },
+    displayDriver: driver && { state: driver, confirmed: false },
   }, true);
   expect(entries.flatMap(section => section.groups.flatMap(group => group.items.map(item => item.id))).includes('windowDrag')).toBe(listed);
 });

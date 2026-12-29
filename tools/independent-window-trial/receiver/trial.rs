@@ -450,6 +450,7 @@ fn session(i: usize) -> WindowSession {
         held: None,
         released: None,
         icon: None,
+        minimized: false,
     }
 }
 

@@ -579,6 +579,7 @@ mod startup_tests {
             held: None,
             released: None,
             icon: None,
+            minimized: false,
         }
     }
 

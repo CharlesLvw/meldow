@@ -89,49 +89,37 @@ export function ViewerApp() {
 
   useEffect(() => {
     let stopped = false;
-    let unlisten: (() => void) | undefined;
-    let unlistenNative: (() => void) | undefined;
-    let unlistenFullscreen: (() => void) | undefined;
-    let unlistenToolbar: (() => void) | undefined;
-    let unlistenPaused: (() => void) | undefined;
-    let unlistenVisible: (() => void) | undefined;
+    const unlisten: (() => void)[] = [];
     let pending: WindowSession | null = null;
     const stopReveal = revealWhenReady(() => { void shell.ready(); });
     document.documentElement.dataset.view = 'viewer';
     void (async () => {
-      const { listen } = await import('@tauri-apps/api/event');
-      unlisten = await listen<WindowSession>('viewer-session', event => {
-        pending = retainInitialOffer(pending, event.payload);
-        if (!stopped) setSession(current => retainInitialOffer(current, event.payload));
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      const own = getCurrentWebviewWindow();
+      // The plain `listen` also hears what is sent to every other viewer of this process.
+      const on = async <T,>(name: string, receive: (payload: T) => void) => {
+        if (stopped) return;
+        const off = await own.listen<T>(name, event => { if (!stopped) receive(event.payload); });
+        if (stopped) off();
+        else unlisten.push(off);
+      };
+      await on<WindowSession>('viewer-session', next => {
+        pending = retainInitialOffer(pending, next);
+        setSession(current => retainInitialOffer(current, next));
       });
-      if (stopped) { unlisten(); return; }
       // Sent only while the window presents natively, from more than one
       // thread: the highest sequence is the truth, whatever arrives last.
-      unlistenNative = await listen<NativeStatus>('viewer-native', event => {
-        if (!stopped) setNativeStatus(current => newerNativeStatus(current, event.payload));
-      });
-      if (stopped) { unlistenNative(); return; }
+      await on<NativeStatus>('viewer-native', next => setNativeStatus(current => newerNativeStatus(current, next)));
       // The remote input route can consume pointer events, so the window reports them.
-      unlistenToolbar = await listen<boolean>('viewer-toolbar', event => {
-        if (!stopped) setControls(event.payload);
-      });
-      if (stopped) { unlistenToolbar(); return; }
+      await on<boolean>('viewer-toolbar', setControls);
       // AppKit also lets the user enter and exit full screen using the system controls.
-      unlistenFullscreen = await listen<boolean>('viewer-fullscreen', event => {
-        if (!stopped) {
-          setFullscreen(event.payload);
-          setControls(false);
-        }
+      await on<boolean>('viewer-fullscreen', next => {
+        setFullscreen(next);
+        setControls(false);
       });
-      if (stopped) { unlistenFullscreen(); return; }
-      unlistenPaused = await listen<string>('viewer-paused', event => {
-        if (!stopped) setPausedId(event.payload);
-      });
-      if (stopped) { unlistenPaused(); return; }
-      unlistenVisible = await listen<boolean>('viewer-start-visible', event => {
-        if (!stopped) setStartVisible(event.payload);
-      });
-      if (stopped) { unlistenVisible(); return; }
+      await on<string>('viewer-paused', setPausedId);
+      await on<boolean>('viewer-start-visible', setStartVisible);
+      if (stopped) return;
       const attached = await viewer.attach();
       if (stopped) return;
       setLanguage(attached.language);
@@ -142,7 +130,7 @@ export function ViewerApp() {
       setSession(current => retainInitialOffer(current,
         pending ? retainInitialOffer(attached.session, pending) : attached.session));
     })().catch(() => { if (!stopped) setError(tr('无法打开共享窗口')); });
-    return () => { stopped = true; stopReveal(); unlisten?.(); unlistenNative?.(); unlistenToolbar?.(); unlistenFullscreen?.(); unlistenPaused?.(); unlistenVisible?.(); };
+    return () => { stopped = true; stopReveal(); unlisten.forEach(off => off()); };
   }, []);
 
   const changeFullscreen = useCallback((next: boolean) => {
@@ -218,7 +206,7 @@ export function ViewerApp() {
     // The native picture ended (decoder, device or connection): so does the session.
     if (!native || !nativeStatus?.error || ended) return;
     setError(nativeStatus.error === 'window_presentation_unavailable'
-      ? tr('无法显示独立窗口，请关闭后从原 Mac 重新发送。') : tr('窗口连接已中断'));
+      ? tr('无法显示独立窗口，请关闭后从原电脑重新发送。') : tr('窗口连接已中断'));
     void viewer.stop(false).catch(() => {});
   }, [native, nativeStatus?.error, ended]);
   useEffect(() => {
@@ -318,7 +306,7 @@ export function ViewerApp() {
         {session?.error && <p className="window-viewer__detail">{shareErrorText(session.error)}</p>}
         {networkBlocked && <>
           <p className="window-viewer__detail">{independent
-            ? tr('请在这台 Mac 的“系统设置 › 隐私与安全性 › 本地网络”中允许 Meldow，然后从原 Mac 重新发送窗口。')
+            ? tr('请在这台 Mac 的“系统设置 › 隐私与安全性 › 本地网络”中允许 Meldow，然后从原电脑重新发送窗口。')
             : tr('macOS 还没有允许 Meldow 使用本地网络。如果屏幕上有 macOS 的询问，请点“允许”；否则请在“系统设置 › 隐私与安全性 › 本地网络”中打开每一个 Meldow。然后重新开启扩展屏。')}</p>
           <Button size="sm" onClick={() => { void viewer.networkSettings().catch(() => {}); }}>{tr('打开本地网络设置')}</Button>
         </>}
@@ -344,7 +332,7 @@ export function ViewerApp() {
           {fullscreen ? tr('退出全屏') : tr('全屏')}
         </Button>}
         <Button size="sm" className="window-viewer__stop" onClick={() => { void viewer.stop().catch(() => { void shell.close(); }); }}>
-          {ended ? tr('关闭') : display ? tr('停止扩展屏') : independent ? tr('送回原 Mac') : tr('停止共享窗口')}
+          {ended ? tr('关闭') : display ? tr('停止扩展屏') : independent ? tr('送回原电脑') : tr('停止共享窗口')}
         </Button>
       </span>
     </footer>

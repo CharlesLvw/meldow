@@ -41,7 +41,7 @@ const available = { state: 'available' } as const;
 const hidden = { state: 'not_offered' } as const;
 function state(): ComponentProps<typeof DisplayAction>['display'] {
   return {
-    independent: { peers: [], issue: undefined, host: undefined, sent: [], selected: null, select: vi.fn(), busy: false },
+    independent: { peers: [], issue: undefined, host: undefined, sent: [], selected: null, select: vi.fn(), open: vi.fn(), waiting: false, busy: false },
     lookup: 'ready', live: { localDeviceId: local.id, sessions: [] }, driverPrompt: null,
     status: new Map([first, second].map(({ id }) => [id, { peer: id, give: available, show: hidden }])),
     active: new Set<string>(), start: vi.fn(), stop: vi.fn(), setAccess: vi.fn(), saving: null, pending: null, grants: [],

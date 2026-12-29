@@ -6,11 +6,14 @@ import { OinkProvider, toast } from 'oink-ui';
 import { api } from '../api/client';
 import { agent } from '../api/store';
 import { transport } from '../api/transport';
-import type { PermissionItem } from '../api/types';
+import type { DisplayDriverStatus, PermissionItem } from '../api/types';
 import type { Device } from '../devices/types';
 import { setLanguage, tr } from '../i18n';
 import { DisplayAction } from '../workspace/Workspace';
+import { labels } from '../workspace/labels';
+import { DisplaySourceSetup } from './DisplaySourceSetup';
 import { windowShare } from './api';
+import type { DisplayDirections } from './extendScreen';
 import { IndependentAction, IndependentDialog } from './IndependentWindows';
 import type { SharedWindow, WindowSession } from './types';
 import { useDisplayWorkspace } from './useDisplayWorkspace';
@@ -18,6 +21,10 @@ import { useDisplayWorkspace } from './useDisplayWorkspace';
 const mac = { id: 'a'.repeat(64), group: 'self', os: 'mac', name: 'Local' } as Device;
 const pc = { id: 'b'.repeat(64), group: 'online', os: 'win', name: 'Studio' } as Device;
 const peerMac = { ...mac, id: 'd'.repeat(64), group: 'online' as const, name: 'Laptop' };
+const fromPc = [{ ...pc, group: 'self' }, peerMac] as Device[];
+const available = { state: 'available' } as const;
+const hidden = { state: 'not_offered' } as const;
+const driver = (state: DisplayDriverStatus['state'], confirmed = false): DisplayDriverStatus => ({ state, confirmed });
 const rect = { x: 1440, y: 0, width: 1920, height: 1080 };
 const choices = [1, 2, 3, 4, 5].map((id): SharedWindow => ({ id, pid: 100 + id, rect,
   app_name: 'Editor', title: 'Notes ' + id }));
@@ -39,6 +46,7 @@ function Workspace({ devices = [mac, pc], platform = 'mac', permissions = [], te
     {!control.busy && <DisplayAction display={display} devices={devices}/>}
     {control.selected && <IndependentDialog control={control} peer={control.selected}
       devices={devices} permissions={permissions} container={null}/>}
+    {display.driverPrompt && <DisplaySourceSetup {...display.driverPrompt} container={null}/>}
   </OinkProvider>;
 }
 
@@ -64,6 +72,8 @@ beforeEach(() => {
   });
   vi.spyOn(windowShare, 'independentWindows').mockResolvedValue(choices);
   vi.spyOn(windowShare, 'independentWindowIcons').mockResolvedValue([]);
+  vi.spyOn(windowShare, 'independentWindowMenus').mockResolvedValue(true);
+  vi.spyOn(api, 'displayDriverStatus').mockResolvedValue(driver('installed', true));
   vi.spyOn(windowShare, 'independentSend').mockImplementation(async (peer, win) => { publish({ ...item(win), peer }); return null; });
   vi.spyOn(windowShare, 'stop').mockImplementation(async id => {
     const affected = id === host.id ? [...choices.map(item), host] : choices.map(item).filter(s => s.id === id);
@@ -75,15 +85,24 @@ beforeEach(() => {
 afterEach(() => { cleanup(); toast.dismiss(); agent.reset(); vi.restoreAllMocks(); setLanguage('en'); });
 const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }));
 
+/** A Windows computer that can give its windows to the Mac beside it. */
+const pcCanGive = () => {
+  vi.mocked(windowShare.independentPeers).mockResolvedValue([peerMac.id]);
+  vi.mocked(windowShare.directions).mockResolvedValue([{ peer: peerMac.id, give: available, show: available }]);
+};
+
 it.each([
-  { language: 'en', target: pc }, { language: 'zh-Hans', target: pc },
-  { language: 'en', target: peerMac }, { language: 'zh-Hans', target: peerMac },
-] as const)('opens directly and sends five windows to $target.os before returning each one in $language', async ({ language, target }) => {
+  { language: 'en', source: 'mac', target: pc }, { language: 'zh-Hans', source: 'mac', target: pc },
+  { language: 'en', source: 'mac', target: peerMac }, { language: 'zh-Hans', source: 'mac', target: peerMac },
+  { language: 'en', source: 'win', target: peerMac }, { language: 'zh-Hans', source: 'win', target: peerMac },
+] as const)('opens directly and sends five windows from $source to $target.os before returning each one in $language', async ({ language, source, target }) => {
   setLanguage(language);
-  vi.mocked(windowShare.independentPeers).mockResolvedValue([target.id]);
-  render(<Workspace devices={[mac, target]} testBuild/>);
+  if (source === 'win') pcCanGive();
+  else vi.mocked(windowShare.independentPeers).mockResolvedValue([target.id]);
+  render(<Workspace platform={source} devices={source === 'win' ? fromPc : [mac, target]} testBuild/>);
   await click(tr('独立窗口'));
   await screen.findByRole('button', { name: tr('发送「{0}」', choices[0].title) });
+  expect(screen.queryByText(/Windows 11 24H2/)).toBeNull();
   expect(windowShare.independentSend).not.toHaveBeenCalled();
   expect(windowShare.independentStart).not.toHaveBeenCalled();
   expect(windowShare.start).not.toHaveBeenCalled();
@@ -94,9 +113,9 @@ it.each([
   expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(target.id);
   await click(tr('发送「{0}」', 'Notes 5'));
   expect(windowShare.independentSend).toHaveBeenCalledTimes(5);
-  expect(await screen.findByRole('button', { name: tr('将「{0}」送回 Mac', 'Notes 5') })).toBeTruthy();
+  expect(await screen.findByRole('button', { name: tr('将「{0}」送回本机', 'Notes 5') })).toBeTruthy();
   expect(screen.getByRole('button', { name: tr('管理独立窗口'), hidden: true }).textContent).not.toContain('/4');
-  await click(tr('将「{0}」送回 Mac', 'Notes 2'));
+  await click(tr('将「{0}」送回本机', 'Notes 2'));
   expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(item(choices[1]).id);
   await click(tr('发送「{0}」', 'Notes 2'));
   await click(tr('完成'));
@@ -151,16 +170,17 @@ it('requires a compatible Windows peer and keeps the existing extended display i
   expect(windowShare.independentStart).not.toHaveBeenCalled();
 });
 
-it('explains an incompatible Mac in a test build without opening windows, and refreshes after reconnect', async () => {
+it.each([
+  ['mac', [mac, peerMac]], ['win', fromPc],
+] as const)('explains an incompatible Mac in a test build on %s without opening windows, and refreshes after reconnect', async (platform, members) => {
+  const devices = [...members];
   const hint = vi.spyOn(toast, 'info');
+  pcCanGive();
   vi.mocked(windowShare.independentPeers).mockResolvedValue([]);
-  vi.mocked(windowShare.directions).mockResolvedValue([
-    { peer: peerMac.id, give: { state: 'available' }, show: { state: 'available' } },
-  ]);
-  const view = render(<Workspace devices={[mac, peerMac]}/>);
+  const view = render(<Workspace platform={platform} devices={devices}/>);
   await screen.findByRole('button', { name: 'Extend display' });
   expect(screen.queryByRole('button', { name: 'Separate windows' })).toBeNull();
-  view.rerender(<Workspace devices={[mac, peerMac]} testBuild/>);
+  view.rerender(<Workspace platform={platform} devices={devices} testBuild/>);
   await click('Separate windows');
   expect(hint).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining('connected directly') }));
   expect(windowShare.independentStart).not.toHaveBeenCalled();
@@ -191,6 +211,96 @@ it('explains a paused Mac and keeps offline devices out of the target list', asy
   expect(windowShare.independentStart).not.toHaveBeenCalled();
   await click('Send Notes 1');
   await waitFor(() => expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(peerMac.id));
+});
+
+it.each(['en', 'zh-Hans'] as const)('asks a Windows source for its driver before the picker opens in %s', async language => {
+  setLanguage(language);
+  pcCanGive();
+  vi.mocked(api.displayDriverStatus).mockResolvedValue(driver('not_installed'));
+  vi.spyOn(api, 'installDisplayDriver').mockResolvedValue(driver('installed'));
+  vi.spyOn(api, 'confirmDisplayDriver').mockResolvedValue(driver('installed', true));
+  render(<Workspace platform="win" devices={fromPc}/>);
+  await click(tr('独立窗口'));
+  await click(tr('安装'));
+  await screen.findByRole('dialog', { name: tr('检查扩展屏兼容性') });
+  // The desktop goes nowhere, so neither the dialog nor the other button may say so.
+  expect(screen.queryByText(tr('点击“保留”后，本机桌面将扩展到「{0}」。', peerMac.name))).toBeNull();
+  expect(screen.queryByText(labels[language].waiting)).toBeNull();
+  expect(screen.getByRole('button', { name: tr('独立窗口'), hidden: true }).hasAttribute('disabled')).toBe(true);
+  expect(windowShare.independentWindows).not.toHaveBeenCalled();
+  await click(tr('开始检查'));
+  await screen.findByRole('button', { name: tr('发送「{0}」', 'Notes 1') });
+  expect(screen.getAllByRole('dialog')).toHaveLength(1);
+  expect(windowShare.independentStart).not.toHaveBeenCalled();
+  expect(windowShare.start).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['unmanaged', 'Another app installed this driver'], ['unsupported', 'only supports viewing'],
+] as const)('explains why a Windows source with the driver %s cannot give windows', async (state, reason) => {
+  const warning = vi.spyOn(toast, 'warning');
+  pcCanGive();
+  vi.mocked(api.displayDriverStatus).mockResolvedValue(driver(state));
+  render(<Workspace platform="win" devices={fromPc}/>);
+  await click('Separate windows');
+  await waitFor(() => expect(warning).toHaveBeenCalledExactlyOnceWith({
+    title: 'Could not start sharing windows', description: expect.stringContaining(reason),
+  }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(windowShare.independentWindows).not.toHaveBeenCalled();
+});
+
+it.each(['cancel', 'offline'] as const)('opens no picker if the driver check of a Windows source ends with %s', async reason => {
+  pcCanGive();
+  vi.mocked(api.displayDriverStatus).mockResolvedValue(driver('installed'));
+  let kept!: (status: DisplayDriverStatus) => void;
+  vi.spyOn(api, 'confirmDisplayDriver').mockReturnValue(new Promise(resolve => { kept = resolve; }));
+  const view = render(<Workspace platform="win" devices={fromPc}/>);
+  await click('Separate windows');
+  if (reason === 'cancel') await click('Cancel');
+  else {
+    await click('Start check');
+    view.rerender(<Workspace platform="win" devices={[fromPc[0], { ...peerMac, group: 'offline' }]}/>);
+    view.rerender(<Workspace platform="win" devices={fromPc}/>);
+    await act(async () => kept(driver('installed', true)));
+  }
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(await screen.findByRole('button', { name: 'Separate windows' })).toBeTruthy();
+  expect(windowShare.independentWindows).not.toHaveBeenCalled();
+});
+
+it('offers no windows on hardware that can give no picture', async () => {
+  pcCanGive();
+  vi.mocked(windowShare.directions).mockResolvedValue([{ peer: peerMac.id, give: hidden, show: available }]);
+  render(<Workspace platform="win" devices={fromPc} testBuild/>);
+  await screen.findByRole('button', { name: 'Show desktop' });
+  expect(screen.queryByRole('button', { name: 'Separate windows' })).toBeNull();
+});
+
+it('asks who can take the windows of a Windows source again once its hardware has been checked', async () => {
+  let checked!: (rows: DisplayDirections[]) => void;
+  vi.mocked(windowShare.directions).mockResolvedValueOnce([])
+    .mockReturnValueOnce(new Promise(resolve => { checked = resolve; }));
+  vi.mocked(windowShare.independentPeers).mockResolvedValueOnce([]).mockResolvedValue([peerMac.id]);
+  render(<Workspace platform="win" devices={fromPc} testBuild/>);
+  await waitFor(() => expect(windowShare.directions).toHaveBeenCalledTimes(2));
+  expect(windowShare.independentPeers).toHaveBeenCalledOnce();
+  expect(screen.queryByRole('button', { name: 'Separate windows' })).toBeNull();
+  await act(async () => checked([{ peer: peerMac.id, give: available, show: hidden }]));
+  await click('Separate windows');
+  expect(await screen.findByRole('button', { name: 'Send Notes 1' })).toBeTruthy();
+});
+
+it.each([
+  ['en', 'On this version of Windows, menus and pop-ups are missing from the picture. Windows 11 24H2 and later include them.'],
+  ['zh-Hans', '这个 Windows 版本投过去的画面里没有下拉菜单和弹出窗口，Windows 11 24H2 起才有。'],
+] as const)('says in the picker that menus stay behind on older versions of Windows in %s', async (language, text) => {
+  setLanguage(language);
+  pcCanGive();
+  vi.mocked(windowShare.independentWindowMenus).mockResolvedValue(false);
+  render(<Workspace platform="win" devices={fromPc}/>);
+  await click(tr('独立窗口'));
+  expect(await screen.findByText(text)).toBeTruthy();
 });
 
 it('keeps a receiving Mac out of source mode until its final window closes', async () => {
@@ -225,7 +335,6 @@ it('does not let an incoming independent viewer start another display or access 
   render(<Workspace platform="win" devices={[{ ...pc, group: 'self' }, { ...mac, group: 'online' }]}/>);
   await waitFor(() => expect(windowShare.sessions).toHaveBeenCalled());
   expect(screen.queryByRole('button')).toBeNull();
-  expect(windowShare.independentPeers).not.toHaveBeenCalled();
   expect(windowShare.independentWindows).not.toHaveBeenCalled();
 });
 
@@ -359,7 +468,7 @@ it('removes a new empty host after the first send fails and leaves another choic
     return retry;
   });
   await click('Send Notes 3');
-  await screen.findByRole('button', { name: 'Return Notes 3 to Mac' });
+  await screen.findByRole('button', { name: 'Return Notes 3 to this computer' });
   expect(windowShare.independentStart).toHaveBeenCalledTimes(2);
 });
 
@@ -377,7 +486,7 @@ it('never stops a pre-existing host or a simultaneous drop on a failed send', as
   expect(windowShare.independentStart).toHaveBeenCalledTimes(1);
   expect(windowShare.independentStopEmpty).toHaveBeenCalledTimes(1);
   expect(windowShare.stop).not.toHaveBeenCalled();
-  expect(screen.getByRole('button', { name: 'Return Notes 2 to Mac' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Return Notes 2 to this computer' })).toBeTruthy();
 });
 
 it('lists after a grant but still waits for an explicit selection', async () => {
@@ -402,6 +511,13 @@ it('passes only the exact session ID when requesting cleanup of a new empty disp
   const call = vi.spyOn(transport, 'call').mockResolvedValue(true);
   await expect(windowShare.independentStopEmpty(host.id)).resolves.toBe(true);
   expect(call).toHaveBeenCalledExactlyOnceWith({ method: 'independent_stop_empty', params: { session_id: host.id } });
+});
+
+it('asks the local shell whether the picture includes menus', async () => {
+  vi.mocked(windowShare.independentWindowMenus).mockRestore();
+  const shell = vi.spyOn(transport, 'shell').mockResolvedValue(false);
+  await expect(windowShare.independentWindowMenus()).resolves.toBe(false);
+  expect(shell).toHaveBeenCalledExactlyOnceWith('independent_window_menus');
 });
 
 it('batches visible app icons by process, maps replies by identity and falls back on failure', async () => {

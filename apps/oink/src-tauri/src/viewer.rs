@@ -428,6 +428,13 @@ fn shown_here(only: Option<&str>, session: &WindowSession) -> bool {
     }
 }
 
+/// Whether the source's window has just been minimized. One that hangs on the
+/// pointer here stays in the person's hand and follows after the release.
+fn goes_away(before: &WindowSession, now: &WindowSession) -> bool {
+    let away = |session: &WindowSession| session.minimized && session.held.is_none();
+    away(now) && !away(before)
+}
+
 pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
     if value.direction != WindowDirection::Viewer
         || !oink_foundation::window_share::valid_session_id(&value.id)
@@ -440,7 +447,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
     if awaiting_offer(value) {
         return;
     }
-    let (label, create, native_geometry, rename) = {
+    let (label, create, native_geometry, rename, leaves) = {
         let registry = app.state::<Viewers>();
         if registry
             .retired
@@ -457,6 +464,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
             .find(|(_, e)| e.session.id == value.id && e.session.peer == value.peer)
         {
             let rename = entry.group.is_some() && entry.session.source_window.title != value.source_window.title;
+            let leaves = goes_away(&entry.session, value);
             entry.session = value.clone();
             let ended = matches!(value.state, WindowState::Closed | WindowState::Failed);
             if ended {
@@ -473,6 +481,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                 false,
                 entry.native.as_ref().map(NativeViewer::geometry),
                 rename,
+                leaves,
             )
         } else {
             if matches!(value.state, WindowState::Closed | WindowState::Failed) {
@@ -525,7 +534,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     away: None,
                 },
             );
-            (label, true, None, false)
+            (label, true, None, false, false)
         }
     };
     // The backend named the process after the application of its first window.
@@ -545,6 +554,9 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
     let _ = app.emit_to(EventTarget::webview_window(label.clone()), "viewer-session", value);
     let title = rename.then(|| crate::shell::viewer_title(&value.source_window.title, &value.source_window.app_name));
     crate::app::on_main(app, move |app| {
+        if leaves && let Some(window) = app.get_webview_window(&label) {
+            minimize(app, &window);
+        }
         if let Some(title) = title
             && let Some(window) = app.get_webview_window(&label)
         {
@@ -1107,26 +1119,28 @@ pub(crate) async fn viewer_fullscreen(
     result.await.map_err(|_| invalid("the viewer window closed"))?
 }
 
-/// Puts the window away. The session and the source's display stay as they are.
 #[tauri::command]
 pub(crate) async fn viewer_minimize(app: AppHandle, window: WebviewWindow, generation: u32) -> Result<(), ApiError> {
     session(&app, &window, generation)?;
-    crate::app::on_main(&app, move |app| {
-        #[cfg(target_os = "macos")]
-        macos::minimize(app, &window);
-        #[cfg(windows)]
-        if let Some(parent) = native_parent(&window) {
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
-            // Tao hides a window that it believes hidden, see
-            // `record_native_visibility`. What Windows has minimized itself
-            // comes back as it was, in full screen as well.
-            // SAFETY: the live window belongs to this thread.
-            let _ = unsafe { ShowWindow(HWND(parent as _), SW_MINIMIZE) };
-            refresh_surface(app, window.label());
-        }
-    });
+    crate::app::on_main(&app, move |app| minimize(app, &window));
     Ok(())
+}
+
+/// Puts the window away. The session and the source's display stay as they are.
+fn minimize(app: &AppHandle, window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    macos::minimize(app, window);
+    #[cfg(windows)]
+    if let Some(parent) = native_parent(window) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+        // Tao hides a window that it believes hidden, see
+        // `record_native_visibility`. What Windows has minimized itself
+        // comes back as it was, in full screen as well.
+        // SAFETY: the live window belongs to this thread.
+        let _ = unsafe { ShowWindow(HWND(parent as _), SW_MINIMIZE) };
+        refresh_surface(app, window.label());
+    }
 }
 
 /// The video HWND sits above WebView2 and the remote desktop can own input.
@@ -1889,6 +1903,7 @@ pub(crate) mod tests {
             held: None,
             released: None,
             icon: None,
+            minimized: false,
         }
     }
 
@@ -1945,6 +1960,25 @@ pub(crate) mod tests {
             ..window.clone()
         };
         assert_ne!(id(&window), id(&display));
+    }
+
+    #[test]
+    fn a_window_follows_its_original_into_the_dock_once_and_never_out_of_the_hand() {
+        let open = application("a".repeat(32));
+        let minimized = WindowSession {
+            minimized: true,
+            ..open.clone()
+        };
+        let held = WindowSession {
+            held: Some(0.5),
+            ..minimized.clone()
+        };
+        assert!(goes_away(&open, &minimized));
+        // The person may have brought it back before the source has heard of it.
+        assert!(!goes_away(&minimized, &minimized));
+        assert!(!goes_away(&minimized, &open));
+        assert!(!goes_away(&open, &held));
+        assert!(goes_away(&held, &minimized));
     }
 
     #[test]
