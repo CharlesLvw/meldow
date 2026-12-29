@@ -216,6 +216,45 @@ pub(crate) fn registered(app: &AppHandle, label: &str) -> bool {
     app.state::<Viewers>().entries.lock().unwrap().contains_key(label)
 }
 
+/// The id of the taskbar button. The windows of one application share it.
+#[cfg(any(windows, test))]
+fn button_id(product: &str, session: &WindowSession) -> String {
+    if session.display {
+        format!("{product}.display")
+    } else {
+        format!("{product}.window.{}.{}", session.peer, session.source_window.pid)
+    }
+}
+
+/// Before a new window is shown. Without its own button a viewer stays under Meldow's.
+#[cfg(windows)]
+pub(crate) fn own_button(app: &AppHandle, window: &WebviewWindow) {
+    let registry = app.state::<Viewers>();
+    let entries = registry.entries.lock().unwrap();
+    let id = entries
+        .get(window.label())
+        .map(|entry| button_id(&app.config().identifier, &entry.session));
+    drop(entries);
+    if let (Some(id), Some(parent)) = (id, native_parent(window))
+        && let Err(error) = crate::taskbar_windows::own_button(windows::Win32::Foundation::HWND(parent as _), &id)
+    {
+        tracing::warn!(%error, "the window has no button of its own in the taskbar");
+    }
+}
+
+/// Meldow's icon stands for an application until its own has arrived.
+#[cfg(windows)]
+pub(crate) fn picture(app: &AppHandle, label: &str) -> crate::icon_render::Picture {
+    use crate::icon_render::Picture;
+    let registry = app.state::<Viewers>();
+    let entries = registry.entries.lock().unwrap();
+    match entries.get(label).map(|entry| &entry.session) {
+        Some(session) if session.display => Picture::ExtendedDisplay,
+        Some(session) => session.icon.clone().map_or(Picture::Meldow, Picture::Application),
+        None => Picture::Meldow,
+    }
+}
+
 pub(crate) fn allows_command(command: &str) -> bool {
     matches!(
         command,
@@ -426,6 +465,11 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
             && let Some(window) = app.get_webview_window(&label)
         {
             let _ = window.set_title(&title);
+        }
+        // The icon of an application arrives after its window.
+        #[cfg(windows)]
+        if let Some(window) = app.get_webview_window(&label) {
+            crate::app_icon::prepare_window(app, &window);
         }
         refresh_surface(app, &label);
     });
@@ -1800,6 +1844,23 @@ pub(crate) mod tests {
         let only = Some(display.id.as_str());
         assert!(shown_here(only, &display));
         assert!(!shown_here(only, &window) && !shown_here(only, &next));
+    }
+
+    #[test]
+    fn the_windows_of_one_application_share_a_taskbar_button() {
+        let id = |session: &WindowSession| button_id("app.meldow.workspace.ui", session);
+        let window = application("a".repeat(32));
+        let mut other = application("b".repeat(32));
+        assert_eq!(id(&window), id(&other));
+        other.source_window.pid = i32::MAX;
+        assert_ne!(id(&window), id(&other));
+        // What Windows accepts.
+        assert!(id(&other).len() <= 128 && !id(&other).contains(' '), "{}", id(&other));
+        let display = WindowSession {
+            display: true,
+            ..window.clone()
+        };
+        assert_ne!(id(&window), id(&display));
     }
 
     #[test]

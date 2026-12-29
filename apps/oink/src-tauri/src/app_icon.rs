@@ -185,7 +185,8 @@ pub(crate) fn prepare_window(app: &AppHandle, window: &tauri::WebviewWindow) {
     settings.system_dark = oink_agent::appearance::system_dark();
     let appearance = settings.appearance();
     drop(settings);
-    if let Err(error) = platform::apply(&mut state.windows.lock().unwrap(), window, appearance.dark) {
+    let picture = crate::viewer::picture(app, window.label());
+    if let Err(error) = platform::apply(&mut state.windows.lock().unwrap(), window, picture, appearance.dark) {
         tracing::warn!(%error, "could not update window/taskbar icons");
     }
 }
@@ -222,6 +223,8 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use crate::icon_render::{Picture, render_window};
+    use resvg::tiny_skia::Pixmap;
     use std::collections::HashMap;
     use windows::Win32::{
         Foundation::{LPARAM, WPARAM},
@@ -322,13 +325,12 @@ mod platform {
 
     struct Icon(usize);
     impl Icon {
-        fn new(dark: bool, size: u32) -> Result<Self, String> {
-            let png = crate::icon_render::render_windows(dark, size)?
-                .encode_png()
-                .map_err(|e| e.to_string())?;
+        fn new(image: &Pixmap) -> Result<Self, String> {
+            let png = image.encode_png().map_err(|e| e.to_string())?;
+            let size = image.width() as i32;
             // SAFETY: Windows 10+ accepts PNG RT_ICON data. The API copies it;
             // the returned non-shared HICON is owned until DestroyIcon.
-            unsafe { CreateIconFromResourceEx(&png, true, 0x00030000, size as i32, size as i32, LR_DEFAULTCOLOR) }
+            unsafe { CreateIconFromResourceEx(&png, true, 0x00030000, size, size, LR_DEFAULTCOLOR) }
                 .map(|icon| Self(icon.0 as usize))
                 .map_err(|e| e.to_string())
         }
@@ -341,6 +343,7 @@ mod platform {
     }
 
     pub(super) struct WindowIcons {
+        picture: Picture,
         dark: bool,
         dpi: u32,
         _small: Icon,
@@ -350,6 +353,7 @@ mod platform {
     pub(super) fn apply(
         icons: &mut HashMap<String, WindowIcons>,
         window: &tauri::WebviewWindow,
+        picture: Picture,
         dark: bool,
     ) -> Result<(), String> {
         let hwnd = window.hwnd().map_err(|e| e.to_string())?;
@@ -357,17 +361,20 @@ mod platform {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if icons
             .get(window.label())
-            .is_some_and(|old| old.dark == dark && old.dpi == dpi)
+            .is_some_and(|old| old.picture == picture && old.dark == dark && old.dpi == dpi)
         {
             return Ok(());
         }
         // Small caption icons use the monitor's exact 16/24/32/48px metrics.
-        // Retain a 256px big icon so taskbar/Alt-Tab previews can downsample
-        // without magnifying a 32px image. Tauri set_icon sets only ICON_SMALL.
+        // Tauri set_icon sets only ICON_SMALL.
         // SAFETY: pure metric lookup for the live window DPI.
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) } as u32;
-        let small = Icon::new(dark, size)?;
-        let big = Icon::new(dark, 256)?;
+        let images = render_window(&picture, dark, size).or_else(|error| {
+            tracing::warn!(%error, "a window without a usable icon of its application shows Meldow's");
+            render_window(&Picture::Meldow, dark, size)
+        })?;
+        let [small, big] = images.map(|image| Icon::new(&image));
+        let (small, big) = (small?, big?);
         // SAFETY: synchronous messages borrow our live HICONs. Replace both
         // before dropping the previous pair; never destroy Tao's bundle icons.
         unsafe {
@@ -387,6 +394,7 @@ mod platform {
         icons.insert(
             window.label().to_owned(),
             WindowIcons {
+                picture,
                 dark,
                 dpi,
                 _small: small,
@@ -406,7 +414,7 @@ mod platform {
         #[test]
         fn png_icons_decode_at_caption_and_shell_sizes() {
             for size in [16, 24, 32, 48, 256] {
-                let icon = Icon::new(true, size).unwrap();
+                let icon = Icon::new(&crate::icon_render::render_windows(true, size).unwrap()).unwrap();
                 let mut info = ICONINFO::default();
                 // SAFETY: owned live HICON and correctly sized output structs.
                 // GetIconInfo returns new bitmap copies, deleted below.

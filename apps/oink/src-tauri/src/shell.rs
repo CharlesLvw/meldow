@@ -718,6 +718,9 @@ fn finish_normal_windows(
     on_ui(app, move || {
         crate::cursor_dispatch_windows::prepare(&window)?;
         crate::redraw_windows::prepare(&window)?;
+        if created {
+            crate::viewer::own_button(&handle, &window);
+        }
         // Win32 child creation and subclassing require the owning UI thread.
         if prepare_main {
             crate::main_window_windows::prepare(&window)?;

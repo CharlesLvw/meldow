@@ -24,6 +24,8 @@ pub mod service;
 pub mod shell_policy;
 #[cfg(any(target_os = "macos", windows, test))]
 mod sponsor;
+#[cfg(windows)]
+mod taskbar_windows;
 #[cfg(any(windows, test))]
 mod tray_windows;
 #[cfg(any(target_os = "macos", test))]
