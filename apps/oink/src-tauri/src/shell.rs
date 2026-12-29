@@ -305,13 +305,11 @@ pub(crate) fn viewer_title(window: &str, source: &str) -> String {
 }
 
 pub(crate) fn extended_display_title(source: &str, language: oink_agent::config::UiLanguage) -> String {
-    use oink_agent::config::UiLanguage;
-    let label = match language {
-        UiLanguage::Auto => return extended_display_title(source, crate::system_locale::auto_language()),
-        UiLanguage::English => "Extended display",
-        UiLanguage::SimplifiedChinese => "扩展屏",
+    let language = match language {
+        oink_agent::config::UiLanguage::Auto => crate::system_locale::auto_language(),
+        chosen => chosen,
     };
-    viewer_title(label, source)
+    viewer_title(&oink_agent::native_controls::extended_display(source, language), "")
 }
 
 /// Size an application viewer in physical pixels, including its toolbar but

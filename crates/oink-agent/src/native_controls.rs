@@ -47,12 +47,22 @@ fn label(language: UiLanguage, id: &str) -> &'static str {
         "show" => ["Show main window", "显示主界面"],
         "about" => ["About Meldow", "关于 Meldow"],
         "quit" => ["Quit Meldow", "退出 Meldow"],
+        "extended-display" => ["Extended display", "扩展屏"],
         _ => ["", ""],
     };
     text[match language {
         UiLanguage::SimplifiedChinese => 1,
         _ => 0,
     }]
+}
+/// The extended display of the computer `source`, for its window and its icon.
+pub fn extended_display(source: &str, language: UiLanguage) -> String {
+    let label = label(language, "extended-display");
+    if source.trim().is_empty() {
+        label.into()
+    } else {
+        format!("{source} · {label}")
+    }
 }
 fn invokable(action: Option<&CardAction>) -> bool {
     matches!(action, Some(CardAction::Invoke { .. }))
