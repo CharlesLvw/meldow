@@ -17,6 +17,15 @@ namespace MeldowWindowTrial {
         public int dark_samples;
         public int mismatches;
         public int failed_reads;
+        public int child_matches;
+        public int direct_screen_checks;
+        public int direct_screen_matches;
+        public int higher_siblings;
+        public int exact_black;
+        public bool tried_layer;
+        public bool layer_enabled;
+        public bool layer_recovered;
+        public bool reference_visible;
         public int focus_changes;
         public int picture_clicks;
         public int title_drags;
@@ -72,6 +81,14 @@ namespace MeldowWindowTrial {
         [DllImport("user32.dll")] static extern uint SendInput(uint count,Input[] input,int size);
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
         [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint options,uint wait,out UIntPtr result);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint cmd);
+        [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
+        [DllImport("user32.dll")] static extern int SetWindowLongW(IntPtr h,int index,int style);
+        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h,uint key,byte alpha,uint flags);
+        [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr h,IntPtr rect,bool erase);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr CreateWindowEx(int ex,string cls,string text,int style,int x,int y,int w,int h,IntPtr parent,IntPtr menu,IntPtr inst,IntPtr param);
+        [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
+        [DllImport("user32.dll")] static extern bool UpdateWindow(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
         [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h,IntPtr dc);
         [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
@@ -222,6 +239,18 @@ namespace MeldowWindowTrial {
                 default:return false;
             }
         }
+        static int Matches(IntPtr window,Point center,int slot) {
+            IntPtr dc=GetDC(window);
+            if(dc==IntPtr.Zero)return 0;
+            int count=0;
+            try{
+                for(int y=-24;y<=24;y+=12)for(int x=-24;x<=24;x+=12){
+                    uint c=GetPixel(dc,center.X+x,center.Y+y);
+                    if(c!=0xffffffff&&Expected(slot,(int)(c&255),(int)((c>>8)&255),(int)((c>>16)&255)))count++;
+                }
+            }finally{ ReleaseDC(window,dc); }
+            return count;
+        }
         static bool ReadCenter(Point center,int slot,out int count,out int black){
             count=black=0;
             IntPtr zero=IntPtr.Zero;
@@ -251,6 +280,30 @@ namespace MeldowWindowTrial {
                 ReleaseDC(zero,screen);
             }
         }
+        // This runs only after a failed check. A diagnostic change cannot
+        // turn a failed product run into a pass.
+        void Diagnose(IntPtr picture,Point center,int slot){
+            report.tried_layer=true;
+            SetWindowLongW(picture,-20,GetWindowLongW(picture,-20)|0x80000);
+            report.layer_enabled=SetLayeredWindowAttributes(picture,0,255,2);
+            InvalidateRect(picture,IntPtr.Zero,false);
+            Thread.Sleep(500);
+            DwmFlush();
+            int n,dark;
+            report.layer_recovered=ReadCenter(center,slot,out n,out dark)&&n>=21;
+            // SS_WHITERECT on a temporary non-activating test window.
+            IntPtr reference=CreateWindowEx(0x8000088,"STATIC","",unchecked((int)0x90000006),center.X-48,center.Y-48,96,96,
+                IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+            if(reference!=IntPtr.Zero){
+                try{
+                    UpdateWindow(reference);Thread.Sleep(250);DwmFlush();
+                    IntPtr dc=GetDC(IntPtr.Zero);
+                    uint c=GetPixel(dc,center.X,center.Y);
+                    ReleaseDC(IntPtr.Zero,dc);
+                    report.reference_visible=c!=0xffffffff&&(c&255)>200&&((c>>8)&255)>200&&((c>>16)&255)>200;
+                }finally{DestroyWindow(reference);}
+            }
+        }
         Point VerifyPicture(int i,int wait) {
             IntPtr h=Viewer(i);
             int consecutive=0;
@@ -266,7 +319,18 @@ namespace MeldowWindowTrial {
                 if(!ReadCenter(center,i,out n,out dark)){report.failed_reads++;consecutive=0;return false;}
                 if(n<21){
                     if(dark>=21)report.dark_samples++;else report.mismatches++;
-                    consecutive=0;return false;
+                    if(Matches(picture,new Point(r.W/2,r.H/2),i)>=21)report.child_matches++;
+                    if(GetWindow(picture,3)!=IntPtr.Zero)report.higher_siblings++;
+                    report.direct_screen_checks++;
+                    if(report.direct_screen_checks>=40){
+                        Diagnose(picture,center,i);
+                        Require(false,"no_stable_matching_video");
+                    }
+                    IntPtr dc=GetDC(IntPtr.Zero);
+                    if(GetPixel(dc,center.X,center.Y)==0)report.exact_black++;
+                    ReleaseDC(IntPtr.Zero,dc);
+                    if(Matches(IntPtr.Zero,center,i)<21){consecutive=0;return false;}
+                    report.direct_screen_matches++;
                 }
                 return ++consecutive>=2;
             },wait,"no_stable_matching_video");

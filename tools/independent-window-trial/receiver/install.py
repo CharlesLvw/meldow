@@ -101,7 +101,7 @@ def main():
     # totals leave the paint callback; the screen probe verifies each colour.
     present_lib = presenter.parent.parent / "lib.rs"
     with present_lib.open("a", encoding="utf-8") as lib_file:
-        for key in ("TRIAL_BLITS", "TRIAL_EMPTY_BLITS"):
+        for key in ("TRIAL_BLITS", "TRIAL_EMPTY_BLITS", "TRIAL_LIT", "TRIAL_DC_LIT"):
             lib_file.write(f"\n#[cfg(windows)] pub static {key}: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n")
     decoder = presenter.parent / "decoder.rs"
     decode = decoder.read_text(encoding="utf-8")
@@ -122,7 +122,17 @@ def main():
     paint = once(paint, '            StretchDIBits(', '            let rows_painted = StretchDIBits(')
     end = '                SRCCOPY,\n            );'
     paint = once(paint, end, end + """
-            crate::TRIAL_BLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if crate::TRIAL_BLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 31 == 0 {
+                let pixel = self.pixels[h as usize / 2 * w as usize + w as usize / 2];
+                let lit = |c: u32| (0..3).any(|i| (c >> (i * 8)) & 255u32 > 100);
+                if lit(pixel) {
+                    crate::TRIAL_LIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let actual = windows::Win32::Graphics::Gdi::GetPixel(dc, client.0 as i32 / 2, client.1 as i32 / 2).0;
+                if actual != u32::MAX && lit(actual) {
+                    crate::TRIAL_DC_LIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if rows_painted == 0 || rows_painted == -1 {
                 crate::TRIAL_EMPTY_BLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }""")

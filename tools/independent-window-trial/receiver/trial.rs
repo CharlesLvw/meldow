@@ -26,6 +26,8 @@ struct Diagnostics {
     presenters: [Option<&'static str>; 4],
     gdi_blits: u64,
     gdi_zero_or_error: u64,
+    lit_bitmaps: u64,
+    lit_after_paint: u64,
     failed_at: Option<&'static str>,
     reason: Option<&'static str>,
     hresult: Option<String>,
@@ -36,6 +38,8 @@ static DIAG: Mutex<Diagnostics> = Mutex::new(Diagnostics {
     presenters: [None; 4],
     gdi_blits: 0,
     gdi_zero_or_error: 0,
+    lit_bitmaps: 0,
+    lit_after_paint: 0,
     failed_at: None,
     reason: None,
     hresult: None,
@@ -295,22 +299,29 @@ pub(crate) fn start(app: &AppHandle) {
         if !ok {
             failure(report.stage, "");
         }
-        report.diagnostics = DIAG.lock().unwrap().clone();
-        #[cfg(windows)]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            report.diagnostics.gdi_blits = oink_present::TRIAL_BLITS.load(Relaxed);
-            report.diagnostics.gdi_zero_or_error = oink_present::TRIAL_EMPTY_BLITS.load(Relaxed);
-        }
-        report.rates = *RATES.lock().unwrap();
-        let _ = fs::write(
-            out.join("receiver-summary.json"),
-            serde_json::to_vec_pretty(&report).unwrap(),
-        );
+        snapshot(&out, &mut report);
         // Let the caller check the last close while this process still exists.
         tokio::time::sleep(Duration::from_secs(2)).await;
         app.exit(if ok { 0 } else { 1 });
     });
+}
+
+fn snapshot(out: &std::path::Path, report: &mut Report) {
+    report.diagnostics = DIAG.lock().unwrap().clone();
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        report.diagnostics.lit_bitmaps = oink_present::TRIAL_LIT.load(Relaxed);
+        report.diagnostics.lit_after_paint = oink_present::TRIAL_DC_LIT.load(Relaxed);
+        report.diagnostics.gdi_blits = oink_present::TRIAL_BLITS.load(Relaxed);
+        report.diagnostics.gdi_zero_or_error = oink_present::TRIAL_EMPTY_BLITS.load(Relaxed);
+    }
+    report.rates = *RATES.lock().unwrap();
+    let _ = fs::write(
+        out.join("receiver-summary.tmp"),
+        serde_json::to_vec_pretty(&report).unwrap(),
+    );
+    let _ = fs::rename(out.join("receiver-summary.tmp"), out.join("receiver-summary.json"));
 }
 
 async fn serve(
@@ -346,11 +357,13 @@ async fn serve(
     report.stage = "waiting_for_answer";
     let mut tick = tokio::time::interval(FRAME);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sample = tokio::time::interval(Duration::from_secs(2));
     let mut ready = false;
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut index = [0_usize; 4];
     loop {
         tokio::select! {
+            _ = sample.tick() => snapshot(out, report),
             _ = FAILED.notified() => anyhow::bail!("trial stage failed"),
             _ = tokio::time::sleep_until(startup_deadline), if !ready => {
                 failure("startup_timeout", "");
