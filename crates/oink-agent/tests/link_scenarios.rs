@@ -2522,7 +2522,7 @@ async fn display_notifications_refresh_layout_topology_api_and_restore_detached_
     assert!(saved.active().saved_topology.is_some());
     assert_eq!(
         saved.active().saved_topology,
-        oink_agent::layout_profiles::topology::from_facts(&a.node.link_config().unwrap().members())
+        oink_agent::layout_profiles::topology::from_facts(&a.node.link_config().unwrap().members(), &a.node.layout().0)
     );
     wait_all(&[&a, &b], "manual profile revision saved on both replicas", 10., || {
         oink_agent::layout_profiles::store::load(&b.dir, group)

@@ -1611,6 +1611,7 @@ fn an_own_virtual_display_follows_an_arrangement_that_does_not_name_it() {
             node.inner.platform_ready.load(Ordering::Acquire)
         })
         .await;
+        displays.virtual_display.store(true, Ordering::SeqCst);
         lock(&displays.state).displays.push(NativeDisplay {
             key: "own".into(),
             bounds: Rect::new(200.0, 0.0, 100.0, 100.0),
@@ -1628,6 +1629,14 @@ fn an_own_virtual_display_follows_an_arrangement_that_does_not_name_it() {
         })
         .await
         .unwrap();
+        // A saved arrangement does not wait for it either, nor miss it afterwards.
+        let observed = node.observe_profiles().unwrap();
+        assert!(super::topology::matches_native(
+            &observed.physical_topology.unwrap(),
+            &observed.snapshot
+        ));
+        let connected = observed.device_state.connected_screens.into_values().next().unwrap();
+        assert_eq!(connected.unwrap().into_iter().collect::<Vec<_>>(), ["main", "second"]);
         let state = query(&node).await;
         let current = state.snapshot.unwrap();
         assert_eq!(current.native[0].screens.len(), 2);
@@ -2470,11 +2479,12 @@ fn physical_topology_ignores_online_state_and_profile_restores_plug_unplug_once(
         // restore echo: this replica still has the pre-hotplug register.
         b.link_config().unwrap().hold_incoming_config_states(true);
         let mut members = (*a.link_config().unwrap().members()).clone();
-        let physical = super::topology::from_facts(&members);
+        let layout = a.layout().0;
+        let physical = super::topology::from_facts(&members, &layout);
         for member in &mut members.members {
             member.online = !member.online;
         }
-        assert_eq!(super::topology::from_facts(&members), physical);
+        assert_eq!(super::topology::from_facts(&members, &layout), physical);
 
         let extra = NativeDisplay {
             key: "extra".into(),
