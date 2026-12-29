@@ -1,7 +1,7 @@
 //! The extended display behind one source session. It starts empty; people
 //! drag any windows onto it and those come back to the main display when it closes.
 //! Every method blocks on native display work; call them from blocking threads.
-use super::{Node, lock, placement::Placement};
+use super::{Node, lock, placement};
 use oink_foundation::{
     DeviceId,
     window_share::{DEFAULT_VIDEO_FPS, DisplayMode, WindowRect},
@@ -11,7 +11,9 @@ use oink_video::capture::VirtualDisplay;
 pub(crate) struct ExtendedScreen {
     display: Option<VirtualDisplay>,
     key: Option<String>,
-    placement: Placement,
+    /// The computer that shows it, and the monitor there that it was last placed for.
+    viewer: DeviceId,
+    monitor: Option<String>,
     // A native mode can differ from the request. Repeating the same
     // ViewerSize must not cause repeated mode switches.
     requested: (DisplayMode, u32),
@@ -72,12 +74,12 @@ impl ExtendedScreen {
     /// rectangle. Nothing is left behind on failure.
     pub(crate) fn open(
         node: &Node,
-        _peer: DeviceId,
+        viewer: DeviceId,
         points: (u32, u32),
         active: &impl Fn() -> Result<(), String>,
     ) -> Result<(Self, WindowRect), String> {
-        // Keep the default native origin out of the shared layout until
-        // the dedicated display has a collision-free position.
+        // The new display must not be observed before the shared layout knows
+        // that it is ours.
         let _observation = lock(&node.inner.profiles.native.observation_gate);
         active()?;
         #[cfg(windows)]
@@ -89,9 +91,10 @@ impl ExtendedScreen {
             })?
         };
         #[cfg(not(windows))]
-        let display = VirtualDisplay::create(display_serial(_peer), points).map_err(|e| e.to_string())?;
-        let mut screen = Self {
-            placement: Placement::default(),
+        let display = VirtualDisplay::create(display_serial(viewer), points).map_err(|e| e.to_string())?;
+        let screen = Self {
+            viewer,
+            monitor: None,
             key: initial_key(
                 || native_key(display.id()),
                 || std::thread::sleep(std::time::Duration::from_millis(40)),
@@ -110,8 +113,11 @@ impl ExtendedScreen {
         if screen.key.is_none() {
             return Err(crate::display_driver::FAILED.into());
         }
+        if let (Some(key), Ok(group)) = (&screen.key, node.link_config()) {
+            group.place_virtual_display(key.clone(), None);
+        }
         active()?;
-        let bounds = screen.place(node, None)?;
+        let bounds = screen.place(node)?;
         Ok((screen, bounds))
     }
 
@@ -122,21 +128,16 @@ impl ExtendedScreen {
             .ok_or_else(|| "The extended display has no position".to_string())
     }
 
-    fn place(&mut self, node: &Node, before: Option<WindowRect>) -> Result<WindowRect, String> {
+    fn place(&self, node: &Node) -> Result<WindowRect, String> {
         self.verify_binding()?;
         let current = self.bounds()?;
-        // Distinct viewer sizes can map to one registered Windows mode.
-        // Leave an unchanged desktop and its saved placement alone.
-        if cfg!(windows) && before == Some(current) {
-            return Ok(current);
-        }
         let Some(key) = self.key.as_deref() else {
             return Ok(current);
         };
         if !oink_video::capture::is_extended_display(self.display_id()) {
             return Ok(current);
         }
-        self.placement.arrange(node, key, before, current);
+        placement::arrange(node, key, current, self.viewer, self.monitor.as_deref());
         self.verify_binding()?;
         // Never feed predicted coordinates to the video or input paths.
         self.bounds()
@@ -161,15 +162,21 @@ impl ExtendedScreen {
         self.requested == (mode, hz)
     }
 
+    /// The monitor of the viewer that the display was last placed for.
+    pub(crate) fn monitor(&self) -> Option<&str> {
+        self.monitor.as_deref()
+    }
+
+    /// Gives the display its mode and stands it towards the monitor that shows it.
     pub(crate) fn resize(
         &mut self,
         node: &Node,
         mode: DisplayMode,
         hz: u32,
+        monitor: Option<String>,
         active: impl FnOnce() -> bool,
     ) -> Result<(WindowRect, u32), String> {
         self.verify_binding()?;
-        let before = self.bounds()?;
         let display = self
             .display
             .as_ref()
@@ -177,10 +184,9 @@ impl ExtendedScreen {
         let actual = display
             .resize_with_refresh(mode.points, mode.density, hz)
             .map_err(|e| e.to_string())?;
-        // Windows uses physical pixels for native placement. A density
-        // switch can double the desktop while leaving points unchanged.
-        let rect = if (cfg!(windows) || self.requested.0.points != mode.points) && active() {
-            self.place(node, Some(before))?
+        self.monitor = monitor;
+        let rect = if active() {
+            self.place(node)?
         } else {
             self.verify_binding()?;
             self.bounds()?

@@ -22,7 +22,6 @@ struct Updates {
 pub(super) struct Source {
     pub(super) marker: WindowSession,
     screen: ExtendedScreen,
-    layout: LayoutGuard,
     groups: Vec<MediaGroup>,
     drops: drops::Drops,
     watch: Instant,
@@ -147,7 +146,6 @@ impl Source {
             group.sender.close().await;
         }
         let _ = tokio::task::spawn_blocking(move || drop(self.screen)).await;
-        drop(self.layout);
         self.marker.state = if error.is_some() {
             WindowState::Failed
         } else {
@@ -186,7 +184,6 @@ impl Owner {
             return Err(state_error(BUSY));
         }
         let id = session_id()?;
-        let mut layout = LayoutGuard::capture(&self.node, peer, &id);
         let node = self.node.clone();
         let (screen, rect) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             request::verify_local_source(&node)?;
@@ -210,7 +207,7 @@ impl Owner {
                 pixels: (3840, 2160),
                 density: 2,
             };
-            let (rect, _) = screen.resize(&node, mode, 60, || active().is_ok())?;
+            let (rect, _) = screen.resize(&node, mode, 60, None, || active().is_ok())?;
             if !capture::is_extended_display(screen.display_id()) {
                 return Err(screen::IDENTITY_LOST.into());
             }
@@ -219,7 +216,6 @@ impl Owner {
         .await
         .map_err(|e| unavailable(e.to_string()))?
         .map_err(unavailable)?;
-        layout.opened(screen.source_display_key().as_deref()).await;
         let mut marker = placeholder(
             peer,
             id,
@@ -238,7 +234,6 @@ impl Owner {
         self.apps.source = Some(Source {
             marker: marker.clone(),
             screen,
-            layout,
             groups: Vec::new(),
             drops: drops::Drops::start(self.node.clone(), self.handle.catalog.clone(), marker.clone()),
             watch: Instant::now(),

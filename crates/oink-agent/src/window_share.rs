@@ -3,7 +3,6 @@
 //! number of windows move on and off it, and only stopping the share ends it.
 //! The first release permits one share per device; identities remain session scoped.
 mod independent;
-mod layout_restore;
 mod placement;
 mod request;
 mod screen;
@@ -15,7 +14,7 @@ use crate::{
     streams::{StreamModule, window_share::WindowStreams},
     threads::input::InputCommand,
 };
-use layout_restore::LayoutGuard;
+use oink_display::layout::ScreenId;
 use oink_foundation::{DeviceId, display::DisplayInfo, input::MouseButton, session::Boot, window_share::*};
 use oink_network::link::{ModuleEvent, ModulePort};
 #[cfg(target_os = "macos")]
@@ -31,26 +30,24 @@ use tokio::sync::mpsc;
 use wire::Action;
 
 /// Viewer sizes arrive continuously while a window is dragged; resize the
-/// extended display once the size has settled.
+/// extended display once the size has settled. The same goes for its monitor.
 const RESIZE_SETTLE: Duration = Duration::from_millis(300);
 
 struct Prepared {
     sender: Arc<oink_video::Sender>,
     sdp: String,
     screen: Arc<Mutex<ExtendedScreen>>,
-    layout: LayoutGuard,
     geometry: WindowGeometry,
     source_display_key: Option<String>,
 }
 
 impl Prepared {
-    /// A stop can overtake the queued preparation result. Drain capture and
-    /// retire the native display before attempting the old layout's cleanup.
+    /// A stop can overtake the queued preparation result. Drain capture before
+    /// retiring the native display.
     async fn discard(result: Result<Self, String>) {
         if let Ok(prepared) = result {
             prepared.sender.close().await;
             let _ = tokio::task::spawn_blocking(move || drop(prepared.screen)).await;
-            drop(prepared.layout);
         }
     }
 }
@@ -83,6 +80,23 @@ fn accept_viewer_key(view: &mut WindowSession, key: Option<String>) -> Result<bo
     }
     view.source_display_key = key;
     Ok(true)
+}
+
+/// Source only: names the monitor that shows the extended display, if any. The pointer of
+/// this computer leaves the display from there.
+fn publish_place(node: &Node, view: &WindowSession) {
+    if view.direction == WindowDirection::Source
+        && let (Some(key), Ok(group)) = (&view.source_display_key, node.link_config())
+    {
+        let shown = view.place.as_ref().filter(|place| place.covers);
+        group.place_virtual_display(key.clone(), shown.map(|place| ScreenId::new(view.peer, &place.monitor)));
+    }
+}
+
+fn button_held(node: &Node) -> bool {
+    [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+        .into_iter()
+        .any(|button| node.input_backend().system_button_state(button) == Some(true))
 }
 
 /// The monitor that shows most of a window, if any.
@@ -212,7 +226,7 @@ enum Command {
     },
     Prepared {
         id: String,
-        // Keep the layout guard out of every input and resize queue slot.
+        // Keep the offer out of every input and resize queue slot.
         result: Box<Result<Prepared, String>>,
     },
     /// Viewer side: the local picture area changed.
@@ -479,8 +493,6 @@ struct Session {
     sender: Option<Arc<oink_video::Sender>>,
     /// Source only: the extended display.
     screen: Option<Arc<Mutex<ExtendedScreen>>>,
-    /// Source only: restores the peer's layout position once the display is gone.
-    layout: Option<LayoutGuard>,
     /// Source: the latest requested viewer size. Viewer: the last size sent.
     viewer: Option<ViewerSize>,
     resizing: bool,
@@ -498,7 +510,6 @@ impl Session {
             view,
             sender: None,
             screen: None,
-            layout: None,
             viewer: None,
             resizing: false,
             preparing: None,
@@ -642,8 +653,9 @@ impl Owner {
             "extended display session closed"
         );
         lock(&self.handle.snapshot).revoke(&session.view.id);
-        session.view.source_display_key = None;
         session.view.place = None;
+        publish_place(&self.node, &session.view);
+        session.view.source_display_key = None;
         session.drag.finish(Instant::now());
         if let Some(task) = session.preparing.take() {
             task.abort();
@@ -667,8 +679,6 @@ impl Owner {
             // Restores the window and removes the display; native work blocks.
             let _ = tokio::task::spawn_blocking(move || drop(screen)).await;
         }
-        // Restores the peer's layout position once the display has left the layout.
-        drop(session.layout.take());
         self.resize_deadline = None;
         session.view.state = if error.is_some() {
             WindowState::Failed
@@ -751,7 +761,6 @@ impl Owner {
         });
         let tx = self.handle.tx.clone();
         let viewer_pointer = self.node.input_thread()?.begin_display_pointer();
-        let mut layout = LayoutGuard::capture(&self.node, peer, &id);
         let source = self.node.clone();
         let authorization = viewer_initiated.then(|| self.node.clone());
         let opening_id = id.clone();
@@ -805,10 +814,6 @@ impl Owner {
                 let display = screen.display_id();
                 let source_display_key = screen.source_display_key();
                 let screen = Arc::new(Mutex::new(screen));
-                // A rapid reopen can reuse a UUID before the previous layout
-                // disappears. It remains this screen's native identity, even
-                // when we cannot attribute a layout displacement to it.
-                layout.opened(source_display_key.as_deref()).await;
                 if let Err(error) = verify_screen(&screen).await {
                     let _ = tokio::task::spawn_blocking(move || drop(screen)).await;
                     return Err(error);
@@ -843,7 +848,6 @@ impl Owner {
                     sender,
                     sdp,
                     screen,
-                    layout,
                     geometry,
                     source_display_key,
                 })
@@ -882,7 +886,6 @@ impl Owner {
             sender,
             sdp,
             screen,
-            layout,
             geometry,
             source_display_key,
         } = match result {
@@ -911,7 +914,6 @@ impl Owner {
         session.preparing = None;
         session.sender = Some(sender);
         session.screen = Some(screen);
-        session.layout = Some(layout);
         if session.viewer.is_some() {
             self.resize_deadline = Some(tokio::time::Instant::now());
         }
@@ -1230,6 +1232,8 @@ impl Owner {
                         && s.view.place.as_ref() != Some(&place)
                 }) {
                     session.view.place = Some(place);
+                    publish_place(&self.node, &session.view);
+                    self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
                     self.publish();
                 }
             }
@@ -1297,7 +1301,7 @@ impl Owner {
             | Action::AppResume { .. } => {}
         }
     }
-    /// Starts resizing the extended display to the latest viewer size, if needed.
+    /// Fits the extended display to the latest viewer size and monitor, if needed.
     fn apply_resize(&mut self) {
         self.resize_deadline = None;
         let Some(session) = self.session.as_mut().filter(|s| {
@@ -1314,7 +1318,20 @@ impl Owner {
         }
         let mode = viewer.display_mode(self.streams.flexible_video(session.view.peer));
         let requested_hz = mode.video_fps(viewer.refresh_hz);
-        if lock(&screen).matches(mode, requested_hz) {
+        let monitor = session.view.place.as_ref().map(|place| place.monitor.clone());
+        let (same_mode, same_monitor) = {
+            let screen = lock(&screen);
+            (
+                screen.matches(mode, requested_hz),
+                screen.monitor() == monitor.as_deref(),
+            )
+        };
+        if same_mode && same_monitor {
+            return;
+        }
+        // A window may hang on the pointer. Do not move the display from under it.
+        if same_mode && button_held(&self.node) {
+            self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
             return;
         }
         session.resizing = true;
@@ -1331,7 +1348,7 @@ impl Owner {
                 if !active() {
                     return Err("The extended display session has ended".to_owned());
                 }
-                let (rect, actual_hz) = lock(&screen).resize(&source, mode, requested_hz, active)?;
+                let (rect, actual_hz) = lock(&screen).resize(&source, mode, requested_hz, monitor, active)?;
                 Ok(Resized {
                     rect,
                     mode,
@@ -1396,14 +1413,8 @@ impl Owner {
         if let Err(error) = sender.set_frame_rate(target_fps) {
             tracing::warn!(%error, target_fps, "extended display frame rate change failed");
         }
-        // A newer size may have arrived while the display was resizing.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.viewer.is_some_and(|v| v != resized.viewer))
-        {
-            self.resize_deadline = Some(tokio::time::Instant::now());
-        }
+        // A newer size or monitor may have arrived while the display was resizing.
+        self.resize_deadline = Some(tokio::time::Instant::now());
     }
     /// The OS may rearrange the desktop after the viewer size has settled.
     /// The video is still the same display, but the cursor and all absolute
@@ -1906,8 +1917,12 @@ fn input_admitted(
         && input.valid()
 }
 
+/// A display that only moved keeps its picture and its anchor. The check of its bounds
+/// follows the move, see [`relocated_geometry`].
 fn changed_picture(current: WindowGeometry, rect: WindowRect, (width, height): (u32, u32)) -> Option<WindowGeometry> {
-    if current.rect == rect && (current.width, current.height) == (width, height) {
+    if (current.rect.width, current.rect.height) == (rect.width, rect.height)
+        && (current.width, current.height) == (width, height)
+    {
         return None;
     }
     Some(WindowGeometry {
@@ -2382,6 +2397,11 @@ mod tests {
         let g = view.geometry;
         assert!(g.rtp_timestamp.is_some());
         assert!(changed_picture(g, g.rect, (g.width, g.height)).is_none());
+        let moved = WindowRect {
+            x: g.rect.x - 900.,
+            ..g.rect
+        };
+        assert!(changed_picture(g, moved, (g.width, g.height)).is_none());
         assert!(input_admitted(&view, 0, DeviceId([1; 32]), view.peer, &input));
         let next = changed_picture(g, g.rect, (g.width * 2, g.height * 2)).unwrap();
         assert_eq!(next.revision, g.revision + 1);

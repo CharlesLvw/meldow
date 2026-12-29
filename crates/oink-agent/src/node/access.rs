@@ -63,6 +63,23 @@ impl Node {
             .find(|m| m.device == peer)
             .and_then(|m| m.facts.as_ref().map(|f| (**f).clone()))
     }
+    /// The displays of a computer that stand on the canvas. Its facts also name the virtual
+    /// displays it made itself, which have no place there.
+    pub(crate) fn canvas_displays(&self, device: DeviceId) -> Option<Vec<DisplayInfo>> {
+        let layout = self.layout().0;
+        let facts = self.device_facts(device)?.displays().ok()?;
+        Some(
+            facts
+                .0
+                .iter()
+                .filter_map(crate::agent_api::display_fact)
+                .filter(|d| {
+                    let id = oink_display::layout::ScreenId::new(device, &d.key);
+                    layout.screen(&id).is_some()
+                })
+                .collect(),
+        )
+    }
     pub fn known_facts(&self) -> Vec<dto::DeviceFacts> {
         self.inner
             .group

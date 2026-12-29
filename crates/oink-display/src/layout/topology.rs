@@ -216,6 +216,16 @@ impl Topology {
         self.virtual_displays.get(id)?.as_ref()
     }
 
+    /// Whether both have the same virtual displays in the same places. The shared layout
+    /// they were compiled from does not tell.
+    pub fn same_virtual_displays(&self, other: &Self) -> bool {
+        self.virtual_displays == other.virtual_displays
+            && self
+                .virtual_displays
+                .keys()
+                .all(|id| self.screen(id) == other.screen(id))
+    }
+
     pub fn screens(&self) -> &[EffectiveScreen] {
         &self.screens
     }

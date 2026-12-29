@@ -1600,6 +1600,77 @@ fn new_virtual_screen_hotplug_is_visible_and_explicit_hidden_choice_survives_ref
     });
 }
 
+#[test]
+fn an_own_virtual_display_follows_an_arrangement_that_does_not_name_it() {
+    crate::test_watchdog::run(module_path!(), "own virtual display arrangement", Some(4), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        let node = start(dir.path(), displays.clone()).await;
+        enable(&node, node.id().into(), "enable-beside-own-display").await;
+        common::until("initial platform observation", || {
+            node.inner.platform_ready.load(Ordering::Acquire)
+        })
+        .await;
+        lock(&displays.state).displays.push(NativeDisplay {
+            key: "own".into(),
+            bounds: Rect::new(200.0, 0.0, 100.0, 100.0),
+            primary: false,
+            mirror_of: None,
+            mode: "mode-c".into(),
+        });
+        let n = node.clone();
+        let observed = displays.displays().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let config = n.link_config().unwrap();
+            config.place_virtual_display("own".into(), None);
+            n.refresh_native_arrangement().unwrap();
+            config.initialize_displays(observed).unwrap();
+        })
+        .await
+        .unwrap();
+        let state = query(&node).await;
+        let current = state.snapshot.unwrap();
+        assert_eq!(current.native[0].screens.len(), 2);
+        // The second screen goes below the main one, away from the virtual display.
+        let p = &current.placements[0];
+        let preview: PreviewReply = call(
+            &node,
+            Request::PreviewSystemArrangement(PreviewRequest {
+                sequence: "1".into(),
+                expected_token: state.token.clone(),
+                device: node.id().into(),
+                moved_screen: crate::api::ScreenKey {
+                    device: node.id().into(),
+                    display: "second".into(),
+                },
+                desired_canvas_origin: Point::new(p.origin.x, p.origin.y + 100.0 * p.scale),
+            }),
+        )
+        .await;
+        let edited: OperationReply = call(
+            &node,
+            Request::CommitArrangement(CommitRequest {
+                request_id: "move-second".into(),
+                expected_token: state.token,
+                placements: preview.placements,
+                native_plan_tokens: vec![preview.plan_token],
+                disabled: Vec::new(),
+                screen_shared: Vec::new(),
+            }),
+        )
+        .await;
+        let operation = edited.state.operation.unwrap();
+        assert_eq!(operation.status, OperationStatus::Applied);
+        assert!(operation.adjustments.is_empty(), "{:?}", operation.adjustments);
+        let native = lock(&displays.state).clone();
+        for (key, x, y) in [("second", 0.0, 100.0), ("own", 100.0, 0.0)] {
+            let display = native.displays.iter().find(|d| d.key == key).unwrap();
+            assert_eq!((display.bounds.x, display.bounds.y), (x, y), "{key}");
+        }
+        node.shutdown().await;
+    });
+}
+
 /// Membership and the saved catalog can converge before every owner has been
 /// admitted and published its visibility. Ready also permits cached offline
 /// owners, so it alone cannot fence the online assertions below. Subscribe

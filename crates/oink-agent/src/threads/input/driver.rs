@@ -310,7 +310,11 @@ impl Driver {
             // would cancel an in-progress gap crossing and edge resistance.
             let changed = layout.devices != self.layout.devices
                 || layout.layout != self.layout.layout
-                || layout.owners != self.layout.owners;
+                || layout.owners != self.layout.owners
+                || !layout
+                    .topology
+                    .topology()
+                    .same_virtual_displays(self.layout.topology.topology());
             self.layout = layout;
             self.sync_layout(changed);
         }
