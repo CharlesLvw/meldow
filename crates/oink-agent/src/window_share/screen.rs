@@ -142,7 +142,7 @@ impl ExtendedScreen {
         if !oink_video::capture::is_extended_display(self.display_id()) {
             return Ok(current);
         }
-        let shown = (!self.parked).then(|| (self.viewer, self.monitor.as_deref()));
+        let shown = (!self.parked).then_some((self.viewer, self.monitor.as_deref()));
         placement::arrange(node, key, current, shown);
         self.verify_binding()?;
         // Never feed predicted coordinates to the video or input paths.
