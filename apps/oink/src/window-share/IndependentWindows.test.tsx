@@ -424,6 +424,8 @@ it('batches visible app icons by process, maps replies by identity and falls bac
     await screen.findByRole('button', { name: 'Send Notes 1' });
     const icons = [...document.querySelectorAll('.iw-icon')];
     expect(icons.length).toBe(6);
+    // The rows are in the page before the effects that observe them have run.
+    await waitFor(() => expect(icons.every(icon => callbacks.has(icon))).toBe(true));
     expect(windowShare.independentWindowIcons).not.toHaveBeenCalled();
     const show = (index: number) => callbacks.get(icons[index])!(
       [{ target: icons[index], isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
