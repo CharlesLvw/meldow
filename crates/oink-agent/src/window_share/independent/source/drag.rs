@@ -5,18 +5,18 @@ use oink_foundation::Point;
 use oink_routing::ScreenPos;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The highest title bar, with tabs or tools in it. A press below it moves no window.
-const TITLE_BAR: f64 = 56.;
 /// How far a window may hang behind the pointer that drags it.
 const SLACK: f64 = 60.;
 
-/// The window whose title bar went down with the left button.
+/// The window under the left button when the pointer began to move.
 #[derive(Clone)]
 pub(in crate::window_share::independent) struct Grab {
-    /// As it stood when the pointer began to move.
+    /// As it stood then.
     window: WindowInfo,
-    /// Its frame when the button went down.
-    home: WindowRect,
+    /// Where the button went down.
+    press: Point,
+    /// Where the pointer was when the window was found.
+    at: (f64, f64),
     /// The person knows why it does not go along.
     told: bool,
 }
@@ -47,45 +47,53 @@ impl Grab {
     /// Blocking: what the button took hold of at `press`.
     fn find(press: Point) -> Option<Self> {
         let at = capture::left_drag_point()?;
-        Self::new(capture::window_at_point(at.0, at.1)?, press, at)
-    }
-
-    /// The pointer stands at `at` by now, and the window has gone along.
-    fn new(window: WindowInfo, press: Point, at: (f64, f64)) -> Option<Self> {
-        let r = window.rect;
-        (at.1 - r.y < TITLE_BAR).then_some(Self {
-            home: WindowRect {
-                x: r.x + press.x - at.0,
-                y: r.y + press.y - at.1,
-                ..r
-            },
-            window,
+        Some(Self {
+            window: capture::window_at_point(at.0, at.1)?,
+            press,
+            at,
             told: false,
         })
     }
 
+    /// Where the window belongs that has the frame `now` by now. A tiled or maximized one takes
+    /// its former size as soon as it moves, so it still stood in its place when it was found.
+    /// Any other one had gone along with the pointer by then.
+    fn home(&self, now: WindowRect) -> WindowRect {
+        let found = self.window.rect;
+        if (now.width, now.height) != (found.width, found.height) {
+            return found;
+        }
+        WindowRect {
+            x: found.x + self.press.x - self.at.0,
+            y: found.y + self.press.y - self.at.1,
+            ..found
+        }
+    }
+
     /// Blocking: the window as it hangs on the pointer now, if it does.
     fn hanging(self) -> Option<Hanging> {
-        let at = capture::left_drag_point()?;
-        let window = capture::shown_window(&self.window).filter(|w| hangs(self.window.rect, w.rect, at))?;
+        let to = capture::left_drag_point()?;
+        let window = capture::shown_window(&self.window).filter(|w| hangs(self.window.rect, w.rect, self.at, to))?;
         let r = window.rect;
         Some(Hanging {
+            held: ((to.0 - r.x) / r.width).clamp(0., 1.),
+            home: self.home(r),
             standing: Standing::look(window, 1)?,
-            held: ((at.0 - r.x) / r.width).clamp(0., 1.),
-            home: self.home,
         })
     }
 }
 
-/// Whether the window has moved, and with the pointer. A drag that resizes it leaves its other
-/// edges where they were. A tiled window gets another size when it moves.
-fn hangs(before: WindowRect, now: WindowRect, (x, y): (f64, f64)) -> bool {
+/// Whether the window has moved, and with the pointer that went from `from` to `to`. By which part
+/// of it a window can be dragged is up to its program, so that is no sign. A drag that resizes it
+/// leaves its other edges where they were. A tiled window gets another size when it moves.
+fn hangs(before: WindowRect, now: WindowRect, from: (f64, f64), to: (f64, f64)) -> bool {
     let stays = |a: f64, b: f64| (a - b).abs() < 1.;
     let across = stays(before.x, now.x) || stays(before.x + before.width, now.x + now.width);
     let down = stays(before.y, now.y) || stays(before.y + before.height, now.y + now.height);
+    let depth = |r: WindowRect, at: (f64, f64)| at.1 - r.y;
     !(across && down)
-        && (now.x - SLACK..=now.x + now.width + SLACK).contains(&x)
-        && (now.y - SLACK..=now.y + TITLE_BAR + SLACK).contains(&y)
+        && (now.x - SLACK..=now.x + now.width + SLACK).contains(&to.0)
+        && (depth(now, to) - depth(before, from)).abs() <= SLACK
 }
 
 /// Blocking: puts a dragged window back to where the drag began.
@@ -382,14 +390,22 @@ mod tests {
     fn only_a_window_that_moves_with_the_pointer_hangs_on_it() {
         let before = rect(400., 200., 800., 600.);
         // Held 100 points from its left edge and 14 below its top, up to the right edge.
-        let at = (1469., 330.);
-        assert!(hangs(before, rect(1369., 316., 800., 600.), at));
-        assert!(hangs(before, rect(1369., 200., 800., 600.), (1469., 214.)));
+        let (from, to) = ((500., 214.), (1469., 330.));
+        assert!(hangs(before, rect(1369., 316., 800., 600.), from, to));
+        assert!(hangs(before, rect(1369., 200., 800., 600.), from, (1469., 214.)));
+        // By a place in its middle, as some programs allow.
+        assert!(hangs(
+            before,
+            rect(1369., 316., 800., 600.),
+            (500., 500.),
+            (1469., 616.)
+        ));
         // It lags behind, or is tiled and gets its former size back.
-        assert!(hangs(before, rect(1330., 300., 800., 600.), at));
-        assert!(hangs(rect(0., 25., 735., 931.), rect(1100., 316., 640., 480.), at));
+        assert!(hangs(before, rect(1330., 300., 800., 600.), from, to));
+        let tiled = rect(0., 25., 735., 931.);
+        assert!(hangs(tiled, rect(1100., 316., 640., 480.), (400., 39.), to));
         // Text is selected or a tab is torn off, and the window stays.
-        assert!(!hangs(before, before, at));
+        assert!(!hangs(before, before, from, to));
         // An edge or a corner is dragged, on every side.
         for resized in [
             rect(400., 200., 1069., 600.),
@@ -399,28 +415,32 @@ mod tests {
             rect(400., 120., 800., 680.),
         ] {
             let corner = (resized.x + resized.width, resized.y);
-            assert!(!hangs(before, resized, corner), "{resized:?}");
+            assert!(!hangs(before, resized, (1200., 200.), corner), "{resized:?}");
         }
         // Something else has moved it.
-        assert!(!hangs(before, rect(20., 40., 800., 600.), at));
-        assert!(!hangs(before, rect(1369., 40., 800., 600.), at));
+        assert!(!hangs(before, rect(20., 40., 800., 600.), from, to));
+        assert!(!hangs(before, rect(1369., 40., 800., 600.), from, to));
     }
 
     #[test]
-    fn a_window_is_taken_by_its_title_bar_and_belongs_where_the_button_went_down() {
-        let window = |rect| WindowInfo {
-            id: 7,
-            pid: 8,
-            app_name: "Sample".into(),
-            title: String::new(),
-            rect,
+    fn a_window_belongs_where_the_button_went_down() {
+        let found = |rect| Grab {
+            window: WindowInfo {
+                id: 7,
+                pid: 8,
+                app_name: "Sample".into(),
+                title: String::new(),
+                rect,
+            },
+            press: Point::new(500., 210.),
+            at: (506., 213.),
+            told: false,
         };
-        let press = Point::new(500., 210.);
         // It has already moved as far as the pointer.
-        let grab = Grab::new(window(rect(406., 203., 800., 600.)), press, (506., 213.)).unwrap();
-        assert_eq!(grab.home, rect(400., 200., 800., 600.));
-        assert_eq!(grab.window.rect, rect(406., 203., 800., 600.));
-        assert!(Grab::new(window(rect(400., 200., 800., 600.)), press, (500., 255.)).is_some());
-        assert!(Grab::new(window(rect(400., 200., 800., 600.)), press, (500., 256.)).is_none());
+        let moved = found(rect(406., 203., 800., 600.));
+        assert_eq!(moved.home(rect(1369., 316., 800., 600.)), rect(400., 200., 800., 600.));
+        // One that fills the screen has not. It moves with its former size.
+        let full = rect(0., 0., 2560., 1392.);
+        assert_eq!(found(full).home(rect(1369., 316., 800., 600.)), full);
     }
 }

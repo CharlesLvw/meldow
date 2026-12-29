@@ -233,6 +233,43 @@ fn a_window_goes_along_and_every_press_finds_its_release() {
     }
 }
 
+/// Windows gives the window, to the left. Its unseen screen stands in the corner away from there.
+#[test]
+fn a_window_leaves_the_windows_computer_in_the_same_way() {
+    let external = ScreenId::new(IDS[M], "external");
+    for mouse in [W, M] {
+        let mut desk = Desk::new(W, Rect::new(2560., 1439., 1920., 1080.));
+        desk.show(None);
+        desk.routers[W].enable_window_drag(true);
+        desk.start(W, 300., 600.);
+        desk.button(mouse, true);
+        desk.report(mouse, -4., 0.);
+        desk.key(mouse, COMMAND, true);
+        assert_eq!(desk.push(mouse, -40., 0.), "windows");
+        let [WindowDragEvent::Began { at }, WindowDragEvent::Asked { to }] = &desk.dragged[..] else {
+            panic!("{:?}", desk.dragged);
+        };
+        assert!(near(*at, 300., 600.) && to.screen == external);
+        assert!(desk.routers[W].carry_window());
+        desk.settle();
+        // At the edge the system would tile the window.
+        assert!(near(desk.cursor[W], 300., 600.));
+        assert_eq!(desk.place(), "external");
+        assert_eq!(desk.push(mouse, -5., 0.), "external");
+        assert_eq!(desk.released(), 0);
+        desk.key(mouse, COMMAND, false);
+        desk.button(mouse, false);
+        assert_eq!(desk.released(), 1);
+        // Its system has seen the key go down. Alone it would open the Start menu.
+        assert!(desk.seen[W].contains(&InjectEvent::Key {
+            code: KeyCode::MENU_MASK,
+            pressed: true
+        }));
+        assert!(desk.seen[M].is_empty(), "{:?}", desk.seen[M]);
+        desk.assert_balanced();
+    }
+}
+
 #[test]
 fn the_mouse_of_the_other_computer_brings_a_window_and_its_system_sees_no_button() {
     let mut desk = Desk::giving(WindowDrag::KeyAtEdge);
