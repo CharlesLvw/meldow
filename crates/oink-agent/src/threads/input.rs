@@ -360,7 +360,7 @@ mod rate_budget;
 mod trail;
 
 struct Shared {
-    /// Windows already displays its own pointer for input forwarded by the viewer.
+    /// The viewer already displays the pointer that is driving the extended display.
     viewer_pointer: Arc<std::sync::atomic::AtomicBool>,
     commands: commands::Commands,
     status: Snapshot<InputStatus>,

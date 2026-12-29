@@ -726,28 +726,29 @@ impl Router {
     }
 
     /// Authenticated, source-window-approved input. No focus negotiation or forwarding.
-    pub fn window_share_input(&mut self, input: WindowInput) {
+    /// Returns true only when this input actually queues a pointer placement.
+    pub fn window_share_input(&mut self, input: WindowInput) -> bool {
         if !input.valid()
             || self.paused
             || self.fully_paused
             || self.admitted_boots.get(&input.origin.device_id) != Some(&input.origin)
         {
-            return;
+            return false;
         }
         let Some(terminal) = &mut self.window_share.terminal else {
-            return;
+            return false;
         };
         if terminal.session != input.session_id || input.sequence <= terminal.sequence {
-            return;
+            return false;
         }
         terminal.sequence = input.sequence;
         self.window_share.terminal_sequence = Some((terminal.session.clone(), input.sequence));
         if matches!(input.event, WindowInputEvent::Release) {
             self.release_window_terminal_input();
-            return;
+            return false;
         }
         if input.geometry_revision != terminal.geometry.revision {
-            return;
+            return false;
         }
         let origin = input.origin.device_id;
         match input.event {
@@ -759,6 +760,7 @@ impl Router {
                 );
                 terminal.position = Some(p);
                 self.out.push(Output::Inject(InjectEvent::MoveTo { pos: p }));
+                return true;
             }
             WindowInputEvent::Key { code, pressed } => {
                 let mapped = self.map_key(origin, code);
@@ -785,10 +787,10 @@ impl Router {
             WindowInputEvent::Button { button, pressed } => {
                 if pressed {
                     let Some(pos) = terminal.position else {
-                        return;
+                        return false;
                     };
                     if !terminal.buttons.insert((origin, button)) {
-                        return;
+                        return false;
                     }
                     self.out.push(Output::Inject(InjectEvent::MoveTo { pos }));
                     let refs = self.button_refs.entry(button).or_default();
@@ -804,6 +806,7 @@ impl Router {
                             InjectEvent::Button { button, pressed }
                         }));
                     }
+                    return true;
                 } else if terminal.buttons.remove(&(origin, button)) {
                     self.release_button_ref(button);
                 }
@@ -817,7 +820,7 @@ impl Router {
                 wheel_steps,
             } => {
                 if !terminal.scrolling.entry(origin).or_default().accept(phase) {
-                    return;
+                    return false;
                 }
                 let amount = match unit {
                     WindowScrollAmount::Pixels => ScrollAmount::Pixels,
@@ -828,13 +831,14 @@ impl Router {
             }
             WindowInputEvent::Gesture { gesture, .. } => {
                 if !gesture.starts() && !terminal.gesture.is_some_and(|(owner, _)| owner == origin) {
-                    return;
+                    return false;
                 }
                 terminal.gesture = (!gesture.ends()).then_some((origin, gesture));
                 self.out.push(Output::Inject(InjectEvent::Gesture(gesture)));
             }
             WindowInputEvent::Release => unreachable!(),
         }
+        false
     }
     fn window_terminal_key(&mut self, origin: DeviceId, physical: KeyCode, mapped: KeyCode, pressed: bool) {
         let Some(terminal) = &mut self.window_share.terminal else {
@@ -1324,14 +1328,14 @@ mod tests {
             geometry_revision,
             event: WindowInputEvent::Pointer { u: 0.5, v: 0.5 },
         };
-        mac.window_share_input(point(1, 1));
+        assert!(mac.window_share_input(point(1, 1)));
         g.rect.x = 0.;
         g.revision = 2;
         mac.set_window_share_source(SESSION.into(), WIN, g);
         mac.out.clear();
-        mac.window_share_input(point(2, 1));
+        assert!(!mac.window_share_input(point(2, 1)));
         assert!(mac.out.is_empty());
-        mac.window_share_input(point(3, 2));
+        assert!(mac.window_share_input(point(3, 2)));
         mac.window_share_input(WindowInput {
             event: WindowInputEvent::Button {
                 button: MouseButton::Left,
