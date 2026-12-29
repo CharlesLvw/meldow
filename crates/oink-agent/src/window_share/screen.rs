@@ -17,6 +17,8 @@ pub(crate) struct ExtendedScreen {
     // A native mode can differ from the request. Repeating the same
     // ViewerSize must not cause repeated mode switches.
     requested: (DisplayMode, u32),
+    /// The refresh rate that the last request obtained.
+    refresh_hz: u32,
 }
 
 impl std::fmt::Debug for ExtendedScreen {
@@ -108,6 +110,7 @@ impl ExtendedScreen {
                 },
                 DEFAULT_VIDEO_FPS,
             ),
+            refresh_hz: DEFAULT_VIDEO_FPS,
         };
         #[cfg(windows)]
         if screen.key.is_none() {
@@ -181,9 +184,12 @@ impl ExtendedScreen {
             .display
             .as_ref()
             .ok_or_else(|| "The extended display is closed".to_string())?;
-        let actual = display
-            .resize_with_refresh(mode.points, mode.density, hz)
-            .map_err(|e| e.to_string())?;
+        // Only its place may be stale.
+        if !self.matches(mode, hz) {
+            self.refresh_hz = display
+                .resize_with_refresh(mode.points, mode.density, hz)
+                .map_err(|e| e.to_string())?;
+        }
         self.monitor = monitor;
         let rect = if active() {
             self.place(node)?
@@ -192,7 +198,7 @@ impl ExtendedScreen {
             self.bounds()?
         };
         self.requested = (mode, hz);
-        Ok((rect, actual))
+        Ok((rect, self.refresh_hz))
     }
 }
 
