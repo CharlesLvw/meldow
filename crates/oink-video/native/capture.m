@@ -656,6 +656,34 @@ double oink_window_scale(double x, double y, double width, double height) {
     return scale;
 }
 
+// Where a shared window stands on its display: at the upper left below the menu bar, `place` steps
+// away from the corner, and no larger than the room there. An application stops drawing a window that
+// others cover completely, so the owner puts each one as many steps away as there are smaller ones.
+// That leaves a strip of it free. At the lower edge the pointer would bring the Dock.
+static CGRect row_frame(CGSize size, CGRect display, uint32_t place) {
+    const double top = 32.0, step = 8.0;
+    CGPoint origin = CGPointMake(display.origin.x + place * step, display.origin.y + top + place * step);
+    return CGRectMake(origin.x, origin.y, fmin(size.width, CGRectGetMaxX(display) - origin.x),
+                      fmin(size.height, CGRectGetMaxY(display) - origin.y));
+}
+
+// Returns whether the window had to move.
+bool oink_window_park(uint32_t windowID, int32_t expectedPID, uint32_t place) {
+    @autoreleasepool {
+        AXUIElementRef app = NULL, window = NULL;
+        CGRect now;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, &now, NULL)) return false;
+        BOOL moved = NO;
+        CGDirectDisplayID display = window_display(now);
+        if (display && !ax_bool(window, CFSTR("AXFullScreen")) && !ax_bool(window, kAXMinimizedAttribute)) {
+            CGRect target = row_frame(now.size, CGDisplayBounds(display), place);
+            moved = !CGRectEqualToRect(now, target) && valid_rect(target) && ax_set_frame(window, target);
+        }
+        CFRelease(window); CFRelease(app);
+        return moved;
+    }
+}
+
 bool oink_window_resize(uint32_t windowID, int32_t expectedPID, double width, double height) {
     @autoreleasepool {
         if (!valid_rect(CGRectMake(0, 0, width, height))) return false;
@@ -666,21 +694,12 @@ bool oink_window_resize(uint32_t windowID, int32_t expectedPID, double width, do
         CGDirectDisplayID display = window_display(before);
         if (display && !ax_bool(window, CFSTR("AXFullScreen")) && !ax_bool(window, kAXMinimizedAttribute)) {
             CGRect bounds = CGDisplayBounds(display);
-            // Leave room for the menu bar. The owner reads back the accepted
+            // The window keeps its place. The owner reads back the accepted
             // frame: e.g. a terminal may snap the size to a character cell.
-            bounds.origin.y += 32;
-            bounds.size.height -= 32;
             CGRect target = before;
-            target.size = CGSizeMake(fmin(bounds.size.width, width), fmin(bounds.size.height, height));
-            target.origin.x = fmax(bounds.origin.x, fmin(before.origin.x, CGRectGetMaxX(bounds) - target.size.width));
-            target.origin.y = fmax(bounds.origin.y, fmin(before.origin.y, CGRectGetMaxY(bounds) - target.size.height));
-            if (valid_rect(target)) {
-                ok = ax_set_size(window, target.size) == kAXErrorSuccess;
-                if (ok && !CGPointEqualToPoint(target.origin, before.origin)) {
-                    ok = ax_set_point(window, target.origin) == kAXErrorSuccess;
-                    if (!ok) ax_set_frame(window, before);
-                }
-            }
+            target.size = CGSizeMake(fmin(CGRectGetMaxX(bounds) - before.origin.x, width),
+                                     fmin(CGRectGetMaxY(bounds) - before.origin.y, height));
+            ok = valid_rect(target) && ax_set_size(window, target.size) == kAXErrorSuccess;
         }
         CFRelease(window); CFRelease(app);
         return ok;
@@ -707,14 +726,7 @@ char *oink_window_move_to_display(uint32_t windowID, int32_t expectedPID, double
                 AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanFalse);
                 [NSThread sleepForTimeInterval:0.3];
             }
-            // Leave room for the menu bar that macOS draws on every display.
-            const double top = 32.0;
-            CGSize size = CGSizeMake(fmin(original.size.width, display.size.width),
-                                     fmin(original.size.height, display.size.height - top));
-            CGRect target = CGRectMake(display.origin.x + floor((display.size.width - size.width) / 2.0),
-                                       display.origin.y + top + floor((display.size.height - top - size.height) / 2.0),
-                                       size.width, size.height);
-            if (!ax_set_frame(window, target)) {
+            if (!ax_set_frame(window, row_frame(original.size, display, 0))) {
                 ax_set_frame(window, original);
                 set_error(error, @"window_move_failed: the shared window could not be moved"); break;
             }

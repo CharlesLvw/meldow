@@ -148,7 +148,7 @@ struct App {
     #[cfg(any(target_os = "macos", windows))]
     frame: WindowRect,
     /// How it stood when it had last been put in its place on the unseen screen.
-    #[cfg(windows)]
+    #[cfg(any(target_os = "macos", windows))]
     parked: Option<source::Parked>,
     #[cfg(any(target_os = "macos", windows))]
     picker_offer: bool,
@@ -174,7 +174,7 @@ impl App {
         Self {
             #[cfg(any(target_os = "macos", windows))]
             frame: view.source_window.rect,
-            #[cfg(windows)]
+            #[cfg(any(target_os = "macos", windows))]
             parked: None,
             session: Session::new(view, false),
             visibility: None,

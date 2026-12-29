@@ -30,7 +30,6 @@ struct Updates {
 
 /// How a window stood after it had last been put in its place on the unseen screen: its frame,
 /// that of the screen, and how many places the window is away from the corner.
-#[cfg(windows)]
 pub(super) type Parked = (WindowRect, WindowRect, u32);
 
 /// What the viewer makes of a window that is minimized here.
@@ -238,7 +237,6 @@ impl Desk {
     /// How many steps a window stands away from the corner of the unseen screen, where it shares
     /// the space with the others: one for each that is smaller. So none covers another one
     /// completely, whichever is in front, and every program goes on drawing.
-    #[cfg(any(windows, test))]
     fn place_in_row(&self, index: usize) -> u32 {
         let size = |app: &App| app.frame.width * app.frame.height;
         let own = (size(&self.windows[index]), index);
@@ -1132,7 +1130,6 @@ impl Owner {
     async fn refresh_window(&mut self, index: usize) -> Result<(), Option<String>> {
         let requested = self.requested_points(index).await;
         // The title bar in the picture moves the window here. Leave it alone while it is held.
-        #[cfg(windows)]
         let place = (!button_held(&self.node)).then(|| self.apps.place_in_row(index));
         let source = self.apps.source.as_mut().unwrap();
         let app = &mut self.apps.windows[index];
@@ -1149,13 +1146,11 @@ impl Owner {
         let group = &mut source.groups[group_index];
         let old = v.source_window.clone();
         let back = app.minimized.back;
-        #[cfg(windows)]
         let parked = app.parked;
         let (observed, absence) = tokio::task::spawn_blocking(move || {
             let mut observed = capture::observed_window(&old);
-            // Before another size, which keeps the lower right corner. A window that does not go
-            // is not asked again.
-            #[cfg(windows)]
+            // Before another size, which keeps the corner. A window that does not go is not asked
+            // again.
             if let Some(place) = place
                 && let Some(current) = observed.as_ref().filter(|w| on_screen(w.rect, display))
                 && parked != Some((current.rect, display, place))
@@ -1221,7 +1216,6 @@ impl Owner {
         }
         let window = observed.expect("on-screen observation has bounds");
         app.minimized = Minimized::default();
-        #[cfg(windows)]
         if let Some(place) = place {
             app.parked = Some((window.rect, display, place));
         }
