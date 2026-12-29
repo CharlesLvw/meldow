@@ -441,14 +441,26 @@ fn resizable(hwnd: HWND) -> bool {
     style & WS_THICKFRAME.0 != 0
 }
 
+/// The window with its invisible borders, and its visible frame. A move between
+/// the two queries would pass for a border, so that is measured again.
+fn borders(hwnd: HWND) -> Option<(WindowRect, WindowRect)> {
+    let window = || {
+        let mut bounds = RECT::default();
+        // SAFETY: a read-only query with a local rectangle.
+        unsafe { GetWindowRect(hwnd, &mut bounds) }.ok().map(|()| area(bounds))
+    };
+    (0..MOVE).find_map(|_| {
+        let before = window()?;
+        let frame = frame(hwnd)?;
+        (window()? == before).then_some((before, frame))
+    })
+}
+
 fn post_frame(hwnd: HWND, target: WindowRect) -> bool {
-    let mut window = RECT::default();
-    // SAFETY: a read-only query with a local rectangle.
-    let read = unsafe { GetWindowRect(hwnd, &mut window) };
-    let Some(frame) = frame(hwnd).filter(|_| read.is_ok()) else {
+    let Some((window, frame)) = borders(hwnd) else {
         return false;
     };
-    let to = placement::with_borders(target, area(window), frame);
+    let to = placement::with_borders(target, window, frame);
     let size = if resizable(hwnd) {
         SET_WINDOW_POS_FLAGS(0)
     } else {
