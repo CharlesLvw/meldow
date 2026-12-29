@@ -465,6 +465,7 @@ mod startup_tests {
             place: None,
             held: None,
             icon: None,
+            minimized: false,
         }
     }
 

@@ -33,6 +33,8 @@ export interface WindowSession {
   held?: number | null;
   /** Viewer only: the icon of the window's application, a PNG as Base64 text. */
   icon?: string | null;
+  /** Viewer only: the source's window is minimized, and so is the viewer's until the person brings that one back. */
+  minimized?: boolean;
 }
 /** `monitor` is a display key of the viewing computer. */
 export interface ViewerPlace { monitor: string; covers: boolean }

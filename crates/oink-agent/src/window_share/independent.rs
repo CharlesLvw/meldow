@@ -635,6 +635,7 @@ impl Owner {
                 place: None,
                 held,
                 icon: None,
+                minimized: false,
             };
             if self.apps.windows.is_empty() {
                 self.apps.bound = self.streams.resume_peer(peer);

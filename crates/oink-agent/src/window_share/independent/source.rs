@@ -434,6 +434,7 @@ impl Owner {
             place: None,
             held: None,
             icon: None,
+            minimized: false,
         };
         let mut app = App::new(view.clone());
         app.original = Some(home);
