@@ -539,6 +539,23 @@ impl Injector {
                 );
                 result
             }
+            InjectEvent::EarlyRelease { at } => {
+                // This ledger knows neither the press nor the way since then, only older clicks.
+                st.clicks.remove(&button_number(MouseButton::Left));
+                let from = current_location();
+                let delta = (at.x - from.x, at.y - from.y);
+                let buttons = st.buttons | 1;
+                // The release names its place itself, whatever becomes of the move.
+                let _ = self.move_with_buttons(&mut st, *at, Some(delta), false, buttons);
+                self.button(
+                    &mut st,
+                    MouseButton::Left,
+                    false,
+                    CGEventTapLocation::SessionEventTap,
+                    Some(*at),
+                )
+                .and_then(ButtonSubmission::acknowledged)
+            }
             InjectEvent::Scroll { dx, dy, unit, phase } => self.scroll(&mut st, *dx, *dy, *unit, *phase),
             // Only Windows routing emits this local variant; preserve wheel semantics if supplied directly.
             InjectEvent::TouchpadScroll { wheel, .. } => {

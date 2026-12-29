@@ -519,6 +519,13 @@ impl InputBackend for WinInput {
             InjectEvent::ReturnedPress { button } => {
                 send(&[inject::button(*button, true).ok_or(InputError::Unsupported)?])
             }
+            InjectEvent::EarlyRelease { at } => {
+                self.inject(&InjectEvent::MoveTo { pos: *at })?;
+                self.inject(&InjectEvent::Button {
+                    button: crate::MouseButton::Left,
+                    pressed: false,
+                })
+            }
             InjectEvent::TouchpadContacts(frame) => {
                 if hook::on_hook_thread() {
                     return if hook::contacts_here(frame) {

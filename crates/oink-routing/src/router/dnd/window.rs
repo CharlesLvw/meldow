@@ -75,20 +75,20 @@ impl Router {
             from.local.x - normal.0 * RELEASE_INSET,
             from.local.y - normal.1 * RELEASE_INSET,
         ));
-        self.out.push(Output::Inject(InjectEvent::MoveTo { pos: at }));
+        let left = MouseButton::Left;
+        // This system has seen the press itself, and the hand still holds the button.
+        let own = input == self.me() && self.buttons.get(&left) == Some(&Target::Local);
+        self.out.push(Output::Inject(if own {
+            InjectEvent::EarlyRelease { at }
+        } else {
+            InjectEvent::MoveTo { pos: at }
+        }));
         self.pointer = Some(ScreenPos::new(from.screen, at));
         self.dnd.window.carried = Some(input);
-        let left = MouseButton::Left;
         if input != self.me() {
             self.release_button_ref(left);
-        } else if let Some(target) = self.buttons.insert(left, Target::Dropped)
-            && self.release_local_button(left, target)
-            && !self.button_refs.contains_key(&left)
-        {
-            self.out.push(Output::Inject(InjectEvent::Button {
-                button: left,
-                pressed: false,
-            }));
+        } else if let Some(target) = self.buttons.insert(left, Target::Dropped) {
+            self.release_local_button(left, target);
         }
         // A key that went down before the edge comes up here without having done anything.
         self.inject_menu_mask();
