@@ -1903,7 +1903,7 @@ pub trait AgentApi: Send + Sync {
             message: "Window sharing unavailable".into(),
         })
     }
-    /// Directly connected Mac and Windows viewers that can receive individual Mac windows.
+    /// Directly connected computers that can show single windows of this one.
     fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(Vec::new())
     }
@@ -1912,7 +1912,7 @@ pub trait AgentApi: Send + Sync {
             message: "independent_unsupported".into(),
         })
     }
-    /// Available only through local IPC. Never publish the Mac's window list as a peer event.
+    /// Available only through local IPC. Never publish the window list as a peer event.
     fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
         Err(ApiError::Unsupported {
             message: "independent_unsupported".into(),

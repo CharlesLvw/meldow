@@ -771,7 +771,7 @@ impl Node {
 
     /// Says why a window that was dragged against the edge does not go along. The person sees it
     /// where the pointer is, also when that is the other computer already.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn window_drag_refused(&self, error: &str) {
         let (title, description) = drag_refusal(self.interface_language(), error);
         let request = Notification {
@@ -847,7 +847,7 @@ fn copy(language: crate::config::UiLanguage, kind: u8) -> &'static str {
 
 /// Title and description for a dragged window that stays. A detail after the code of the error
 /// is for the log only.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn drag_refusal(language: crate::config::UiLanguage, error: &str) -> (&'static str, &'static str) {
     use crate::config::UiLanguage::*;
     let [zh, en] = match error.split(':').next().unwrap_or_default() {
@@ -1502,7 +1502,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_window_that_stays_says_why_in_all_languages() {
         use crate::config::UiLanguage::*;

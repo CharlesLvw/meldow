@@ -26,7 +26,7 @@ pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
 pub const MAC_VIEWER_CAPABILITY: &str = "meldow.display-viewer-macos/1";
 /// Both ends support a Windows source and its display device path.
 pub const WINDOWS_SOURCE_CAPABILITY: &str = "meldow.display-source-windows/1";
-/// Independent Mac windows sharing one four-track video transport.
+/// Independent windows sharing one four-track video transport.
 pub const INDEPENDENT_CAPABILITY: &str = "meldow.independent-windows/1";
 /// The original four-track capability also covers Mac senders that cannot
 /// receive independent windows. A Mac viewer needs this additional agreement.
@@ -43,6 +43,9 @@ pub const VIEWER_PLACE_CAPABILITY: &str = "meldow.display-place/1";
 /// The viewer takes a window that is still under the pointer's button, and the
 /// icon of a window's application.
 pub const WINDOW_CARRY_CAPABILITY: &str = "meldow.window-carry/1";
+/// Single windows come from Windows too. A Mac gets every application over a
+/// connection of its own, as it shows them in processes of their own.
+pub const WINDOW_APPS_CAPABILITY: &str = "meldow.window-apps/1";
 /// Base64 text of an icon. With its session id it has to fit one message of the
 /// control lane, whose content is limited to 15 KiB.
 pub const MAX_ICON_BYTES: usize = 14 * 1024;

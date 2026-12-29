@@ -1,4 +1,4 @@
-//! A window leaves this Mac with the drag that moves it. The viewer shows it under the pointer
+//! A window leaves this computer with the drag that moves it. The viewer shows it under the pointer
 //! at once. Meanwhile the unseen screen opens here, takes the window and starts its picture.
 use super::*;
 use oink_foundation::Point;
@@ -23,8 +23,7 @@ pub(in crate::window_share::independent) struct Grab {
 
 /// A window at the edge, in the hand of the person.
 struct Hanging {
-    window: WindowInfo,
-    geometry: WindowGeometry,
+    standing: Standing,
     /// Where along its width the pointer holds it, from 0 to 1.
     held: f64,
     home: WindowRect,
@@ -41,8 +40,7 @@ pub(super) struct Placing {
 struct Placed {
     /// The screen, when it had to open for this window.
     unseen: Option<Unseen>,
-    window: WindowInfo,
-    geometry: WindowGeometry,
+    standing: Standing,
 }
 
 impl Grab {
@@ -72,10 +70,9 @@ impl Grab {
         let window = capture::shown_window(&self.window).filter(|w| hangs(self.window.rect, w.rect, at))?;
         let r = window.rect;
         Some(Hanging {
-            geometry: capture::window_geometry(&window, 1)?,
+            standing: Standing::look(window, 1)?,
             held: ((at.0 - r.x) / r.width).clamp(0., 1.),
             home: self.home,
-            window,
         })
     }
 }
@@ -149,7 +146,8 @@ impl Owner {
             self.input(InputCommand::KeepWindow);
             return;
         };
-        let admitted = self.admit_drag(peer).map_err(str::to_owned);
+        let application = &hanging.standing.window.app_name;
+        let admitted = self.admit_drag(peer, application).map_err(str::to_owned);
         let vacant = match admitted.and_then(|vacant| permitted.map(|()| vacant)) {
             Ok(vacant) => vacant,
             Err(error) => {
@@ -170,10 +168,10 @@ impl Owner {
         }
     }
 
-    /// Whether one more window can go along to `peer`, and the slot it takes: without one it needs
-    /// another connection. Every refusal of a complete gesture is decided here, except for missing
-    /// permissions.
-    fn admit_drag(&self, peer: DeviceId) -> Result<Option<(usize, usize)>, &'static str> {
+    /// Whether one more window of `application` can go along to `peer`, and the slot it takes:
+    /// without one it needs another connection. Every refusal of a complete gesture is decided
+    /// here, except for missing permissions.
+    fn admit_drag(&self, peer: DeviceId, application: &str) -> Result<Option<(usize, usize)>, &'static str> {
         let source = self.apps.source.as_ref();
         if request::source_paused(&self.node) {
             return Err(request::PAUSED);
@@ -190,7 +188,7 @@ impl Owner {
         if self.apps.negotiating() {
             return Err(CONNECTING);
         }
-        self.vacant_slot(peer)
+        self.vacant_slot(peer, application)
     }
 
     /// The person sees why a window does not go along, on the screen with the pointer.
@@ -204,11 +202,11 @@ impl Owner {
     /// its picture follows as soon as the unseen screen holds it.
     async fn hand_over(&mut self, peer: DeviceId, monitor: String, hanging: Hanging, vacant: Option<(usize, usize)>) {
         let Hanging {
-            window,
-            mut geometry,
+            mut standing,
             held,
             home,
         } = hanging;
+        let window = standing.window.clone();
         let slot = match self.dragged_slot(peer, vacant).await {
             Ok(slot) => slot,
             Err(error) => {
@@ -219,18 +217,18 @@ impl Owner {
                 return;
             }
         };
-        geometry.revision = slot.revision;
-        let view = outgoing(peer, slot.id, &window, geometry, slot.sdp.is_some());
-        let mut app = App::new(view.clone());
+        standing.geometry.revision = slot.revision;
+        let mut app = outgoing(peer, slot.id, standing, slot.sdp.is_some());
         app.dragged = true;
         // It takes no input on its way.
         app.missing_since = Some(Instant::now());
+        let view = app.session.view.clone();
         self.apps.windows.push(app);
 
         let source = self.apps.source.as_mut().expect("the desk of the taken slot");
         let place = (slot.index, source.groups[slot.group].next_revision(slot.index));
         let sender = slot.sender;
-        let standing = source
+        let open = source
             .screen
             .as_ref()
             .map(|s| (source.marker.geometry.rect, lock(s).display_id()));
@@ -238,8 +236,8 @@ impl Owner {
         let stopped = Arc::clone(&stop);
         let offer = Action::AppOffer {
             id: view.id.clone(),
-            window: window.clone(),
-            geometry,
+            window: view.source_window.clone(),
+            geometry: view.geometry,
             sdp: slot.sdp,
             held: Some(held),
         };
@@ -254,22 +252,18 @@ impl Owner {
                 }
             };
             let placed = (|| -> Result<Placed, String> {
-                let (unseen, (display, display_id)) = match standing {
-                    Some(standing) => (None, standing),
+                let (unseen, (display, display_id)) = match open {
+                    Some(open) => (None, open),
                     None => {
                         let unseen = open_unseen(&node, peer, Some(&monitor), &active)?;
-                        let standing = (unseen.rect, unseen.screen.display_id());
-                        (Some(unseen), standing)
+                        let open = (unseen.rect, unseen.screen.display_id());
+                        (Some(unseen), open)
                     }
                 };
                 wait_for_drop();
                 let allowed = || active().is_ok() && capture::is_extended_display(display_id);
-                let (window, geometry, _) = place_window(&window, display, place, &sender, &allowed)?;
-                Ok(Placed {
-                    unseen,
-                    window,
-                    geometry,
-                })
+                let (standing, _) = place_window(&window, display, place, &sender, &allowed)?;
+                Ok(Placed { unseen, standing })
             })();
             // A screen that had opened is gone by now and has returned the window to the main one.
             if placed.is_err() {
@@ -288,11 +282,7 @@ impl Owner {
             self.close_app(&view.id, Some(request::INTERRUPTED.into()), false).await;
             return;
         }
-        tracing::info!(
-            slot = place.0,
-            opened = standing.is_none(),
-            "a dragged window goes along"
-        );
+        tracing::info!(slot = place.0, opened = open.is_none(), "a dragged window goes along");
         self.publish_app(&view);
         self.send_icon(&view).await;
     }
@@ -336,8 +326,7 @@ impl Owner {
         // The next look confirms its place before it takes input, as after an interruption.
         app.missing_since = Some(now);
         app.probe_at = now;
-        app.session.view.source_window = placed.window;
-        app.session.view.geometry = placed.geometry;
+        app.stand(placed.standing);
         let after_ms = app.session.opened.elapsed().as_millis() as u64;
         let view = app.session.view.clone();
         let sent = self.streams.send(

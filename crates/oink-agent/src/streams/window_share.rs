@@ -56,9 +56,8 @@ impl DisplayPolicy {
             && (source != Os::Windows || agreement.contains(display::WINDOWS_SOURCE_CAPABILITY))
     }
 
-    /// Only a Mac can give single windows away.
     fn gives_windows(self, source: Os) -> bool {
-        self.test_build && source == Os::Macos
+        self.test_build && matches!(source, Os::Macos | Os::Windows)
     }
 
     fn independent(self, source: Os, viewer: Os, agreement: &v1::admission::Agreement) -> bool {
@@ -66,6 +65,7 @@ impl DisplayPolicy {
             && self.supports(source, viewer, agreement)
             && agreement.contains(display::INDEPENDENT_CAPABILITY)
             && (viewer != Os::Macos || agreement.contains(display::INDEPENDENT_MAC_VIEWER_CAPABILITY))
+            && (source != Os::Windows || agreement.contains(display::WINDOW_APPS_CAPABILITY))
     }
 
     fn availability(
@@ -114,9 +114,11 @@ pub(crate) fn direction_offered(source: Os, viewer: Os) -> bool {
 
 /// Whether single windows of this computer can go to another one.
 pub(crate) fn gives_windows() -> bool {
-    policy().gives_windows(parse_os(std::env::consts::OS))
+    let local = parse_os(std::env::consts::OS);
+    local_source_offered(local) && policy().gives_windows(local)
 }
 
+/// Whether this computer can have the virtual display that it needs to give anything away.
 fn local_source_offered(source: Os) -> bool {
     source != Os::Windows || crate::display_driver::supported()
 }
@@ -292,14 +294,27 @@ impl WindowStreams {
             })
             .map(|l| l.peer_boot)
     }
-    pub fn multiple_window_groups(&self, peer: DeviceId) -> bool {
-        self.agreed(peer, display::WINDOW_GROUPS_CAPABILITY)
+    /// A Mac shows every application in a process of its own, and processes cannot share a media
+    /// connection.
+    pub fn connection_per_application(&self, peer: DeviceId, sending: bool) -> bool {
+        let viewer = if sending { self.peer_os(peer) } else { self.local };
+        viewer == Os::Macos && self.agreed(peer, display::WINDOW_APPS_CAPABILITY)
+    }
+    /// How many media connections all single windows together may use.
+    pub fn window_groups(&self, peer: DeviceId, sending: bool) -> usize {
+        if !self.agreed(peer, display::WINDOW_GROUPS_CAPABILITY) {
+            1
+        } else if self.connection_per_application(peer, sending) {
+            8
+        } else {
+            display::MAX_INDEPENDENT_WINDOWS / display::WINDOW_SLOTS
+        }
     }
     pub fn independent_peers(&self) -> Vec<DeviceId> {
         self.peers
             .keys()
             .copied()
-            .filter(|peer| self.independent(*peer, true))
+            .filter(|peer| self.source_supported() && self.independent(*peer, true))
             .collect()
     }
 
@@ -581,7 +596,7 @@ mod tests {
 
     #[test]
     fn independent_windows_require_the_receivers_own_role_on_the_same_link() {
-        use display::{INDEPENDENT_CAPABILITY, INDEPENDENT_MAC_VIEWER_CAPABILITY};
+        use display::{INDEPENDENT_CAPABILITY, INDEPENDENT_MAC_VIEWER_CAPABILITY, WINDOW_APPS_CAPABILITY};
         let policy = DisplayPolicy {
             test_build: true,
             windows_source: true,
@@ -592,21 +607,31 @@ mod tests {
             INDEPENDENT_CAPABILITY,
             MAC_VIEWER_CAPABILITY,
             INDEPENDENT_MAC_VIEWER_CAPABILITY,
+            WINDOWS_SOURCE_CAPABILITY,
+            WINDOW_APPS_CAPABILITY,
         ];
         let agreement = |without: Option<&str>| {
             Agreement::new(ids.iter().copied().filter(|id| Some(*id) != without).map(str::to_owned)).unwrap()
         };
         let all = agreement(None);
-        assert!(policy.independent(Macos, Macos, &all));
-        assert!(policy.independent(Macos, Windows, &all));
         for omitted in ids {
             let link = agreement(Some(omitted));
-            assert!(!policy.independent(Macos, Macos, &link), "missing {omitted}");
-            assert_eq!(
-                policy.independent(Macos, Windows, &link),
-                matches!(omitted, MAC_VIEWER_CAPABILITY | INDEPENDENT_MAC_VIEWER_CAPABILITY),
-                "missing {omitted}"
-            );
+            for source in [Macos, Windows] {
+                for viewer in [Macos, Windows] {
+                    assert!(policy.independent(source, viewer, &all));
+                    // What only the other system needs in this role may be missing.
+                    let spare = match omitted {
+                        MAC_VIEWER_CAPABILITY | INDEPENDENT_MAC_VIEWER_CAPABILITY => viewer == Windows,
+                        WINDOWS_SOURCE_CAPABILITY | WINDOW_APPS_CAPABILITY => source == Macos,
+                        _ => false,
+                    };
+                    assert_eq!(
+                        policy.independent(source, viewer, &link),
+                        spare,
+                        "{source:?} to {viewer:?}, missing {omitted}"
+                    );
+                }
+            }
         }
         // A send-only Mac from the first trial still supports the ordinary desktop.
         let legacy = agreement(Some(INDEPENDENT_MAC_VIEWER_CAPABILITY));
@@ -615,14 +640,15 @@ mod tests {
             test_build: false,
             ..policy
         };
-        for viewer in [Macos, Windows, Linux, Other] {
-            assert!(!release.independent(Macos, viewer, &all));
-            for source in [Windows, Linux, Other] {
-                assert!(!policy.independent(source, viewer, &all));
+        for one in [Macos, Windows] {
+            for other in [Macos, Windows, Linux, Other] {
+                assert!(!release.independent(one, other, &all));
+            }
+            for unknown in [Linux, Other] {
+                assert!(!policy.independent(one, unknown, &all));
+                assert!(!policy.independent(unknown, one, &all));
             }
         }
-        assert!(!policy.independent(Macos, Linux, &all));
-        assert!(!policy.independent(Macos, Other, &all));
     }
 
     #[test]
