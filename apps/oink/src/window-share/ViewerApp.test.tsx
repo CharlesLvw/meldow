@@ -11,6 +11,8 @@ const native = vi.hoisted(() => ({
   ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
+  pause: null as null | ((event: { payload: string }) => void),
+  startVisible: null as null | ((event: { payload: boolean }) => void),
   screen: null as null | ((event: { payload: boolean }) => void),
   toolbar: null as null | ((event: { payload: boolean }) => void),
 }));
@@ -21,6 +23,8 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (name: string, callback: (event: { payload: never }) => void) => {
     if (name === 'viewer-session') native.session = callback as (event: { payload: WindowSession }) => void;
     if (name === 'viewer-native') native.picture = callback as (event: { payload: NativeStatus }) => void;
+    if (name === 'viewer-paused') native.pause = callback as (event: { payload: string }) => void;
+    if (name === 'viewer-start-visible') native.startVisible = callback as (event: { payload: boolean }) => void;
     if (name === 'viewer-fullscreen') native.screen = callback as (event: { payload: boolean }) => void;
     if (name === 'viewer-toolbar') native.toolbar = callback as (event: { payload: boolean }) => void;
     return native.unlisten;
@@ -66,6 +70,8 @@ beforeEach(() => {
   Peer.instances = [];
   native.session = null;
   native.picture = null;
+  native.pause = null;
+  native.startVisible = null;
   native.toolbar = null;
   native.screen = null;
   sequence = 0;
@@ -496,4 +502,82 @@ it('reports a failed independent window without giving a four-track offer to the
   expect(view.getByRole('alert').textContent).toBe(error);
   await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Close' })); });
   expect(native.stop).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the native picture on blur and resumes an idle window without forwarding the click', async () => {
+  const current = appWindow();
+  native.attach.mockResolvedValue({ session: current, language: 'en',
+    native: { sequence: 1, playing: true, presented_revision: 1, error: null } });
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
+  const view = await openViewer();
+  const latest = () => native.bounds.mock.calls.at(-1)?.[0];
+  expect(latest().media_ready).toBe(true);
+  fireEvent(window, new Event('blur'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(59_999); });
+  expect(view.queryByRole('status')).toBeNull();
+  act(() => native.pause?.({ payload: 'another-window' }));
+  expect(view.queryByRole('status')).toBeNull();
+  act(() => native.pause?.({ payload: current.id }));
+  expect(view.getByText('Window paused')).toBeTruthy();
+  expect(latest().media_ready).toBe(false);
+  fireEvent(window, new Event('focus'));
+  expect(latest().media_ready).toBe(false);
+  expect(latest().resume).toBeUndefined();
+  native.bounds.mockRejectedValueOnce(new Error('busy'));
+  await act(async () => fireEvent.click(view.getByRole('button', { name: 'Resume window' })));
+  expect(latest()).toMatchObject({ resume: true, media_ready: false });
+  expect(view.getByText('Window paused')).toBeTruthy();
+  await act(async () => fireEvent.click(view.getByRole('button', { name: 'Resume window' })));
+  expect(view.queryByRole('status')).toBeNull();
+  expect(latest().media_ready).toBe(true);
+  expect(latest().resume).toBeUndefined();
+  expect(native.stop).not.toHaveBeenCalled();
+  expect(native.attach).toHaveBeenCalledOnce();
+  expect(Peer.instances).toHaveLength(0);
+});
+
+it('does not offer to resume a failed connection or an extended display', async () => {
+  const current = appWindow();
+  const video = { sequence: 1, playing: true, presented_revision: 1, error: null };
+  native.attach.mockResolvedValue({ session: current, language: 'en', native: video });
+  const view = await openViewer();
+  act(() => native.pause?.({ payload: current.id }));
+  expect(view.getByRole('button', { name: 'Resume window' })).toBeTruthy();
+  await publishSession({ ...current, state: 'failed' });
+  expect(view.getByRole('alert').textContent).toContain('window connection was lost');
+  expect(view.queryByRole('button', { name: 'Resume window' })).toBeNull();
+  cleanup();
+  const desktop = { ...session(), state: 'ready' as const };
+  native.attach.mockResolvedValue({ session: desktop, language: 'en', native: video });
+  const display = await openViewer();
+  act(() => native.pause?.({ payload: desktop.id }));
+  expect(display.queryByRole('button', { name: 'Resume window' })).toBeNull();
+});
+
+it('suspends the first-frame deadline while the independent window is hidden by the desktop or the WebView', async () => {
+  native.attach.mockResolvedValue({ session: appWindow(), language: 'en', native: waiting });
+  await openViewer();
+  act(() => native.startVisible?.({ payload: false }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+  expect(native.stop).not.toHaveBeenCalled();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => native.startVisible?.({ payload: true }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(65_000); });
+  expect(native.stop).not.toHaveBeenCalled();
+  visibility.mockReturnValue('visible');
+  fireEvent(document, new Event('visibilitychange'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
+  expect(native.stop).not.toHaveBeenCalled();
+  await publishPicture({ playing: true, presented_revision: 1, error: null });
+  await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
+  expect(native.stop).not.toHaveBeenCalled();
+});
+
+it('still reports a genuinely unresponsive visible independent window', async () => {
+  native.attach.mockResolvedValue({ session: appWindow(), language: 'en', native: waiting });
+  await openViewer();
+  act(() => native.startVisible?.({ payload: false }));
+  act(() => native.startVisible?.({ payload: true }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
 });

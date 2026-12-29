@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Cadence {
-    last: Option<Instant>,
+    pub(super) last: Option<Instant>,
     intervals: Vec<Duration>,
 }
 

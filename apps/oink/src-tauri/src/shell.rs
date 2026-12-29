@@ -313,7 +313,7 @@ pub(crate) fn extended_display_title(source: &str, language: oink_agent::config:
 }
 
 /// Size an application viewer in physical pixels, including its toolbar but
-/// excluding the OS frame. Leave the four title bars accessible when opening
+/// excluding the OS frame. Leave the title bars accessible when opening
 /// several large windows together. The desktop position is local to Windows.
 #[cfg(any(windows, test))]
 fn app_placement(
@@ -347,13 +347,11 @@ fn app_placement(
             .max(pixels(240.))
             .min(height),
     );
-    let index = slot.min(3) as u32;
+    let column = (slot % 4) as u32;
+    let row = ((slot % 4 + slot / 4) % 4) as u32;
     (
         client,
-        (
-            (width - client.0) / 2 + dx * index,
-            (height - client.1) / 2 + dy * index,
-        ),
+        ((width - client.0) / 2 + dx * column, (height - client.1) / 2 + dy * row),
     )
 }
 
@@ -386,6 +384,68 @@ fn place_app_window(window: &tauri::WebviewWindow, slot: usize, picture: (u32, u
         window.set_size(tauri::PhysicalSize::new(size.0, size.1))?;
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IconWindow {
+    id: u32,
+    pid: i32,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct WindowIcon {
+    id: u32,
+    pid: i32,
+    png_base64: String,
+}
+
+fn picker_icons(windows: Vec<IconWindow>, read: impl Fn(u32, i32) -> Option<String>) -> Vec<WindowIcon> {
+    if windows.len() > 8 {
+        return vec![];
+    }
+    windows
+        .into_iter()
+        .filter(|w| w.id != 0 && w.id != u32::MAX && w.pid > 0)
+        .filter_map(|IconWindow { id, pid }| {
+            Some(WindowIcon {
+                id,
+                pid,
+                png_base64: read(id, pid)?,
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub(crate) async fn independent_window_icons(
+    window: tauri::WebviewWindow,
+    windows: Vec<IconWindow>,
+) -> Vec<WindowIcon> {
+    if window.label() != "main" || !option_env!("OINK_RELEASE_VERSION").is_some_and(|v| v.ends_with("-test")) {
+        return vec![];
+    }
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || {
+        picker_icons(windows, oink_video::capture::application_icon_png)
+    })
+    .await
+    .unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    picker_icons(windows, |_, _| None)
+}
+
+#[test]
+fn application_icons_only_resolve_valid_local_batches_and_skip_lost_windows() {
+    let w = |id| IconWindow { id, pid: 7 };
+    assert!(picker_icons((1..=9).map(w).collect(), |_, _| panic!()).is_empty());
+    let result = picker_icons(vec![w(0), w(1), w(2), w(u32::MAX)], |id, pid| {
+        assert_eq!(pid, 7);
+        assert!((1..=2).contains(&id));
+        (id == 2).then(|| "png".to_string())
+    });
+    assert_eq!(result.len(), 1);
+    assert_eq!((result[0].id, result[0].pid), (2, 7));
 }
 
 fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
@@ -428,7 +488,12 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .initialization_script(format!(
             "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});"
         ));
-    let slot = oink_foundation::window_share::independent_slot(&session.id).filter(|_| !session.display);
+    let slot = crate::viewer::placement_index(app, label);
+    let builder = if slot.is_some() {
+        builder.background_color(tauri::window::Color(32, 33, 37, 255))
+    } else {
+        builder
+    };
     // Tauri's default visible title bar extends the backing view underneath
     // the title. WebKit subtracts that area but the native video cannot.
     #[cfg(target_os = "macos")]
@@ -838,6 +903,10 @@ fn extended_display_titles_use_the_viewing_devices_language() {
 #[test]
 fn application_windows_preserve_pixels_and_cascade_in_the_work_area() {
     let position = |slot, picture| app_placement(slot, picture, (2560, 1392), (24, 58), 1.5);
+    let offsets: std::collections::HashSet<_> = (0..oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS)
+        .map(|i| position(i, (1280, 720)).1)
+        .collect();
+    assert_eq!(offsets.len(), oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS);
     let (size, initial) = position(0, (1280, 720));
     assert_eq!(size, (1280, 720 + 66));
     assert_eq!(app_placement(3, (1280, 720), (1440, 865), (16, 39), 1.0).0, (1280, 764));

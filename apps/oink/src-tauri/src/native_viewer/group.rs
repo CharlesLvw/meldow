@@ -47,7 +47,17 @@ impl WindowGroup {
         ensure!(members.failure.is_none(), "window group ended");
         let member = members.viewers.get_mut(slot).context("invalid window slot")?;
         let anchor = lock(&viewer.state).geometry.rtp_timestamp;
-        let track = receiver.attach(slot, anchor, on_frame)?;
+        let failed = Arc::downgrade(viewer);
+        let track = receiver.attach_with_error(
+            slot,
+            anchor,
+            on_frame,
+            Arc::new(move |error| {
+                if let Some(viewer) = failed.upgrade() {
+                    viewer.fail(error);
+                }
+            }),
+        )?;
         *member = Arc::downgrade(viewer);
         Ok((track, answer))
     }

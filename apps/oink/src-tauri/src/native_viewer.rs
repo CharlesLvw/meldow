@@ -419,6 +419,22 @@ impl NativeViewer {
         lock(&self.shared.state).status.clone()
     }
 
+    pub fn last_picture_at(&self) -> Option<Instant> {
+        lock(&self.shared.state).cadence.last
+    }
+
+    /// Restore the cached image first. A stale or hidden track also needs
+    /// a fresh source picture, even when the application hasn't changed.
+    pub fn request_refresh(&self) {
+        self.presenter.repaint();
+        if self
+            .last_picture_at()
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            self.receiver.request_keyframe();
+        }
+    }
+
     pub fn geometry(&self) -> GeometrySink {
         GeometrySink(Arc::clone(&self.shared))
     }
@@ -432,6 +448,9 @@ impl NativeViewer {
     /// status shows through. Without a rectangle it is only hidden.
     pub fn place(&self, rect: Option<Rect>, shown: bool, toolbar_top: Option<i32>) {
         let status = self.status();
+        if let Media::Track(track) = self.receiver.as_ref() {
+            track.set_visible(shown);
+        }
         let visible = rect.is_some() && shown && status.playing && status.error.is_none();
         if self.shared.visible.swap(visible, Ordering::Relaxed) && !visible {
             lock(&self.shared.state).cadence.hidden();
@@ -506,8 +525,9 @@ async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak
         let received = b.assembly.frames.saturating_sub(a.assembly.frames);
         let visible = shared.visible.load(Ordering::Relaxed);
         let overloaded = playback_pressure(&stats, received, seconds, visible);
-        if let Media::Display(display) = receiver.as_ref() {
-            display.set_playback_pressure(overloaded);
+        match receiver.as_ref() {
+            Media::Display(display) => display.set_playback_pressure(overloaded),
+            Media::Track(track) => track.set_playback_pressure(overloaded),
         }
         let pair = |mean: f64, max: f64| format!("{mean:.1}/{max:.1}");
         tracing::info!(

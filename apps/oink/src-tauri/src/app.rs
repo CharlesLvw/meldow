@@ -327,6 +327,7 @@ pub fn run() {
             }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             boot_info,
+            crate::shell::independent_window_icons,
             open_diagnostics_folder,
             frontend_error,
             frontend_notice,

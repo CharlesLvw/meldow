@@ -37,6 +37,8 @@ export function ViewerApp() {
   // (a native picture above this page) or this page's own receiver.
   const [receiver, setReceiver] = useState<'native' | 'page' | null>(null);
   const [nativeStatus, setNativeStatus] = useState<NativeStatus | null>(null);
+  const [pausedId, setPausedId] = useState<string | null>(null);
+  const [startVisible, setStartVisible] = useState(true);
   const video = useRef<HTMLVideoElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const toolbar = useRef<HTMLElement>(null);
@@ -50,11 +52,12 @@ export function ViewerApp() {
   const ended = session?.state === 'closed' || session?.state === 'failed';
   // The one native failure that a person at this Mac can end, so it is named and leads to its switch.
   const networkBlocked = native && needsLocalNetwork(nativeStatus?.error);
-  const overlay = fullscreen && (controls || ended || !!error);
-  const state = useRef({ session, playing: showing, error, presentedRevision: shownRevision, transport, native, overlay });
-  state.current = { session, playing: showing, error, presentedRevision: shownRevision, transport, native, overlay };
+  const paused = independent && session.state === 'ready' && session.id === pausedId && !error && !nativeStatus?.error;
+  const overlay = fullscreen && (controls || ended || !!error || paused);
+  const state = useRef({ session, playing: showing, error, presentedRevision: shownRevision, transport, native, overlay, paused });
+  state.current = { session, playing: showing, error, presentedRevision: shownRevision, transport, native, overlay, paused };
 
-  const publishBounds = useCallback(() => {
+  const sendBounds = useCallback((resume: boolean) => {
     const element = video.current;
     const { session: current, playing: ready, error: failure, presentedRevision: revision, native: nativePicture } = state.current;
     if (!element || !current) return;
@@ -68,15 +71,21 @@ export function ViewerApp() {
     void viewer.bounds({ rect, viewport_width: viewport.width || window.innerWidth, viewport_height: viewport.height || window.innerHeight,
       overlay_height: state.current.overlay ? toolbar.current?.getBoundingClientRect().height ?? 0 : 0,
       geometry_revision: current.geometry.revision,
-      media_ready: ready && !failure && !state.current.overlay && document.visibilityState === 'visible'
+      ...(resume ? { resume: true } : {}),
+      media_ready: ready && !failure && !state.current.paused && !state.current.overlay && document.visibilityState === 'visible'
         && revision === current.geometry.revision && current.state === 'ready'
         // A native picture reports its revision only for a picture of the geometry's size.
         && (nativePicture || (element.videoWidth === current.geometry.width
           && element.videoHeight === current.geometry.height)),
       stage_width: area.width, stage_height: area.height, stage_x: area.x, stage_y: area.y,
       transport: state.current.transport,
-    }).catch(() => { /* A closing native window has already released its input. */ });
+    }).then(() => {
+      // The click belongs to the local control. Re-publish an input-ready
+      // surface only after the native viewer has accepted this resume.
+      if (resume) setPausedId(id => id === current.id ? null : id);
+    }).catch(() => { /* Keep the button available for retry if still open. */ });
   }, []);
+  const publishBounds = useCallback(() => sendBounds(false), [sendBounds]);
 
   useEffect(() => {
     let stopped = false;
@@ -84,6 +93,8 @@ export function ViewerApp() {
     let unlistenNative: (() => void) | undefined;
     let unlistenFullscreen: (() => void) | undefined;
     let unlistenToolbar: (() => void) | undefined;
+    let unlistenPaused: (() => void) | undefined;
+    let unlistenVisible: (() => void) | undefined;
     let pending: WindowSession | null = null;
     const stopReveal = revealWhenReady(() => { void shell.ready(); });
     document.documentElement.dataset.view = 'viewer';
@@ -113,6 +124,14 @@ export function ViewerApp() {
         }
       });
       if (stopped) { unlistenFullscreen(); return; }
+      unlistenPaused = await listen<string>('viewer-paused', event => {
+        if (!stopped) setPausedId(event.payload);
+      });
+      if (stopped) { unlistenPaused(); return; }
+      unlistenVisible = await listen<boolean>('viewer-start-visible', event => {
+        if (!stopped) setStartVisible(event.payload);
+      });
+      if (stopped) { unlistenVisible(); return; }
       const attached = await viewer.attach();
       if (stopped) return;
       setLanguage(attached.language);
@@ -123,7 +142,7 @@ export function ViewerApp() {
       setSession(current => retainInitialOffer(current,
         pending ? retainInitialOffer(attached.session, pending) : attached.session));
     })().catch(() => { if (!stopped) setError(tr('无法打开共享窗口')); });
-    return () => { stopped = true; stopReveal(); unlisten?.(); unlistenNative?.(); unlistenToolbar?.(); unlistenFullscreen?.(); };
+    return () => { stopped = true; stopReveal(); unlisten?.(); unlistenNative?.(); unlistenToolbar?.(); unlistenFullscreen?.(); unlistenPaused?.(); unlistenVisible?.(); };
   }, []);
 
   const changeFullscreen = useCallback((next: boolean) => {
@@ -210,14 +229,26 @@ export function ViewerApp() {
     }
   }, [independent, session?.state, session?.error, nativeStatus?.error, error]);
   useEffect(() => {
-    // The same patience as the page's receiver has for its first picture.
-    if (!native || showing || ended || error) return;
-    const deadline = setTimeout(() => {
-      setError(tr('窗口连接已中断'));
-      void viewer.stop(false).catch(() => {});
-    }, 30_000);
-    return () => clearTimeout(deadline);
-  }, [native, showing, ended, error]);
+    // A hidden independent window can intentionally receive no first frame.
+    // Give it a full connection deadline once it is actually visible.
+    if (!native || showing || ended || error || (independent && !startVisible)) return;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const waiting = () => {
+      clearTimeout(deadline);
+      if (independent && document.visibilityState !== 'visible') return;
+      deadline = setTimeout(() => {
+        if (independent && document.visibilityState !== 'visible') return;
+        setError(tr('窗口连接已中断'));
+        void viewer.stop(false).catch(() => {});
+      }, 30_000);
+    };
+    waiting();
+    if (independent) document.addEventListener('visibilitychange', waiting);
+    return () => {
+      clearTimeout(deadline);
+      document.removeEventListener('visibilitychange', waiting);
+    };
+  }, [native, independent, startVisible, showing, ended, error]);
   useEffect(() => {
     // Not before the window says who receives: a native picture has answered the offer already.
     if (receiver !== 'page' || !session?.offer_sdp || ended) return;
@@ -255,19 +286,22 @@ export function ViewerApp() {
     if (video.current) observer.observe(video.current);
     if (stage.current) observer.observe(stage.current);
     window.addEventListener('resize', publishBounds);
+    window.addEventListener('focus', publishBounds);
     document.addEventListener('visibilitychange', publishBounds);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', publishBounds);
+      window.removeEventListener('focus', publishBounds);
       document.removeEventListener('visibilitychange', publishBounds);
     };
   }, [publishBounds]);
-  useEffect(publishBounds, [session, showing, error, shownRevision, transport, native, fullscreen, overlay, publishBounds]);
+  useEffect(publishBounds, [session, showing, error, shownRevision, transport, native, fullscreen, overlay, paused, publishBounds]);
 
   // Only an extended desktop offers a fixed transport size.
   const display = session?.display ?? false;
   const status = error ?? (session?.state === 'failed' ? tr('窗口连接已中断')
     : session?.state === 'closed' ? (display ? tr('扩展屏已结束') : tr('窗口共享已结束'))
+    : paused ? tr('窗口已暂停')
     : !showing ? (display ? tr('正在连接扩展屏…') : tr('正在连接共享窗口…')) : null);
   const name = session ? (display ? tr('{0} 的扩展屏', session.source_window.app_name) : session.source_window.app_name) : 'Meldow';
   return <OinkProvider defaultTheme="dark" defaultAccent={DEFAULT_ACCENT.value} locale={language === 'zh-Hans' ? 'zh-CN' : 'en-US'}><main className="window-viewer" data-fullscreen={fullscreen}>
@@ -280,6 +314,7 @@ export function ViewerApp() {
       {status && <div className="window-viewer__status" role={error || session?.state === 'failed' ? 'alert' : 'status'}>
         <svg className="window-viewer__mark" viewBox="0 0 104 88" aria-hidden><Mark/></svg>
         <p>{status}</p>
+        {paused && <Button size="sm" variant="accent" onClick={() => sendBounds(true)}>{tr('恢复窗口')}</Button>}
         {session?.error && <p className="window-viewer__detail">{shareErrorText(session.error)}</p>}
         {networkBlocked && <>
           <p className="window-viewer__detail">{independent

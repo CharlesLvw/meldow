@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
@@ -31,6 +32,13 @@ struct Entry {
     // A pending sibling already owns the connection, even if the first
     // viewer closes before that sibling's WebView finishes loading.
     group: Option<Arc<WindowGroup>>,
+    // Placement is independent of the slot within a media connection.
+    placement: Option<usize>,
+    activity: WindowActivity,
+    idle_timer: Option<(Instant, tokio::sync::oneshot::Sender<()>)>,
+    waiting_visible: Option<bool>,
+    #[cfg(windows)]
+    cloaked: bool,
     generation: u32,
     bounds: Option<ContentBounds>,
     last_rect: Option<WindowRect>,
@@ -66,6 +74,9 @@ pub(crate) struct ContentBounds {
     viewport_height: f64,
     geometry_revision: u64,
     media_ready: bool,
+    /// A click on the paused-window control, never a sticky layout property.
+    #[serde(default)]
+    resume: bool,
     /// The video stage (the whole picture area) in CSS pixels.
     stage_width: f64,
     stage_height: f64,
@@ -206,6 +217,22 @@ pub(crate) fn creation_failed(app: &AppHandle, label: &str) {
     }
 }
 
+/// Reserve a place even while a new viewer's WebView is still loading.
+/// Existing windows never move when another one closes.
+fn vacant_position(used: impl Iterator<Item = usize>) -> usize {
+    let mut taken = [false; oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS];
+    for position in used {
+        if let Some(entry) = taken.get_mut(position) {
+            *entry = true;
+        }
+    }
+    taken.iter().position(|&used| !used).unwrap_or_default()
+}
+
+pub(crate) fn placement_index(app: &AppHandle, label: &str) -> Option<usize> {
+    app.state::<Viewers>().entries.lock().unwrap().get(label)?.placement
+}
+
 fn group_id(session: &WindowSession) -> Option<&str> {
     if session.display {
         None
@@ -255,6 +282,9 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     native.close();
                 }
                 entry.group = None;
+                entry.placement = None;
+                entry.idle_timer = None;
+                entry.activity = WindowActivity::default();
             }
             (
                 label.clone(),
@@ -274,11 +304,20 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     .find_map(|other| other.group.clone())
                     .unwrap_or_default()
             });
+            let placement = group
+                .as_ref()
+                .map(|_| vacant_position(entries.values().filter(|e| !e.closing).filter_map(|e| e.placement)));
             entries.insert(
                 label.clone(),
                 Entry {
                     session: value.clone(),
                     group,
+                    placement,
+                    activity: WindowActivity::default(),
+                    idle_timer: None,
+                    waiting_visible: None,
+                    #[cfg(windows)]
+                    cloaked: false,
                     generation: 0,
                     bounds: None,
                     last_rect: None,
@@ -331,7 +370,7 @@ pub(crate) async fn viewer_attach(
     if (current.display || group_id(&current).is_some())
         && let Some(hwnd) = native_parent(&window)
     {
-        watch_display(&app, window.label(), generation, hwnd);
+        watch_display(&app, window.label(), generation, hwnd, !current.display);
     }
     let api = api(&app)?;
     let language = tauri::async_runtime::spawn_blocking(move || api.ui_preferences().map(|p| p.ui_language))
@@ -363,6 +402,22 @@ pub(crate) async fn viewer_attach(
     } else {
         current
     };
+    // The previous page may have been evicted while the window was asleep.
+    // Listeners on a reloaded viewer are installed before it calls attach.
+    let paused = app
+        .state::<Viewers>()
+        .entries
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .is_some_and(|entry| entry.activity.paused);
+    if paused {
+        let _ = app.emit_to(
+            EventTarget::webview_window(window.label()),
+            "viewer-paused",
+            &current.id,
+        );
+    }
     Ok(Attached {
         session: current,
         language,
@@ -420,11 +475,29 @@ fn display_hz(hwnd: isize) -> Option<u32> {
     })
 }
 
+#[cfg(windows)]
+fn desktop_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked = 0u32;
+    // SAFETY: this only queries the given window and writes one DWORD.
+    // If the compositor is unavailable retain normal Win32 visibility.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
 /// Moving between equally sized displays and changing refresh in Windows
 /// need not cause a resize or DPI event. Sample outside the UI and media
 /// threads, including when the page has taken over playback.
 #[cfg(windows)]
-fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
+fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, independent: bool) {
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     {
         let registry = app.state::<Viewers>();
@@ -453,7 +526,8 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 // SAFETY: Both queries only inspect window state and tolerate
                 // a window being destroyed between samples.
                 let visible = unsafe { IsWindowVisible(handle).as_bool() && !IsIconic(handle).as_bool() };
-                (display_hz(hwnd), visible)
+                // Virtual desktop switches cloak a window without minimizing it.
+                (display_hz(hwnd), visible, independent && desktop_cloaked(handle))
             })
             .await;
             {
@@ -466,7 +540,9 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 }) else {
                     return;
                 };
-                let Ok((hz, visible)) = sample else { continue };
+                let Ok((hz, visible, cloaked)) = sample else { continue };
+                let desktop_changed = std::mem::replace(&mut entry.cloaked, cloaked) != cloaked;
+                let visible = visible && !cloaked && !entry.activity.paused;
                 // Native events normally report the change immediately. If an
                 // update raced the Ready event, retry until the agent accepts it.
                 if let Some(hz) = hz
@@ -474,7 +550,7 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 {
                     entry.refresh_hz = hz;
                     tracing::info!(view = %label, refresh_hz = hz, "viewer monitor refresh changed");
-                } else if entry.group.is_none() || entry.reported_visible == Some(visible) {
+                } else if entry.group.is_none() || (!desktop_changed && entry.reported_visible == Some(visible)) {
                     continue;
                 }
             }
@@ -687,7 +763,13 @@ pub(crate) fn viewer_bounds(
         if entry.generation != generation {
             return Err(invalid("stale viewer generation"));
         }
-        entry.bounds = Some(bounds);
+        if bounds.resume && entry.group.is_some() && !entry.closing {
+            entry.activity.resume();
+        }
+        entry.bounds = Some(ContentBounds {
+            resume: false,
+            ..bounds
+        });
     }
     let label = window.label().to_owned();
     crate::app::on_main(&app, move |app| refresh_surface(app, &label));
@@ -1023,6 +1105,104 @@ fn presentation_bounds(bounds: ContentBounds, client: (u32, u32)) -> Option<(oin
     ))
 }
 
+const WINDOW_IDLE: Duration = Duration::from_secs(60);
+
+/// Native focus and frame timestamps keep working when a hidden WebView's
+/// timers are suspended. Newly opened background windows have not lost focus.
+#[derive(Default)]
+struct WindowActivity {
+    visible: Option<bool>,
+    focused: bool,
+    away_since: Option<Instant>,
+    paused: bool,
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct ActivityChange {
+    notify: bool,
+    refresh: bool,
+    deadline: Option<Instant>,
+}
+
+impl WindowActivity {
+    fn resume(&mut self) {
+        if self.paused {
+            // Re-enter as a restored window even if the button was clicked
+            // without changing native focus. Stale bounds cannot unpause it.
+            *self = Self {
+                visible: Some(false),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn observe(&mut self, now: Instant, visible: bool, focused: bool, last_picture: Option<Instant>) -> ActivityChange {
+        let previous = self.visible.replace(visible);
+        let was_focused = std::mem::replace(&mut self.focused, focused);
+        let restored = previous == Some(false) && visible;
+        if self.paused {
+            return ActivityChange {
+                // An occluded WebView may have suspended event delivery when
+                // the timeout fired. Reassert on the first activation only.
+                notify: restored || (focused && !was_focused),
+                ..Default::default()
+            };
+        }
+        if !focused && (was_focused || (previous == Some(true) && !visible)) {
+            self.away_since.get_or_insert(now);
+        }
+        // Keep an unfocused, visibly moving window live. Its latest frame
+        // may be much newer than the last focus or layout notification.
+        if let Some(away) = &mut self.away_since {
+            if let Some(last) = last_picture {
+                *away = (*away).max(last);
+            }
+            let deadline = *away + WINDOW_IDLE;
+            if now >= deadline {
+                self.paused = true;
+                self.away_since = None;
+                return ActivityChange {
+                    notify: true,
+                    ..Default::default()
+                };
+            }
+            if !focused {
+                return ActivityChange {
+                    refresh: restored,
+                    deadline: Some(deadline),
+                    ..Default::default()
+                };
+            }
+            self.away_since = None;
+        }
+        ActivityChange {
+            refresh: restored || (focused && !was_focused && previous.is_some()),
+            ..Default::default()
+        }
+    }
+}
+
+fn schedule_idle(entry: &mut Entry, app: &AppHandle, label: &str, deadline: Option<Instant>) {
+    if entry.idle_timer.as_ref().map(|timer| timer.0) == deadline {
+        return;
+    }
+    // Replacing the sender cancels any obsolete wait on focus or close.
+    entry.idle_timer = None;
+    let Some(deadline) = deadline else { return };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    entry.idle_timer = Some((deadline, stop));
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = stopped => {}
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                crate::app::on_main(&app, move |app| refresh_surface(app, &label));
+            }
+        }
+    });
+}
+
 /// Called on the native event loop: browser geometry is never trusted as a screen coordinate.
 pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     let Some(window) = app.get_webview_window(label) else {
@@ -1047,7 +1227,9 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             (size.width as f64 / scale, size.height as f64 / scale),
         )
     });
-    let (surface, sequence, sending, resize) = {
+    #[cfg(target_os = "macos")]
+    let on_active_space = macos::on_active_space(&window);
+    let (surface, sequence, sending, resize, notify, waiting_visibility) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
@@ -1085,6 +1267,32 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             return;
         };
         entry.last_rect = Some(rect);
+        #[cfg(windows)]
+        let visible = visible && !entry.cloaked;
+        #[cfg(target_os = "macos")]
+        let visible = visible && (entry.group.is_none() || on_active_space);
+        let focused = focused && visible;
+        let mut change = ActivityChange::default();
+        let mut waiting_visibility = None;
+        if entry.group.is_some()
+            && !entry.closing
+            && let Some(native) = &entry.native
+        {
+            if native.status().playing {
+                if entry.session.state == WindowState::Ready {
+                    change = entry
+                        .activity
+                        .observe(Instant::now(), visible, focused, native.last_picture_at());
+                }
+            } else if entry.waiting_visible.replace(visible) != Some(visible) {
+                // The source stops next-frame delivery while minimized or on
+                // another desktop. The page must also suspend its start timer.
+                waiting_visibility = Some(visible);
+            }
+        }
+        schedule_idle(entry, app, label, change.deadline);
+        let visible = visible && !entry.activity.paused;
+        let focused = focused && visible;
         if let Some(native) = &entry.native {
             native.set_refresh_hz(entry.refresh_hz);
             // The picture window covers exactly the picture, in client pixels,
@@ -1097,8 +1305,12 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 .and_then(|size| presentation_bounds(bounds, (size.width, size.height)));
             let (area, toolbar_top) = placement.unzip();
             native.place(area, shown, toolbar_top.flatten());
+            if change.refresh && shown {
+                native.request_refresh();
+            }
         }
         let ready = measured.is_some()
+            && (entry.group.is_none() || visible)
             && !entry.closing
             && entry.session.state == WindowState::Ready
             && entry.session.geometry.rtp_timestamp.is_some()
@@ -1147,8 +1359,16 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             entry.surface_sequence,
             entry.sending.clone(),
             resize,
+            change.notify,
+            waiting_visibility,
         )
     };
+    if let Some(visible) = waiting_visibility {
+        let _ = app.emit_to(EventTarget::webview_window(label), "viewer-start-visible", visible);
+    }
+    if notify {
+        let _ = app.emit_to(EventTarget::webview_window(label), "viewer-paused", &surface.session_id);
+    }
     let Ok(api) = api(app) else {
         return;
     };
@@ -1341,6 +1561,86 @@ mod tests {
     }
 
     #[test]
+    fn viewer_placement_is_not_repeated_per_connection_and_reuses_holes() {
+        assert_eq!(vacant_position([].into_iter()), 0);
+        assert_eq!(vacant_position([2, 0, 3, 1].into_iter()), 4);
+        assert_eq!(vacant_position([4, 2, 3, 0].into_iter()), 1);
+    }
+
+    #[test]
+    fn returning_to_a_background_window_repaints_but_does_not_stop_the_stream() {
+        let mut activity = WindowActivity::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        assert_eq!(activity.observe(now, true, true, None), ActivityChange::default());
+        let away = activity.observe(later, true, false, Some(now));
+        assert_eq!(away.deadline, Some(later + WINDOW_IDLE));
+        assert!(!activity.paused);
+        let back = activity.observe(later + Duration::from_secs(59), true, true, Some(now));
+        assert_eq!(
+            back,
+            ActivityChange {
+                refresh: true,
+                ..Default::default()
+            }
+        );
+        assert!(!activity.paused);
+        assert_eq!(
+            activity.observe(later + WINDOW_IDLE, true, true, Some(now)),
+            ActivityChange::default()
+        );
+    }
+
+    #[test]
+    fn moving_or_still_focused_pictures_never_sleep() {
+        let mut activity = WindowActivity::default();
+        let now = Instant::now();
+        // A fresh window shown behind the current one has not yet lost focus.
+        activity.observe(now, true, false, Some(now));
+        assert_eq!(
+            activity.observe(now + WINDOW_IDLE, true, false, Some(now)),
+            ActivityChange::default()
+        );
+        activity.observe(now + WINDOW_IDLE, true, true, Some(now));
+        assert_eq!(
+            activity.observe(now + WINDOW_IDLE * 2, true, true, Some(now)),
+            ActivityChange::default()
+        );
+        let left = now + WINDOW_IDLE * 3;
+        activity.observe(left, true, false, Some(now));
+        let last = left + Duration::from_secs(58);
+        let check = activity.observe(left + WINDOW_IDLE, true, false, Some(last));
+        assert_eq!(check.deadline, Some(last + WINDOW_IDLE));
+        assert!(!activity.paused);
+        let check = activity.observe(last + WINDOW_IDLE, true, false, Some(last));
+        assert!(check.notify && activity.paused);
+        assert_eq!(check.deadline, None);
+        let activated = activity.observe(last + WINDOW_IDLE, true, true, Some(last));
+        assert!(activated.notify && !activated.refresh && activity.paused);
+    }
+
+    #[test]
+    fn restoring_a_long_hidden_viewer_needs_a_local_resume_click() {
+        let now = Instant::now();
+        let mut activity = WindowActivity::default();
+        activity.observe(now, true, false, Some(now));
+        let hidden = activity.observe(now, false, false, Some(now));
+        assert_eq!(hidden.deadline, Some(now + WINDOW_IDLE));
+        let later = now + WINDOW_IDLE;
+        // The WebView may have been suspended for the entire interval.
+        assert!(activity.observe(later, true, true, None).notify);
+        assert!(activity.paused);
+        assert_eq!(activity.observe(later, true, true, None), ActivityChange::default());
+        assert!(activity.paused);
+        activity.resume();
+        let back = activity.observe(later, true, true, None);
+        assert!(back.refresh && !activity.paused);
+        assert_eq!(back.deadline, None);
+        activity.resume();
+        assert_eq!(activity.observe(later, true, true, None), ActivityChange::default());
+    }
+
+    #[test]
     fn independent_tracks_share_only_their_own_peers_connection() {
         let id = |generation, slot| format!("af{}{generation:06x}a{slot}", "1".repeat(22));
         let mut first = application(id(0, 0));
@@ -1380,6 +1680,7 @@ mod tests {
             viewport_height: 480.,
             geometry_revision: 1,
             media_ready: true,
+            resume: false,
             stage_width: 640.,
             stage_height: 436.,
             stage_x: 0.,

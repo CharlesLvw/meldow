@@ -33,9 +33,12 @@ fn application_frame(slot: usize, source: WindowRect, work: NSRect, chrome: NSSi
         .min(1.);
     let width = (source.width * scale).round().max(320.).min(available_w);
     let height = ((source.height * scale).round() + toolbar).max(240.).min(available_h);
-    let index = slot.min(WINDOW_SLOTS - 1) as f64;
-    let left = ((available_w - width) * 0.5).floor() + index * dx;
-    let top = ((available_h - height) * 0.5).floor() + index * dy;
+    // Keep the first four on the familiar diagonal. Further windows
+    // occupy the unused intersections without shrinking the source more.
+    let col = slot % WINDOW_SLOTS;
+    let row = (col + slot / WINDOW_SLOTS) % WINDOW_SLOTS;
+    let left = ((available_w - width) * 0.5).floor() + col as f64 * dx;
+    let top = ((available_h - height) * 0.5).floor() + row as f64 * dy;
     let size = NSSize::new(width + chrome.width, height + chrome.height);
     NSRect::new(
         NSPoint::new(
@@ -88,7 +91,7 @@ pub(crate) fn reveal_application(app: &AppHandle, window: &WebviewWindow) -> boo
         entries
             .iter()
             .filter(|(label, other)| {
-                **label != window.label() && super::shares_receiver(&entry.session, &other.session)
+                **label != window.label() && other.group.is_some() && other.session.peer == entry.session.peer
             })
             .map(|(label, _)| label.clone())
             .collect::<Vec<_>>()
@@ -116,6 +119,10 @@ pub(crate) fn reveal_application(app: &AppHandle, window: &WebviewWindow) -> boo
     true
 }
 
+pub(super) fn on_active_space(window: &WebviewWindow) -> bool {
+    native_window(window).is_some_and(|w| w.isOnActiveSpace())
+}
+
 pub(super) fn display_hz(window: &WebviewWindow) -> Option<u32> {
     let screen = native_window(window)?.screen()?;
     Some(monitor_hz(screen.maximumFramesPerSecond().try_into().ok()?))
@@ -128,6 +135,8 @@ pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn
         // A minimized window may no longer get WebKit visibility events.
         ("NSWindowDidMiniaturizeNotification", None),
         ("NSWindowDidDeminiaturizeNotification", None),
+        // Switching Spaces can leave the NSWindow ordered and not minimized.
+        ("NSWindowDidChangeOcclusionStateNotification", None),
         ("NSWindowDidChangeBackingPropertiesNotification", None),
         ("NSApplicationDidHideNotification", None),
         ("NSApplicationDidUnhideNotification", None),
@@ -273,10 +282,23 @@ mod tests {
     }
 
     #[test]
-    fn four_maximized_or_small_application_windows_fit_around_the_dock_and_title_bars() {
+    fn new_connection_does_not_put_the_fifth_window_over_the_first() {
+        let work = NSRect::new(NSPoint::new(-1600., 410.), NSSize::new(1440., 860.));
+        let mut origins = Vec::new();
+        for index in 0..oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS {
+            let frame = application_frame(index, source(750., 470.), work, NSSize::new(0., 32.));
+            assert!(!origins.contains(&frame.origin));
+            origins.push(frame.origin);
+            assert!(frame.origin.x >= -1600. && frame.origin.x + frame.size.width <= -160.);
+            assert!(frame.origin.y >= 410. && frame.origin.y + frame.size.height <= 1270.);
+        }
+    }
+
+    #[test]
+    fn maximized_or_small_application_windows_fit_around_the_dock_and_title_bars() {
         let work = NSRect::new(NSPoint::new(28., -940.), NSSize::new(1360., 820.));
         let chrome = NSSize::new(0., 28.);
-        for slot in 0..WINDOW_SLOTS {
+        for slot in 0..oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS {
             let large = application_frame(slot, source(2560., 1440.), work, chrome);
             assert!(large.origin.x >= 28. && large.origin.x + large.size.width <= 1388.);
             assert!(large.origin.y >= -940. && large.origin.y + large.size.height <= -120.);

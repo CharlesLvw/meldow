@@ -2,7 +2,7 @@ import { call } from '../api/client';
 import { transport } from '../api/transport';
 import type { DisplayDirections } from './extendScreen';
 import type { PresentedRate } from './presented';
-import type { NativeStatus, SharedWindow, ViewerBounds, WindowSession } from './types';
+import type { NativeStatus, SharedWindow, SharedWindowIcon, ViewerBounds, WindowSession } from './types';
 
 export interface DisplayAccess { peer: string; scope: string; allowed: boolean }
 
@@ -17,6 +17,8 @@ export const windowShare = {
   independentPeers: () => call<string[]>('independent_peers'),
   independentStart: (peer: string) => call<WindowSession>('independent_start', { peer }),
   independentWindows: () => call<SharedWindow[]>('independent_windows'),
+  independentWindowIcons: (windows: readonly Pick<SharedWindow, 'id' | 'pid'>[]) =>
+    transport.shell<SharedWindowIcon[]>('independent_window_icons', { windows: windows.map(({ id, pid }) => ({ id, pid })) }),
   independentSend: (peer: string, { id, pid }: SharedWindow) =>
     call<null>('independent_send', { peer, id, pid }),
   sessions: () => call<WindowSession[]>('window_share_sessions'),

@@ -3,7 +3,7 @@ import { tr, type MessageKey } from '../i18n';
 /** Native failures that a person can act on; anything else is shown as reported. */
 const KNOWN: ReadonlyArray<readonly [string, MessageKey]> = [
   ['independent_busy', '请先停止独立窗口或扩展屏，再开始新的共享。'],
-  ['independent_limit', '已共享 4 个窗口。请先送回一个窗口。'],
+  ['independent_limit', '同时共享的窗口已达上限，请先送回一个窗口。'],
   ['independent_unavailable', '无法发送此窗口，请确认它仍然打开且支持移动。'],
   ['independent_connecting', '正在连接第一个窗口，请稍候。'],
   ['independent_unsupported', '请在两台电脑上使用支持独立窗口的版本，并检查直连状态。'],

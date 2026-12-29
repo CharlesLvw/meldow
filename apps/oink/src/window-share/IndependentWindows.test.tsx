@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { StrictMode } from 'react';
 import { OinkProvider, toast } from 'oink-ui';
 import { api } from '../api/client';
 import { agent } from '../api/store';
@@ -58,6 +59,7 @@ beforeEach(() => {
     return started;
   });
   vi.spyOn(windowShare, 'independentWindows').mockResolvedValue(choices);
+  vi.spyOn(windowShare, 'independentWindowIcons').mockResolvedValue([]);
   vi.spyOn(windowShare, 'independentSend').mockImplementation(async (peer, win) => { publish({ ...item(win), peer }); return null; });
   vi.spyOn(windowShare, 'stop').mockImplementation(async id => {
     const affected = id === host.id ? [...choices.map(item), host] : choices.map(item).filter(s => s.id === id);
@@ -72,31 +74,35 @@ const click = async (name: string) => fireEvent.click(await screen.findByRole('b
 it.each([
   { language: 'en', target: pc }, { language: 'zh-Hans', target: pc },
   { language: 'en', target: peerMac }, { language: 'zh-Hans', target: peerMac },
-] as const)('sends four windows to $target.os and returns them separately in $language', async ({ language, target }) => {
+] as const)('opens directly and sends five windows to $target.os before returning each one in $language', async ({ language, target }) => {
   setLanguage(language);
   vi.mocked(windowShare.independentPeers).mockResolvedValue([target.id]);
   render(<Workspace devices={[mac, target]} testBuild/>);
   await click(tr('独立窗口'));
-  expect(windowShare.independentWindows).not.toHaveBeenCalled();
-  await click(tr('开启独立窗口'));
+  await screen.findByRole('button', { name: tr('发送「{0}」', choices[0].title) });
+  expect(windowShare.independentSend).not.toHaveBeenCalled();
   expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(target.id);
   expect(windowShare.start).not.toHaveBeenCalled();
   for (const win of choices.slice(0, 4)) {
     await click(tr('发送「{0}」', win.title));
     expect(windowShare.independentSend).toHaveBeenLastCalledWith(target.id, win);
   }
-  expect(await screen.findByText(tr('已共享 4 个窗口。请先送回一个窗口。'))).toBeTruthy();
-  expect(screen.queryByText(tr('可发送的窗口'))).toBeNull();
+  await click(tr('发送「{0}」', 'Notes 5'));
+  expect(windowShare.independentSend).toHaveBeenCalledTimes(5);
+  expect(await screen.findByRole('button', { name: tr('将「{0}」送回 Mac', 'Notes 5') })).toBeTruthy();
+  expect(screen.getByRole('button', { name: tr('管理独立窗口'), hidden: true }).textContent).not.toContain('/4');
   await click(tr('将「{0}」送回 Mac', 'Notes 2'));
   expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(item(choices[1]).id);
-  await click(tr('发送「{0}」', 'Notes 5'));
+  await click(tr('发送「{0}」', 'Notes 2'));
   await click(tr('完成'));
   expect(windowShare.stop).toHaveBeenCalledTimes(1);
   await click(tr('管理独立窗口'));
+  expect(windowShare.independentStart).toHaveBeenCalledTimes(1);
   await click(tr('停止并全部送回'));
   expect(windowShare.stop).toHaveBeenLastCalledWith(host.id);
   await click(tr('独立窗口'));
-  expect(await screen.findByRole('button', { name: tr('开启独立窗口') })).toBeTruthy();
+  await screen.findByRole('button', { name: tr('发送「{0}」', choices[0].title) });
+  expect(windowShare.independentStart).toHaveBeenCalledTimes(2);
 });
 
 it('adopts dragged windows and waits for the initial media handshake before sending more', async () => {
@@ -125,8 +131,9 @@ it('keeps the host live after a rejected drop, reporting once in the manager or 
   act(() => publish(item(choices[0])));
   expect(screen.queryByRole('alert')).toBeNull();
   await click('Done');
-  act(() => publish({ ...host, error: 'independent_limit: four windows' }));
-  expect(warning).toHaveBeenCalledWith(expect.objectContaining({ title: 'Could not send window' }));
+  act(() => publish({ ...host, error: 'independent_limit: unavailable' }));
+  expect(warning).toHaveBeenCalledWith(expect.objectContaining({ title: 'Could not send window',
+    description: 'The window limit has been reached. Return a window before sending another.' }));
   expect(screen.getByRole('button', { name: 'Manage windows' })).toBeTruthy();
 });
 
@@ -156,7 +163,7 @@ it('explains an incompatible Mac in a test build without opening windows, and re
   vi.mocked(windowShare.independentPeers).mockResolvedValue([peerMac.id]);
   await act(async () => { window.dispatchEvent(new Event('focus')); });
   await click('Separate windows');
-  await click('Start sharing windows');
+  await screen.findByRole('button', { name: 'Send Notes 1' });
   expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(peerMac.id);
 });
 
@@ -173,7 +180,7 @@ it('explains a paused Mac and keeps offline devices out of the target list', asy
   expect(windowShare.independentStart).not.toHaveBeenCalled();
   view.rerender(<Workspace devices={[mac, peerMac, offline]} testBuild/>);
   await click('Separate windows');
-  await click('Start sharing windows');
+  await screen.findByRole('button', { name: 'Send Notes 1' });
   expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(peerMac.id);
 });
 
@@ -187,7 +194,7 @@ it('keeps a receiving Mac out of source mode until its final window closes', asy
   expect(windowShare.independentWindows).not.toHaveBeenCalled();
   act(() => publish({ ...incoming, state: 'closed' }));
   await click('Separate windows');
-  expect(await screen.findByRole('button', { name: 'Start sharing windows' })).toBeTruthy();
+  expect(await screen.findByRole('button', { name: 'Send Notes 1' })).toBeTruthy();
 });
 
 it('keeps the test action out of an unpaired workspace', async () => {
@@ -221,7 +228,7 @@ it('disambiguates names and sends to the selected device only', async () => {
   const items = within(await screen.findByRole('menu')).getAllByRole('menuitem');
   expect(items[0].textContent).not.toBe(items[1].textContent);
   fireEvent.click(items[1]);
-  await click('Start sharing windows');
+  await screen.findByRole('button', { name: 'Send Notes 1' });
   expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(other.id);
   await click('Send Notes 1');
   expect(windowShare.independentSend).toHaveBeenCalledExactlyOnceWith(other.id, choices[0]);
@@ -243,4 +250,115 @@ it('sends only the local id and process, never a title or frame supplied by the 
   const call = vi.spyOn(transport, 'call').mockResolvedValue(null);
   await windowShare.independentSend(pc.id, choices[0]);
   expect(call).toHaveBeenCalledExactlyOnceWith({ method: 'independent_send', params: { peer: pc.id, id: 1, pid: 101 } });
+});
+
+it('opens once in strict mode, lists without sending and can cancel a pending display', async () => {
+  let finish!: (value: WindowSession) => void;
+  vi.mocked(windowShare.independentStart).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  render(<StrictMode><Workspace/></StrictMode>);
+  await click('Separate windows');
+  const send = await screen.findByRole('button', { name: 'Send Notes 1' });
+  expect(send.hasAttribute('disabled')).toBe(true);
+  expect(windowShare.independentWindows).toHaveBeenCalledTimes(1);
+  expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(pc.id);
+  expect(windowShare.independentSend).not.toHaveBeenCalled();
+  await click('Cancel');
+  await act(async () => finish(host));
+  expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(host.id);
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('does not restart a stopped or interrupted host even if the peer stays online', async () => {
+  render(<Workspace/>);
+  await click('Separate windows');
+  await screen.findByRole('button', { name: 'Send Notes 1' });
+  act(() => publish({ ...host, state: 'closed' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(windowShare.independentStart).toHaveBeenCalledTimes(1);
+  expect(windowShare.independentSend).not.toHaveBeenCalled();
+});
+
+it('retries failed preparation only on request, then allows the empty host to be stopped', async () => {
+  vi.mocked(windowShare.independentStart).mockRejectedValueOnce(new Error());
+  render(<Workspace/>);
+  await click('Separate windows');
+  expect((await screen.findByRole('button', { name: 'Send Notes 1' })).hasAttribute('disabled')).toBe(true);
+  await screen.findByRole('alert');
+  await click('Retry');
+  await click('Stop sharing windows');
+  expect(windowShare.independentStart).toHaveBeenCalledTimes(2);
+  expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(host.id);
+  expect(windowShare.independentSend).not.toHaveBeenCalled();
+});
+
+it('starts after a grant only while this picker is still open', async () => {
+  const denied = [{ kind: 'screen_recording', state: 'NotGranted', required: true }] as PermissionItem[];
+  const view = render(<Workspace permissions={denied}/>);
+  await click('Separate windows');
+  await click('Cancel');
+  view.rerender(<Workspace/>);
+  expect(windowShare.independentStart).not.toHaveBeenCalled();
+  view.rerender(<Workspace permissions={denied}/>);
+  await click('Separate windows');
+  await screen.findByRole('button', { name: 'Grant permission' });
+  view.rerender(<Workspace/>);
+  await screen.findByRole('button', { name: 'Send Notes 1' });
+  expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(pc.id);
+});
+
+it('batches visible app icons by process, maps replies by identity and falls back on failure', async () => {
+  const callbacks = new Map<Element, IntersectionObserverCallback>();
+  vi.stubGlobal('IntersectionObserver', class {
+    cb: IntersectionObserverCallback;
+    constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+    observe(el: Element) { callbacks.set(el, this.cb); }
+    disconnect() {}
+  });
+  const rows = [...choices, { ...choices[0], id: 6, title: 'More Notes' }];
+  vi.mocked(windowShare.independentWindows).mockResolvedValue(rows);
+  vi.mocked(windowShare.independentWindowIcons).mockResolvedValue([
+    { id: 2, pid: 102, png_base64: 'UE5H' },
+    { id: 1, pid: 999, png_base64: 'U1RBTEU=' },
+  ]);
+  try {
+    const { container } = render(<Workspace/>);
+    await click('Separate windows');
+    await screen.findByRole('button', { name: 'Send Notes 1' });
+    const icons = [...document.querySelectorAll('.iw-icon')];
+    expect(icons.length).toBe(6);
+    expect(windowShare.independentWindowIcons).not.toHaveBeenCalled();
+    const show = (index: number) => callbacks.get(icons[index])!(
+      [{ target: icons[index], isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    await act(async () => { show(0); show(1); show(5); });
+    expect(windowShare.independentWindowIcons).toHaveBeenCalledExactlyOnceWith(rows.slice(0, 2));
+    expect(icons[0].querySelector('img')).toBeNull();
+    const image = icons[1].querySelector('img')!;
+    expect(image.getAttribute('src')).toBe('data:image/png;base64,UE5H');
+    fireEvent.error(image);
+    expect(icons[1].querySelector('svg')).toBeTruthy();
+    vi.mocked(windowShare.independentWindowIcons).mockRejectedValue(new Error());
+    await act(async () => show(2));
+    expect(icons[2].querySelector('svg')).toBeTruthy();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await click('Send Notes 3');
+    expect(windowShare.independentSend).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('uses the local shell to load only icon IDs in batches of at most eight', async () => {
+  vi.mocked(windowShare.independentWindowIcons).mockRestore();
+  const shell = vi.spyOn(transport, 'shell').mockResolvedValue([]);
+  const many = Array.from({ length: 19 }, (_, index) => ({ ...choices[0], id: index + 1, pid: index + 100 }));
+  vi.mocked(windowShare.independentWindows).mockResolvedValue(many);
+  render(<Workspace/>);
+  await click('Separate windows');
+  await waitFor(() => expect(shell).toHaveBeenCalledTimes(3));
+  expect(shell).toHaveBeenNthCalledWith(1, 'independent_window_icons', {
+    windows: many.slice(0, 8).map(({ id, pid }) => ({ id, pid })),
+  });
+  expect(shell).toHaveBeenNthCalledWith(3, 'independent_window_icons', {
+    windows: many.slice(16).map(({ id, pid }) => ({ id, pid })),
+  });
 });

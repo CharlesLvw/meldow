@@ -6,6 +6,7 @@ export interface SharedWindow {
   title: string;
   rect: WindowRect;
 }
+export type SharedWindowIcon = Pick<SharedWindow, 'id' | 'pid'> & { png_base64: string };
 export interface WindowGeometry {
   revision: number;
   rect: WindowRect;
@@ -33,6 +34,8 @@ export interface ViewerBounds {
   viewport_height: number;
   geometry_revision: number;
   media_ready: boolean;
+  /** Explicit request to resume a paused independent window. */
+  resume?: boolean;
   /** The whole picture area in CSS pixels; the source uses it to choose a display mode. */
   stage_width: number;
   stage_height: number;
