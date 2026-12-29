@@ -1,7 +1,7 @@
 //! A CPU-only presentation path for independent windows on adapters that
 //! cannot create a D3D11 video device. Media Foundation still decodes H.264.
 //! Its NV12 output can include coded padding below the last visible line.
-use crate::fit;
+use crate::{fit, nv12};
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, DIB_RGB_COLORS, HALFTONE, HDC, PatBlt, SRCCOPY, SetBrushOrgEx,
@@ -67,7 +67,12 @@ pub(super) struct Bitmap {
 }
 
 impl Bitmap {
-    pub(super) fn from_sample(sample: &IMFSample, layout: Layout, size: (u32, u32)) -> Result<Self> {
+    pub(super) fn from_sample(
+        sample: &IMFSample,
+        layout: Layout,
+        size: (u32, u32),
+        client: (u32, u32),
+    ) -> Result<Self> {
         // SAFETY: Lock yields exactly the readable sample length. No borrow of
         // these bytes escapes conversion, and every successful Lock is balanced.
         unsafe {
@@ -78,14 +83,14 @@ impl Bitmap {
             let result = if data.is_null() || length == 0 {
                 Err(anyhow::anyhow!("the H.264 decoder returned an empty surface"))
             } else {
-                Self::convert(std::slice::from_raw_parts(data, length as usize), layout, size)
+                Self::convert(std::slice::from_raw_parts(data, length as usize), layout, size, client)
             };
             buffer.Unlock().context("could not release the decoded surface")?;
             result
         }
     }
 
-    fn convert(nv12: &[u8], layout: Layout, size: (u32, u32)) -> Result<Self> {
+    fn convert(nv12: &[u8], layout: Layout, size: (u32, u32), client: (u32, u32)) -> Result<Self> {
         let (w, h) = (size.0 as usize, size.1 as usize);
         let Layout { stride, rows, .. } = layout;
         ensure!(
@@ -99,18 +104,23 @@ impl Bitmap {
                 && nv12.len() >= stride * (rows + h.div_ceil(2)),
             "truncated or inconsistent NV12 image"
         );
-        let mut pixels = vec![0u32; w * h];
-        let component = |v: i32| (v >> 8).clamp(0, 255) as u32;
         let (y, uv) = nv12.split_at(stride * rows);
+        let target = fit(size, client);
+        let dst = (target.width as usize, target.height as usize);
+        // Stronger downscales need a wider filter. Retain GDI halftoning
+        // for those, for magnification, and while a resize is in flight.
+        if dst != (w, h) && dst.0 <= w && dst.1 <= h && 2 * dst.0 >= w && 2 * dst.1 >= h {
+            return Ok(Self {
+                size: (dst.0 as u32, dst.1 as u32),
+                pixels: nv12::reduce(y, uv, stride, (w, h), dst),
+            });
+        }
+        let mut pixels = vec![0u32; w * h];
         for (row, output) in pixels.chunks_exact_mut(w).enumerate() {
             let y = &y[row * stride..][..w];
             let uv = &uv[row / 2 * stride..];
             for (i, p) in output.iter_mut().enumerate() {
-                // Video-range BT.709, top-down XRGB32 in a little-endian DIB.
-                let l = 298 * (i32::from(y[i]) - 16) + 128;
-                let u = i32::from(uv[i & !1]) - 128;
-                let v = i32::from(uv[i | 1]) - 128;
-                *p = component(l + 459 * v) << 16 | component(l - 55 * u - 136 * v) << 8 | component(l + 541 * u);
+                *p = nv12::xrgb(y[i].into(), uv[i & !1].into(), uv[i | 1].into());
             }
         }
         Ok(Self { size, pixels })
@@ -174,8 +184,8 @@ mod tests {
         data[..2].copy_from_slice(&[16, 235]);
         data[4..6].copy_from_slice(&[235, 16]);
         data[16..18].fill(128);
-        let image = Bitmap::convert(&data, layout, (2, 2)).unwrap();
+        let image = Bitmap::convert(&data, layout, (2, 2), (2, 2)).unwrap();
         assert_eq!(image.pixels, [0, 0xffffff, 0xffffff, 0]);
-        assert!(Bitmap::convert(&data[..17], layout, (2, 2)).is_err());
+        assert!(Bitmap::convert(&data[..17], layout, (2, 2), (2, 2)).is_err());
     }
 }

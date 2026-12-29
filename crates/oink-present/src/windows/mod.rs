@@ -396,7 +396,7 @@ impl<'a> Pipeline<'a> {
                 output.present(gpu, texture, *slice, picture.meta.size, size, window.refresh_hz())
             }
             (None, Pixels::Memory { sample, layout }) => {
-                window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size)?)
+                window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size, size)?)
             }
             _ => bail!("decoded picture does not match the presenter"),
         }

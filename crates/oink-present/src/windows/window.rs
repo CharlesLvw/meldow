@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, SetWindowRgn, ValidateRect,
+    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, RDW_INVALIDATE,
+    RDW_NOCHILDREN, RDW_UPDATENOW, RedrawWindow, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetQueueStatus, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, QS_INPUT, RegisterClassExW,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SIZE,
@@ -31,6 +32,7 @@ use windows::core::{PCWSTR, w};
 const CLASS_NAME: PCWSTR = w!("MeldowExtendedDisplayPicture");
 const UPDATE_CLIP: u32 = WM_APP + 2;
 const PREPARE_SOFTWARE: u32 = WM_APP + 3;
+const PAINT_SOFTWARE: u32 = WM_APP + 4;
 const UNCLIPPED: i32 = -1;
 
 /// The window procedure owns one reference through the window's user data and
@@ -38,6 +40,7 @@ const UNCLIPPED: i32 = -1;
 struct Shared {
     alive: AtomicBool,
     preparing_software: AtomicBool,
+    paint_pending: AtomicBool,
     clip: AtomicI32,
     cursor: Option<CursorWindow>,
     bitmap: Mutex<Option<Arc<Bitmap>>>,
@@ -106,6 +109,7 @@ impl PictureWindow {
         let shared = Arc::new(Shared {
             alive: AtomicBool::new(true),
             preparing_software: AtomicBool::new(false),
+            paint_pending: AtomicBool::new(false),
             bitmap: Mutex::default(),
             clip: AtomicI32::new(UNCLIPPED),
             cursor,
@@ -188,8 +192,18 @@ impl PictureWindow {
     pub(super) fn publish(&self, bitmap: Bitmap) -> Result<()> {
         let hwnd = self.hwnd().context("the picture window is gone")?;
         *super::lock(&self.shared.bitmap) = Some(Arc::new(bitmap));
-        // SAFETY: hwnd is this window's own live handle. No pointer crosses threads.
-        unsafe { InvalidateRect(Some(hwnd), None, false) }.ok()?;
+        // A busy front window can keep winning ordinary WM_PAINT selection.
+        // Queue one turn per picture, replacing its frame until that turn.
+        if !self.shared.paint_pending.swap(true, Ordering::AcqRel) {
+            // SAFETY: no pointers cross threads. The owner reads the cached frame.
+            if let Err(error) = unsafe { PostMessageW(Some(hwnd), PAINT_SOFTWARE, WPARAM(0), LPARAM(0)) } {
+                self.shared.paint_pending.store(false, Ordering::Release);
+                // SAFETY: request a normal repaint if the posted queue is full.
+                if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() {
+                    return Err(error).context("the software picture could not be queued");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -298,6 +312,25 @@ extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             } else {
                 // SAFETY: the system passes this window's own live handle.
                 let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            }
+            LRESULT(0)
+        }
+        PAINT_SOFTWARE => {
+            // Disarm before drawing, so a frame arriving during the blit
+            // can request another turn at the back of the owner's queue.
+            if shared_for_message(hwnd).is_some_and(|state| state.paint_pending.swap(false, Ordering::AcqRel)) {
+                let mut flags = RDW_INVALIDATE | RDW_NOCHILDREN;
+                // Posted messages precede hardware input. If a click, drag or
+                // key is waiting, leave this blit to ordinary WM_PAINT.
+                // SAFETY: checks the current thread's queue without dispatching.
+                if unsafe { GetQueueStatus(QS_INPUT) } >> 16 == 0 {
+                    flags |= RDW_UPDATENOW;
+                }
+                // SAFETY: the owner may enter WM_PAINT here. No locks are held.
+                if !unsafe { RedrawWindow(Some(hwnd), None, None, flags) }.as_bool() {
+                    // SAFETY: request a normal repaint on this same window.
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
             }
             LRESULT(0)
         }

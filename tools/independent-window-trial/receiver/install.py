@@ -95,10 +95,10 @@ def main():
     for expr, phase in [('Gpu::new()', 'gpu'), ('Decoder::<Meta>::new(&gpu.manager, None)', 'decoder'),
                         ('Output::new(&gpu, window.handle(), size)', 'output')]:
         pipeline = once(pipeline, expr + '?', expr + '.map_err(|e| e.context("qa-' + phase + '"))?')
-    pipeline = pipeline.replace("software::Bitmap::from_sample(sample, *layout, picture.meta.size)?",
-                                'software::Bitmap::from_sample(sample, *layout, picture.meta.size).context("qa-bitmap")?')
-    pipeline = pipeline.replace('window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size).context("qa-bitmap")?)',
-                                'window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size).context("qa-bitmap")?).context("qa-publish")')
+    pipeline = pipeline.replace("software::Bitmap::from_sample(sample, *layout, picture.meta.size, size)?",
+                                'software::Bitmap::from_sample(sample, *layout, picture.meta.size, size).context("qa-bitmap")?')
+    pipeline = pipeline.replace('window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size, size).context("qa-bitmap")?)',
+                                'window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size, size).context("qa-bitmap")?).context("qa-publish")')
     presenter.write_text(pipeline, encoding="utf-8")
     # Keep diagnostics confined to this disposable checkout. Only numeric
     # totals leave the paint callback; the screen probe verifies each colour.
@@ -123,8 +123,8 @@ def main():
     paint = software.read_text(encoding="utf-8")
     paint = paint.replace('sample.ConvertToContiguousBuffer()?', 'sample.ConvertToContiguousBuffer().context("qa-nv12-buffer")?')
     paint = paint.replace('buffer.Lock(&mut data, None, Some(&mut length))?', 'buffer.Lock(&mut data, None, Some(&mut length)).context("qa-nv12-lock")?')
-    paint = once(paint, 'Ok(Self { size, pixels })',
-                 'crate::trial_stripe(&pixels,w,h,false); Ok(Self { size, pixels })')
+    planes = 'let (y, uv) = nv12.split_at(stride * rows);'
+    paint = once(paint, planes, planes + ' crate::trial_nv12(y,uv,stride,w,h);')
     paint = once(paint, '            StretchDIBits(', '            let rows_painted = StretchDIBits(')
     end = '                SRCCOPY,\n            );'
     paint = once(paint, end, end + """
@@ -142,7 +142,7 @@ def main():
             if rows_painted == 0 || rows_painted == -1 {
                 crate::TRIAL_EMPTY_BLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
-                crate::trial_stripe(&self.pixels, w as usize, h as usize, true);
+                crate::trial_painted(&self.pixels, w as usize, h as usize);
             }""")
     software.write_text(paint, encoding="utf-8")
     for name, text in [

@@ -11,6 +11,8 @@ mod annex_b;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(any(windows, test))]
+mod nv12;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
