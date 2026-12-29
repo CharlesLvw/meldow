@@ -365,12 +365,16 @@ static AXError ax_set_size(AXUIElementRef window, CGSize size) {
 }
 
 // Applications clamp a new size to the screen that currently holds the window,
-// so move first, resize on the destination, then settle the final origin.
+// so move first, resize on the destination, then settle the final origin. A
+// question of an application refuses every size, even the one it has.
 static BOOL ax_set_frame(AXUIElementRef window, CGRect frame) {
     AXError a = ax_set_point(window, frame.origin);
     AXError b = ax_set_size(window, frame.size);
     AXError c = ax_set_point(window, frame.origin);
-    return a == kAXErrorSuccess && c == kAXErrorSuccess && (b == kAXErrorSuccess || b == kAXErrorAttributeUnsupported);
+    CGRect now;
+    BOOL sized = b == kAXErrorSuccess || b == kAXErrorAttributeUnsupported
+        || (ax_rect(window, &now) && CGSizeEqualToSize(now.size, frame.size));
+    return a == kAXErrorSuccess && c == kAXErrorSuccess && sized;
 }
 
 // Brings the window's application to the front and raises the window, which
