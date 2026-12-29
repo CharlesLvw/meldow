@@ -179,6 +179,21 @@ impl App {
             probe_at: Instant::now(),
         }
     }
+
+    /// The person lets go of the window where the pointer is now. A viewer that has no window
+    /// yet opens it there. False when it did not hang on the pointer.
+    fn let_go(&mut self, pointer: impl FnOnce() -> Option<oink_foundation::Point>) -> bool {
+        let view = &mut self.session.view;
+        let Some(share) = view.held.take() else {
+            return false;
+        };
+        view.released = pointer().map(|at| WindowRelease {
+            x: at.x,
+            y: at.y,
+            share,
+        });
+        true
+    }
 }
 
 #[derive(Default)]
@@ -704,9 +719,9 @@ impl Owner {
                 if let Err(error) = crate::backend::foreground::allow_interface() {
                     tracing::info!(%error, "the interface may not come to the front");
                 }
-                let view = &mut self.apps.windows[index].session.view;
-                view.held = None;
-                let view = view.clone();
+                let app = &mut self.apps.windows[index];
+                app.let_go(|| self.node.input_backend().cursor_position().ok());
+                let view = app.session.view.clone();
                 self.publish_app(&view);
             }
             Action::AppIcon { png, .. } if !sending => {
@@ -829,6 +844,24 @@ mod tests {
         desk.windows.drain(..WINDOW_SLOTS);
         assert!(desk.index(&fifth.id).is_some());
         assert!(desk.index(&slot(0).id).is_none());
+    }
+    #[test]
+    fn the_place_of_the_release_is_there_exactly_when_the_window_left_the_hand() {
+        let mut app = App::new(slot(0));
+        let pointer = || Some(oink_foundation::Point::new(-640., 52.5));
+        assert!(!app.let_go(pointer));
+        assert_eq!(app.session.view.released, None);
+        app.session.view.held = Some(0.25);
+        assert!(app.let_go(pointer));
+        let place = WindowRelease {
+            x: -640.,
+            y: 52.5,
+            share: 0.25,
+        };
+        assert_eq!((app.session.view.held, app.session.view.released), (None, Some(place)));
+        // A second release finds nothing in the hand and keeps the place.
+        assert!(!app.let_go(|| None));
+        assert_eq!(app.session.view.released, Some(place));
     }
     #[test]
     fn late_blur_and_close_do_not_retire_the_front_window() {
