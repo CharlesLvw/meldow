@@ -104,7 +104,9 @@ def main():
     # totals leave the paint callback; the screen probe verifies each colour.
     present_lib = presenter.parent.parent / "lib.rs"
     with present_lib.open("a", encoding="utf-8") as lib_file:
-        lib_file.write("\n" + (HERE / "stripe.rs").read_text(encoding="utf-8"))
+        lib_file.write("\n#[cfg(windows)] mod trial_pixels { use crate::nv12;\n")
+        lib_file.write((HERE / "stripe.rs").read_text(encoding="utf-8"))
+        lib_file.write("\n}\n#[cfg(windows)] pub use trial_pixels::{TRIAL_PAINT,TRIAL_STRIPES,trial_nv12,trial_painted};\n")
         for key in ("TRIAL_BLITS", "TRIAL_EMPTY_BLITS", "TRIAL_LIT", "TRIAL_DC_LIT"):
             lib_file.write(f"\n#[cfg(windows)] pub static {key}: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n")
     decoder = presenter.parent / "decoder.rs"

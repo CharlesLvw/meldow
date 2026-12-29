@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -29,6 +30,15 @@ namespace MeldowWindowTrial {
         public int focus_changes;
         public int picture_clicks;
         public int title_drags;
+        public int frozen_checks;
+        public int retained_detail_checks;
+        public int frozen_focus_changes;
+        public int same_size_restores;
+        public int white_samples;
+        public bool covered_and_exposed;
+        public bool pause_verified;
+        public bool resume_clicked;
+        public bool fresh_decode;
         public int peer_position_checks;
         public int closed;
         public int survivors;
@@ -70,6 +80,7 @@ namespace MeldowWindowTrial {
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out Rect rect);
+        [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Rect rect);
         [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point point);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr order,int x,int y,int w,int h,uint flags);
@@ -250,8 +261,8 @@ namespace MeldowWindowTrial {
             }finally{ ReleaseDC(window,dc); }
             return count;
         }
-        static bool ReadCenter(Point center,int slot,out int count,out int black){
-            count=black=0;
+        static bool ReadCenter(Point center,int slot,out int count,out int black,out int white){
+            count=black=white=0;
             IntPtr zero=IntPtr.Zero;
             IntPtr screen=GetDC(zero);
             if(screen==zero)return false;
@@ -270,6 +281,7 @@ namespace MeldowWindowTrial {
                     int r=(int)(c&255),g=(int)((c>>8)&255),b=(int)((c>>16)&255);
                     if(Expected(slot,r,g,b))count++;
                     if(r<36&&g<36&&b<36)black++;
+                    if(r>235&&g>235&&b>235)white++;
                 }
                 return true;
             }finally{
@@ -291,8 +303,8 @@ namespace MeldowWindowTrial {
             InvalidateRect(picture,IntPtr.Zero,false);
             Thread.Sleep(500);
             DwmFlush();
-            int n,dark;
-            report.content_after_hiding_webview=ReadCenter(center,slot,out n,out dark)&&n>=21;
+            int n,dark,white;
+            report.content_after_hiding_webview=ReadCenter(center,slot,out n,out dark,out white)&&n>=21;
             // SS_WHITERECT on a temporary non-activating test window.
             IntPtr reference=CreateWindowEx(0x8000088,"STATIC","",unchecked((int)0x90000006),center.X-48,center.Y-48,96,96,
                 IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
@@ -306,7 +318,7 @@ namespace MeldowWindowTrial {
                 }finally{DestroyWindow(reference);}
             }
         }
-        Point VerifyPicture(int i,int wait) {
+        Point VerifyPicture(int i,int wait,bool frozen=false) {
             IntPtr h=Viewer(i);
             int consecutive=0;
             Point center=new Point(0,0);
@@ -317,8 +329,9 @@ namespace MeldowWindowTrial {
                 center=new Point(r.L+r.W/2,r.T+r.H/2);
                 if(r.W<160||r.H<120||!Hit(h,center)){consecutive=0;return false;}
                 DwmFlush();
-                int n,dark;
-                if(!ReadCenter(center,i,out n,out dark)){report.failed_reads++;consecutive=0;return false;}
+                int n,dark,white;
+                if(!ReadCenter(center,i,out n,out dark,out white)){report.failed_reads++;consecutive=0;return false;}
+                if(white>=21)report.white_samples++;
                 if(n<21){
                     if(dark>=21)report.dark_samples++;else report.mismatches++;
                     if(Matches(picture,new Point(r.W/2,r.H/2),i)>=21)report.child_matches++;
@@ -338,7 +351,8 @@ namespace MeldowWindowTrial {
                 }
                 return ++consecutive>=2;
             },wait,"no_stable_matching_video");
-            report.picture_checks++;
+            if(frozen)report.frozen_checks++;
+            else report.picture_checks++;
             return center;
         }
         static bool SendButton(bool down) {
@@ -363,14 +377,24 @@ namespace MeldowWindowTrial {
             Require(SendButton(false),"release_failed");
             holding=false;
         }
-        void Activate(int slot) {
-            report.stage="focus";report.slot=slot+1;
+        void Focus(int slot,bool frozen) {
+            report.slot=slot+1;
             BringToTop(slot);
             IntPtr h=Viewer(slot);IntPtr was=GetForegroundWindow();
-            Down(slot,Control(slot,Caption),Caption);
-            Up();
+            if(!frozen||was!=h){
+                Down(slot,Control(slot,Caption),Caption);
+                Up();
+            }
             Wait(delegate(){return GetForegroundWindow()==h;},1900,"focus_failed");
-            if(was!=h)report.focus_changes++;
+            if(was!=h){
+                if(frozen)report.frozen_focus_changes++;
+                else report.focus_changes++;
+            }
+        }
+        void Activate(int slot) {
+            report.stage="focus";
+            Focus(slot,false);
+            IntPtr h=Viewer(slot);
             report.stage="video";
             Point center=VerifyPicture(slot,18000);
             report.stage="click";
@@ -410,6 +434,145 @@ namespace MeldowWindowTrial {
             report.stage="after_drag";
             VerifyPicture(slot,3600);
         }
+        // Compare the moving rows of the first synthetic card as well as
+        // its fixed identifier. Sample only an unobscured part of its own
+        // native view, in memory. No pixels or hashes are ever saved.
+        byte[] frozenDetail;
+        void CheckFrozenDetail(){
+            IntPtr hostWindow=Viewer(0);
+            Rect r=Bounds(Picture(hostWindow));
+            int width=Math.Min(168,r.W/3),height=Math.Min(96,r.H/3);
+            int left=r.L+r.W/5-width/2,top=r.T+r.H/3-height/2;
+            Require(width>=48&&height>=32,"small_detail");
+            Require(Hit(hostWindow,new Point(left,top))&&Hit(hostWindow,new Point(left+width-1,top+height-1)),
+                "detail_not_exposed");
+            DwmFlush();
+            IntPtr zero=IntPtr.Zero,screen=GetDC(zero),dc=zero,bitmap=zero,old=zero;
+            try{
+                Require(screen!=zero,"detail_screen");
+                dc=CreateCompatibleDC(screen);
+                bitmap=CreateCompatibleBitmap(screen,width,height);
+                Require(dc!=zero&&bitmap!=zero,"detail_bitmap");
+                old=SelectObject(dc,bitmap);
+                Require(old!=zero&&old!=new IntPtr(-1),"detail_select");
+                Require(BitBlt(dc,0,0,width,height,screen,left,top,0x40CC0020),"detail_read");
+                byte[] values=new byte[((width+2)/3)*((height+2)/3)];
+                int low=255,high=0,count=0;
+                for(int y=0;y<height;y+=3)for(int x=0;x<width;x+=3){
+                    uint c=GetPixel(dc,x,y);
+                    Require(c!=0xffffffff,"detail_pixel");
+                    int green=(int)((c>>8)&255);
+                    low=Math.Min(low,green);high=Math.Max(high,green);
+                    values[count++]=(byte)green;
+                }
+                Require(high-low>60,"no_detail");
+                if(frozenDetail==null){frozenDetail=values;return;}
+                Require(frozenDetail.Length==values.Length,"detail_size_changed");
+                int matching=0;
+                for(int i=0;i<count;i++)if(Math.Abs(frozenDetail[i]-values[i])<=4)matching++;
+                Require(matching*100>=98*count,"different_frozen_frame");
+                report.retained_detail_checks++;
+            }finally{
+                if(old!=zero&&old!=new IntPtr(-1))SelectObject(dc,old);
+                if(bitmap!=zero)DeleteObject(bitmap);
+                if(dc!=zero)DeleteDC(dc);
+                if(screen!=zero)ReleaseDC(zero,screen);
+            }
+        }
+
+        string Marker(string name){
+            return Path.Combine(Environment.GetEnvironmentVariable("MELDOW_TRIAL_OUT"),name);
+        }
+        void AwaitMarker(string name,int ms) {
+            Wait(delegate(){return File.Exists(Marker(name));},ms,"missing_"+name);
+        }
+
+        // The first source has stopped sending. Exercise the native window
+        // without resizing or requesting a replacement frame from the fixture.
+        void RestoreFrozen(bool minimize,int round) {
+            report.stage=minimize?"frozen_minimize":"frozen_hide";
+            IntPtr h=Viewer(0);
+            Rect before=Bounds(h);
+            Require(ShowWindowAsync(h,minimize?6:0),"hide_failed");
+            Wait(delegate(){
+                Require(Mark(h)==0,"hidden_viewer_lost");
+                return minimize?IsIconic(h):!IsWindowVisible(h);
+            },4500,"not_hidden");
+            AwaitMarker("hidden."+round,8000);
+            Require(Mark(h)==0,"hidden_viewer_changed");
+            Require(ShowWindowAsync(h,minimize?9:4),"restore_failed");
+            Wait(delegate(){return IsWindowVisible(h)&&!IsIconic(h);},4500,"not_restored");
+            AwaitMarker("restored."+round,8000);
+            Focus(0,true);
+            Rect after=Bounds(h);
+            Require(before.W==after.W&&before.H==after.H,"size_changed_on_restore");
+            VerifyPicture(0,5000,true);
+            CheckFrozenDetail();
+            report.same_size_restores++;
+        }
+
+        Point ResumePoint(IntPtr h) {
+            string[] parts=File.ReadAllText(Marker("resume.point")).Split(' ');
+            int x=0,y=0;
+            Require(parts.Length==2&&Int32.TryParse(parts[0],out x)&&Int32.TryParse(parts[1],out y)
+                &&x>=4000&&x<=6000&&y>=3000&&y<=7000,"invalid_resume_location");
+            Rect client;
+            Require(GetClientRect(h,out client)&&client.W>=160&&client.H>=120,"invalid_resume_size");
+            Point p=new Point(x*client.W/10000,y*client.H/10000);
+            Require(ClientToScreen(h,ref p)&&Hit(h,p),"resume_not_visible");
+            return p;
+        }
+
+        void FrozenWindow() {
+            report.stage="freeze_source";
+            Focus(0,true);
+            File.WriteAllText(Marker("freeze.request"),"hold");
+            AwaitMarker("video.frozen",16000);
+            Point center=VerifyPicture(0,5000,true);
+            CheckFrozenDetail();
+            IntPtr first=Viewer(0);
+            IntPtr sibling=Viewer(1);
+            Rect r=Bounds(first);
+            report.stage="cover_frozen";
+            Require(SetWindowPos(sibling,IntPtr.Zero,r.L,r.T,0,0,NoSize|NoActivate|AsyncPos),"cover_move_failed");
+            Focus(1,true);
+            Wait(delegate(){return Hit(sibling,center);},4000,"frozen_not_covered");
+            VerifyPicture(1,5000,true);
+            report.stage="expose_frozen";
+            Focus(0,true);
+            VerifyPicture(0,5000,true);
+            CheckFrozenDetail();
+            report.covered_and_exposed=true;
+            RestoreFrozen(false,1);
+            RestoreFrozen(true,2);
+
+            // Begin a real, uninterrupted minute away from the held picture.
+            report.stage="wait_for_idle";
+            Focus(1,true);
+            long away=clock.ElapsedMilliseconds;
+            AwaitMarker("video.paused",85000);
+            Require(clock.ElapsedMilliseconds-away>=58000,"paused_too_soon");
+            VerifyPicture(1,5000,true);
+            report.stage="inspect_paused";
+            Focus(0,true);
+            AwaitMarker("resume.point",14000);
+            Require(Picture(first)==IntPtr.Zero,"focus_bypassed_pause");
+            Point button=ResumePoint(first);
+            DwmFlush();
+            int n,dark,white;
+            Require(ReadCenter(button,0,out n,out dark,out white)&&white<21&&dark<25,"blank_pause_control");
+            report.pause_verified=true;
+            report.stage="resume_click";
+            File.WriteAllText(Marker("resume.click"),"click");
+            Down(0,button,0);Up();
+            report.resume_clicked=true;
+            AwaitMarker("video.resumed",16000);
+            VerifyPicture(0,6000,true);
+            report.fresh_decode=true;
+            Require(report.frozen_focus_changes>=3,"static_focus_failed");
+            Require(report.retained_detail_checks==3,"missing_last_frame_checks");
+        }
+
         void CloseOne(int slot){
             report.stage="close";report.slot=slot+1;
             IntPtr h=Viewer(slot);
@@ -435,6 +598,7 @@ namespace MeldowWindowTrial {
                 Place();
                 for(int i=0;i<4;i++){Activate(i);Drag(i);}
                 Require(report.focus_changes>=3,"focus_did_not_move");
+                FrozenWindow();
                 foreach(int i in new int[]{0,2,1,3})CloseOne(i);
                 report.slot=0;report.stage="complete";report.status="passed";report.reason="ok";
             }catch(CheckFailure){}catch(Exception){report.reason="probe_exception";}
@@ -447,6 +611,10 @@ namespace MeldowWindowTrial {
             return report;
         }
         public static Result Verify(int pid,int seconds) {
+            if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"
+               ||Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"
+               ||String.IsNullOrEmpty(Environment.GetEnvironmentVariable("MELDOW_TRIAL_OUT")))
+                throw new InvalidOperationException("Requires an isolated hosted desktop.");
             using(Process process=Process.GetProcessById(pid)){
                 return new Probe(process,seconds).Run();
             }

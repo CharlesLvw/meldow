@@ -18,6 +18,10 @@ try {
     Add-Type -Path (Join-Path $PSScriptRoot 'ViewerProbe.cs')
     if (![MeldowWindowTrial.Probe]::SelfTest()) { throw 'Layout or colour check failed.' }
     if ($SelfTest) { Write-Output 'OK'; return }
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+        !$env:MELDOW_TRIAL_OUT -or (Split-Path $ReadyFile -Parent) -ne $env:MELDOW_TRIAL_OUT) {
+        throw 'Only a GitHub-hosted desktop with an active trial may run this probe.'
+    }
     $stage = 'ready_signal'
     $viewer = Get-Process -Id $ViewerProcessId -ErrorAction Stop
     if ($viewer.ProcessName -ne 'meldow') { throw 'Unexpected process.' }
@@ -35,4 +39,4 @@ try {
 }
 $record | ConvertTo-Json -Depth 2 | Out-File -FilePath $OutFile -Encoding ascii -NoClobber
 if ($record.status -ne 'passed') { throw "Window check failed: $($record.stage) / $($record.reason)" }
-Write-Output 'Four native viewers passed colour, click, drag, focus and close checks.'
+Write-Output 'Four native viewers passed colour, click, drag, focus, frozen-frame, resume and close checks.'

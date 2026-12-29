@@ -48,7 +48,13 @@ static FAILED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) fn route(label: &str, software: bool) {
     let Some(index) = slot_from_label(label) else { return };
-    DIAG.lock().unwrap().presenters[index] = Some(if software { "mf_software_gdi" } else { "mf_d3d11" });
+    DIAG.lock().unwrap().presenters[index] = Some(if cfg!(target_os = "macos") {
+        "mac_native"
+    } else if software {
+        "mf_software_gdi"
+    } else {
+        "mf_d3d11"
+    });
 }
 
 pub(crate) fn mark(step: &'static str) {
@@ -191,7 +197,123 @@ struct Report {
     keyframe_requests: [u64; 4],
     rates: [Rate; 4],
     transport_failures: u32,
+    retention: Retention,
     stage: &'static str,
+}
+
+/// The external probe requests this phase only after the existing load
+/// measurements and drag checks. No picture data or app identifiers cross
+/// the local barrier. Keep the other three tracks live during the wait.
+#[derive(Default, serde::Serialize)]
+struct Retention {
+    #[serde(skip)]
+    hold: Option<Instant>,
+    #[serde(skip)]
+    previous_sent: Option<u64>,
+    #[serde(skip)]
+    decoded_before_resume: Option<u64>,
+    #[serde(skip)]
+    hidden: bool,
+    held_sent: Option<u64>,
+    held_extra_frames: u64,
+    hidden_count: u8,
+    restored_count: u8,
+    paused_after_ms: u64,
+    resumed: bool,
+    decoded_after_resume: u64,
+}
+
+impl Retention {
+    fn sample(&mut self, app: &AppHandle, out: &std::path::Path, sent: u64) -> Result<()> {
+        if let Some(before) = self.decoded_before_resume {
+            self.decoded_after_resume = RATES.lock().unwrap()[0].decoded.saturating_sub(before);
+            if self.decoded_after_resume > 1 && !self.resumed {
+                self.resumed = true;
+                fs::write(out.join("video.resumed"), b"decoded")?;
+            }
+        } else if self.hold.is_some() {
+            if self.held_sent.is_none() && self.previous_sent == Some(sent) && sent > 0 {
+                self.held_sent = Some(sent);
+                fs::write(out.join("video.frozen"), b"stable")?;
+            }
+            self.previous_sent = Some(sent);
+            if self.paused_after_ms != 0 && !out.join("resume.point").exists() {
+                inspect_resume(app, out)?;
+            }
+        } else if highreso::current().is_none() && out.join("freeze.request").exists() {
+            self.hold = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Return true only on a visible session after the actual button click.
+    fn surface(&mut self, out: &std::path::Path, surface: &WindowSurface, sent: u64) -> Result<bool> {
+        let (Some(started), Some(baseline)) = (self.hold, self.held_sent) else {
+            return Ok(false);
+        };
+        self.held_extra_frames = sent.saturating_sub(baseline);
+        ensure!(sent == baseline, "frozen source sent another frame");
+        let hidden = !surface.visible;
+        if self.hidden == hidden {
+            return Ok(false);
+        }
+        self.hidden = hidden;
+        if self.hidden {
+            if self.restored_count == 2 {
+                self.paused_after_ms = started.elapsed().as_millis() as u64;
+                ensure!(
+                    self.paused_after_ms >= 60_000 && !surface.media_ready,
+                    "premature pause"
+                );
+                fs::write(out.join("video.paused"), b"paused")?;
+            } else {
+                self.hidden_count += 1;
+                fs::write(out.join(format!("hidden.{}", self.hidden_count)), b"hidden")?;
+            }
+        } else if self.paused_after_ms != 0 {
+            ensure!(out.join("resume.click").exists(), "focus bypassed resume");
+            self.hold = None;
+            self.decoded_before_resume = Some(RATES.lock().unwrap()[0].decoded);
+            return Ok(true);
+        } else {
+            self.restored_count += 1;
+            fs::write(out.join(format!("restored.{}", self.restored_count)), b"visible")?;
+        }
+        Ok(false)
+    }
+}
+
+// Observe the actual control in the instrumented viewer. Only a bounded
+// client-relative point goes to Win32. The page cannot operate the mouse.
+fn inspect_resume(app: &AppHandle, out: &std::path::Path) -> Result<()> {
+    let viewer = app
+        .get_webview_window("viewer-1")
+        .ok_or_else(|| anyhow::anyhow!("viewer gone"))?;
+    let directory = out.to_owned();
+    viewer.eval_with_callback(
+        r#"(() => {
+          const panel = document.querySelector('.window-viewer__status');
+          const button = panel?.querySelector('button');
+          if (!button || button.disabled || button.innerText.trim() !== 'Resume window'
+             || panel.querySelector('p')?.innerText.trim() !== 'Window paused') return null;
+          const r = button.getBoundingClientRect();
+          const x = r.x + r.width / 2, y = r.y + r.height / 2;
+          if (r.width < 40 || r.height < 12 || !button.contains(document.elementFromPoint(x, y))) return null;
+          return [Math.round(x * 10000 / innerWidth), Math.round(y * 10000 / innerHeight)];
+        })()"#,
+        move |raw| {
+            if let Ok([x, y]) = serde_json::from_str::<[u32; 2]>(&raw)
+                && (4000..=6000).contains(&x)
+                && (3000..=7000).contains(&y)
+            {
+                let tmp = directory.join("resume.tmp");
+                if fs::write(&tmp, format!("{x} {y}")).is_ok() {
+                    let _ = fs::rename(tmp, directory.join("resume.point"));
+                }
+            }
+        },
+    )?;
+    Ok(())
 }
 
 enum Control {
@@ -296,7 +418,7 @@ pub(crate) fn start(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut report = Report::default();
-        let result = tokio::time::timeout(Duration::from_secs(450), serve(&app, &out, tx, rx, &mut report)).await;
+        let result = tokio::time::timeout(Duration::from_secs(640), serve(&app, &out, tx, rx, &mut report)).await;
         let ok = matches!(result, Ok(Ok(())));
         if !ok {
             failure(report.stage, "");
@@ -366,9 +488,15 @@ async fn serve(
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut index = [0_usize; 4];
     let mut alternate = false;
+    let mut hold_tick = 0u8;
     loop {
         tokio::select! {
-            _ = sample.tick() => snapshot(out, report),
+            _ = sample.tick() => {
+                if ready {
+                    report.retention.sample(app,out,report.sent[0])?;
+                }
+                snapshot(out, report);
+            },
             _ = FAILED.notified() => anyhow::bail!("trial stage failed"),
             _ = tokio::time::sleep_until(startup_deadline), if !ready => {
                 failure("startup_timeout", "");
@@ -397,6 +525,12 @@ async fn serve(
                 Some(Control::Surface(surface)) => {
                     if let Some(i)=independent_slot(&surface.session_id) {
                         report.ready[i] |= surface.media_ready && surface.visible;
+                        if i == 0 && report.retention.hold.is_some() {
+                            sender.set_visible(i, surface.visible);
+                            if report.retention.surface(out, &surface, report.sent[i])? {
+                                index[i] = 0;
+                            }
+                        }
                         if surface.focused && surface.media_ready {
                             sender.focus(i);
                             report.focused[i]=true;
@@ -432,6 +566,7 @@ async fn serve(
             _ = tick.tick(), if report.answered => {
                 alternate = !alternate;
                 let phase = highreso::current();
+                hold_tick = (hold_tick + 1) % 6;
                 for i in 0..4 {
                     if report.stopped[i] {continue;}
                     if let Some(stats)=sender.counters(i) {
@@ -445,6 +580,8 @@ async fn serve(
                     // Read consecutive H.264 pictures at half cadence. Dropping
                     // arbitrary delta frames would invalidate the reference chain.
                     let duration = match phase {
+                        _ if report.retention.hold.is_some() && (i == 0 || hold_tick != 0) => continue,
+                        _ if report.retention.hold.is_some() => FRAME * 6,
                         Some("idle" | "rest") => continue,
                         Some("one") if i != 0 => continue,
                         Some("balanced") if i != 0 && alternate => continue,
@@ -539,7 +676,10 @@ pub(crate) mod highreso {
         let Some(slot) = super::slot_from_label(label) else {
             return;
         };
+        #[cfg(windows)]
         let count = oink_present::TRIAL_PAINT[slot].load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(windows))]
+        let count = 0u64;
         let paint_calls = count.saturating_sub(PAINT_BASE[slot].swap(count, std::sync::atomic::Ordering::Relaxed));
         let Some(epoch) = EPOCH.get() else { return };
         let end = end.saturating_duration_since(*epoch).as_secs_f64();

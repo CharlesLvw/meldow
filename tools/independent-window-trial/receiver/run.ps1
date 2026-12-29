@@ -5,6 +5,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Output
 )
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Only a GitHub-hosted desktop may run the input probe.'
+}
 $exe = (Resolve-Path -LiteralPath $Binary).Path
 if ((Split-Path $exe -Leaf) -ne 'meldow.exe') { throw 'Expected the instrumented viewer executable.' }
 if (Test-Path -LiteralPath $Output) { throw 'A new results directory is required.' }
@@ -42,7 +45,7 @@ try {
         [ordered]@{sampler_offset_s=$offset;idle_s=6;one_s=60;four_s=60;balanced_s=60;rest_s=6} |
             ConvertTo-Json | Out-File -Encoding ascii -NoClobber -FilePath (Join-Path $out 'timing.json')
     }
-    & powershell.exe -NoProfile -File $probe -ViewerProcessId $ui.Id -TimeoutSeconds 120 -ReadyFile $ready -OutFile $result
+    & powershell.exe -NoProfile -File $probe -ViewerProcessId $ui.Id -TimeoutSeconds 240 -ReadyFile $ready -OutFile $result
     if ($LASTEXITCODE -ne 0) {
         if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result }
         throw 'Viewer acceptance failed.'
@@ -57,7 +60,11 @@ try {
             throw "No native presentation or incomplete retirement for slot $index."
         }
     }
-    Write-Output 'Four independent tracks used a single connection and presented video through native viewers.'
+    $hold = $state.retention
+    if (!$hold.held_sent -or $hold.held_extra_frames -ne 0 -or $hold.hidden_count -ne 2 -or
+        $hold.restored_count -ne 2 -or $hold.paused_after_ms -lt 60000 -or
+        !$hold.resumed -or $hold.decoded_after_resume -lt 2) { throw 'Retained picture or resumed delivery failed.' }
+    Write-Output 'All tracks played, a frozen picture survived focus and restoration, and a real click resumed video.'
 } finally {
     if ($ui -and !$ui.HasExited) {
         if (!$ui.WaitForExit(3000)) {
