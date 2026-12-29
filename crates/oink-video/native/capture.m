@@ -54,12 +54,15 @@ static NSString *bounded_string(NSString *value, NSUInteger maximumBytes) {
     }
     return result;
 }
+static BOOL shareable_owner(pid_t pid, NSString *bundleID) {
+    return pid > 0 && pid != getpid()
+        && ![bundleID isEqualToString:@"app.meldow.test"]
+        && ![bundleID hasPrefix:@"app.meldow.test."];
+}
 static BOOL shareable(SCWindow *window) {
     SCRunningApplication *app = window.owningApplication;
     return window.windowID != 0 && window.windowLayer == 0 && valid_rect(window.frame)
-        && app.processID > 0 && app.processID != getpid()
-        && ![app.bundleIdentifier isEqualToString:@"app.meldow.test"]
-        && ![app.bundleIdentifier hasPrefix:@"app.meldow.test."];
+        && shareable_owner(app.processID, app.bundleIdentifier);
 }
 
 @interface OinkContentResult : NSObject
@@ -364,6 +367,132 @@ static BOOL rect_inside(CGRect inner, CGRect outer) {
     return CGRectContainsRect(CGRectInset(outer, -1, -1), inner);
 }
 
+// Query the pointer only during a left-button drag. Quartz event and window
+// coordinates both use global points, including displays above or left of main.
+bool oink_window_left_drag_point(double *x, double *y) {
+    if (!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) return false;
+    CGEventRef event = CGEventCreate(NULL);
+    if (!event) return false;
+    CGPoint point = CGEventGetLocation(event);
+    CFRelease(event);
+    *x = point.x;
+    *y = point.y;
+    return isfinite(*x) && isfinite(*y);
+}
+
+// WindowServer snapshots are cheap enough to poll during a drag. Do not
+// enumerate every application's AX windows or restart a shareable-content
+// enumeration on the input path. Capture rechecks both IDs with ScreenCaptureKit.
+static char *window_json(NSDictionary *record) {
+    pid_t pid = [record[(id)kCGWindowOwnerPID] intValue];
+    CGWindowID wid = [record[(id)kCGWindowNumber] unsignedIntValue];
+    CGRect frame;
+    if (!wid || pid <= 0 || [record[(id)kCGWindowLayer] intValue] != 0 || !record_rect(record, &frame)) return NULL;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app || !shareable_owner(pid, app.bundleIdentifier)) return NULL;
+    return json_string(@{ @"id": @(wid), @"pid": @(pid),
+        @"app_name": bounded_string(record[(id)kCGWindowOwnerName], 1024),
+        @"title": bounded_string(record[(id)kCGWindowName], 4096),
+        @"rect": rect_object(frame) }, NULL);
+}
+
+char *oink_window_info(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        NSDictionary *record = window_record(windowID);
+        if ([record[(id)kCGWindowOwnerPID] intValue] != expectedPID) return NULL;
+        return window_json(record);
+    }
+}
+
+char *oink_window_at_point(double x, double y) {
+    @autoreleasepool {
+        if (!isfinite(x) || !isfinite(y)) return NULL;
+        CGPoint point = CGPointMake(x, y);
+        NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *record in list) {
+            CGRect frame;
+            if (!record_rect(record, &frame) || !CGRectContainsPoint(frame, point)) continue;
+            NSNumber *alpha = record[(id)kCGWindowAlpha];
+            if (alpha && alpha.doubleValue <= 0) continue;
+            // Never select a lower window underneath a menu or the viewer.
+            return window_json(record);
+        }
+        return NULL;
+    }
+}
+
+bool oink_window_focus(uint32_t windowID, int32_t expectedPID, bool activate) {
+    @autoreleasepool {
+        AXUIElementRef app = NULL, window = NULL;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return false;
+        BOOL ok = !ax_bool(window, kAXMinimizedAttribute)
+            && (activate ? ax_activate(app, window) : ax_is_focused(app, window));
+        CFRelease(window); CFRelease(app);
+        return ok;
+    }
+}
+
+// Use the display containing most of the window, even when a drag overlaps
+// displays with different backing scales.
+static CGDirectDisplayID window_display(CGRect frame) {
+    CGDirectDisplayID ids[32];
+    uint32_t n = 0;
+    if (CGGetDisplaysWithRect(frame, 32, ids, &n) != kCGErrorSuccess) return 0;
+    CGDirectDisplayID best = 0;
+    CGFloat area = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CGRect shared = CGRectIntersection(frame, CGDisplayBounds(ids[i]));
+        CGFloat overlap = shared.size.width * shared.size.height;
+        if (overlap > area) { best = ids[i]; area = overlap; }
+    }
+    return best;
+}
+
+double oink_window_scale(double x, double y, double width, double height) {
+    CGRect frame = CGRectMake(x, y, width, height);
+    if (!valid_rect(frame)) return 0;
+    CGDirectDisplayID display = window_display(frame);
+    if (!display) return 0;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode) return 0;
+    size_t points = CGDisplayModeGetWidth(mode);
+    double scale = points ? (double)CGDisplayModeGetPixelWidth(mode) / points : 0;
+    CGDisplayModeRelease(mode);
+    return scale;
+}
+
+bool oink_window_resize(uint32_t windowID, int32_t expectedPID, double width, double height) {
+    @autoreleasepool {
+        if (!valid_rect(CGRectMake(0, 0, width, height))) return false;
+        AXUIElementRef app = NULL, window = NULL;
+        CGRect before;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, &before, NULL)) return false;
+        BOOL ok = NO;
+        CGDirectDisplayID display = window_display(before);
+        if (display && !ax_bool(window, CFSTR("AXFullScreen")) && !ax_bool(window, kAXMinimizedAttribute)) {
+            CGRect bounds = CGDisplayBounds(display);
+            // Leave room for the menu bar. The owner reads back the accepted
+            // frame: e.g. a terminal may snap the size to a character cell.
+            bounds.origin.y += 32;
+            bounds.size.height -= 32;
+            CGRect target = before;
+            target.size = CGSizeMake(fmin(bounds.size.width, width), fmin(bounds.size.height, height));
+            target.origin.x = fmax(bounds.origin.x, fmin(before.origin.x, CGRectGetMaxX(bounds) - target.size.width));
+            target.origin.y = fmax(bounds.origin.y, fmin(before.origin.y, CGRectGetMaxY(bounds) - target.size.height));
+            if (valid_rect(target)) {
+                ok = ax_set_size(window, target.size) == kAXErrorSuccess;
+                if (ok && !CGPointEqualToPoint(target.origin, before.origin)) {
+                    ok = ax_set_point(window, target.origin) == kAXErrorSuccess;
+                    if (!ok) ax_set_frame(window, before);
+                }
+            }
+        }
+        CFRelease(window); CFRelease(app);
+        return ok;
+    }
+}
+
 // Moves one window onto the display rectangle (global points), keeps its size
 // unless it does not fit, activates it there and returns its previous frame.
 char *oink_window_move_to_display(uint32_t windowID, int32_t expectedPID, double x, double y,
@@ -391,14 +520,20 @@ char *oink_window_move_to_display(uint32_t windowID, int32_t expectedPID, double
             CGRect target = CGRectMake(display.origin.x + floor((display.size.width - size.width) / 2.0),
                                        display.origin.y + top + floor((display.size.height - top - size.height) / 2.0),
                                        size.width, size.height);
-            if (!ax_set_frame(window, target)) { set_error(error, @"window_move_failed: the shared window could not be moved"); break; }
+            if (!ax_set_frame(window, target)) {
+                ax_set_frame(window, original);
+                set_error(error, @"window_move_failed: the shared window could not be moved"); break;
+            }
             CGRect placed = CGRectZero;
             BOOL moved = NO;
             for (int attempt = 0; attempt < 50 && !moved; attempt++) {
                 [NSThread sleepForTimeInterval:0.02];
                 moved = ax_rect(window, &placed) && rect_inside(placed, display);
             }
-            if (!moved) { set_error(error, @"window_move_failed: the shared window did not move to the extended display"); break; }
+            if (!moved) {
+                ax_set_frame(window, original);
+                set_error(error, @"window_move_failed: the shared window did not move to the extended display"); break;
+            }
             // Stage Manager shelves a window that just changed displays until its
             // application is activated there.
             ax_activate(app, window);
@@ -798,6 +933,33 @@ bool oink_vdisplay_is_dedicated(uint32_t displayID) {
     return on_main(2.0, ^{ dedicated = display_dedicated(displayID); }) && dedicated;
 }
 
+// Complete a local drag without leaving the cursor on the unseen screen.
+// Recheck the live display identity, the destination, and the button on the
+// main thread. A delayed dispatch must never warp a subsequent interaction.
+bool oink_window_return_drop_pointer(OinkRect display, double x, double y) {
+    CGRect bounds = CGRectMake(display.x, display.y, display.width, display.height);
+    CGPoint origin = CGPointMake(x, y);
+    if (!valid_rect(bounds) || !isfinite(x) || !isfinite(y) || CGRectContainsPoint(bounds, origin)) return false;
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC / 2;
+    __block bool moved = false;
+    return on_main(0.5, ^{
+        CGDirectDisplayID source = window_display(bounds);
+        if (!display_dedicated(source) || !CGRectEqualToRect(bounds, CGDisplayBounds(source))) return;
+        CGDirectDisplayID destination = 0;
+        uint32_t count = 0;
+        if (CGGetDisplaysWithPoint(origin, 1, &destination, &count) != kCGErrorSuccess || count == 0
+            || !CGDisplayIsActive(destination) || destination == source) return;
+        CGEventRef event = CGEventCreate(NULL);
+        if (!event) return;
+        CGPoint current = CGEventGetLocation(event);
+        CFRelease(event);
+        if (!CGRectContainsPoint(bounds, current)
+            || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)
+            || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > deadline) return;
+        moved = CGWarpMouseCursorPosition(origin) == kCGErrorSuccess;
+    }) && moved;
+}
+
 // A cursor snapshot never includes a position on another display, including
 // during a reconfiguration while the source still holds its previous bounds.
 // -1 means unreadable, 0 means hidden, and 1 means the position was written.
@@ -1064,6 +1226,7 @@ typedef struct {
     /// Frames are dropped while the display arrangement changes and until it
     /// is confirmed that the captured display is still a dedicated extended one.
     atomic_bool held;
+    atomic_bool windowHidden;
     atomic_bool checking;
     atomic_bool configuring, changingFormat;
     atomic_uint_fast64_t screenFrames, submitted, repeated, encodedFrames, encoderDropped, encoderBusy, spsLevel;
@@ -1102,6 +1265,8 @@ typedef struct {
 /// The fresh picture was already counted as waiting for the encoder.
 @property BOOL waited;
 @property CGDirectDisplayID displayID;
+/// A window stream has no display guard, cadence timer or embedded cursor.
+@property BOOL independentWindow;
 @property NSUInteger ticks;
 /// Registered for display reconfiguration; kept alive by its unregistration.
 @property id displayGuard;
@@ -1120,8 +1285,14 @@ static void encoded_callback(void *output, void *source, OSStatus status, VTEnco
     @autoreleasepool {
         OinkDisplayCapture *capture = (__bridge OinkDisplayCapture *)output;
         [capture encoded:sample status:status flags:flags context:(OinkFrameContext *)source];
-        atomic_fetch_sub(&capture->inFlight, 1);
+        unsigned pending = atomic_fetch_sub(&capture->inFlight, 1);
         free(source);
+        // No idle timer for a window. Retry its latest picture if the encoder
+        // was full, or a recovery request arrived while a frame was in flight.
+        if (capture.independentWindow && (pending == 2 || atomic_load(&capture->forceKeyframe))
+            && !atomic_load(&capture->stopping)) {
+            dispatch_async(capture.queue, ^{ [capture encodeLatest]; });
+        }
     }
 }
 
@@ -1148,8 +1319,8 @@ uint64_t oink_video_fresh_slot(uint64_t pts_us, uint64_t previous_slot_us, uint3
     return pts_us > next + late ? pts_us - late : next;
 }
 
-bool oink_video_repeat_due(uint64_t elapsed_us, uint32_t in_flight, bool keyframe) {
-    return !in_flight && (keyframe || elapsed_us >= OinkIdleRepeatUs);
+bool oink_video_repeat_due(uint64_t elapsed_us, uint32_t in_flight, bool keyframe, bool independent) {
+    return !in_flight && (keyframe || (!independent && elapsed_us >= OinkIdleRepeatUs));
 }
 
 // Keep this formula in sync with src/capture/windows/rate.rs.
@@ -1194,6 +1365,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
         // Held until the display is confirmed dedicated after the reconfiguration
         // callback is registered; no sample reaches the encoder before that.
         atomic_init(&held, true); atomic_init(&checking, false);
+        atomic_init(&windowHidden, false);
         atomic_init(&configuring, false); atomic_init(&changingFormat, false);
         atomic_init(&screenFrames, 0); atomic_init(&submitted, 0); atomic_init(&repeated, 0);
         atomic_init(&encodedFrames, 0); atomic_init(&encoderDropped, 0); atomic_init(&encoderBusy, 0); atomic_init(&spsLevel, 0);
@@ -1356,7 +1528,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     dispatch_sync(self.queue, ^{
         OinkVideoGeometry current = self.geometry;
         OinkVideoGeometry next = geometry ? *geometry : current;
-        BOOL showsCursor = embeddedCursor ? embeddedCursor.boolValue : self.configuration.showsCursor;
+        BOOL showsCursor = !self.independentWindow && (embeddedCursor ? embeddedCursor.boolValue : self.configuration.showsCursor);
         BOOL cursorChanged = showsCursor != self.configuration.showsCursor;
         if (fps) self.requestedFps = fps;
         uint32_t nextFps = oink_video_capped_fps(next.width, next.height, self.requestedFps);
@@ -1364,7 +1536,12 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
         BOOL formatChanged = cursorChanged || current.width != next.width || current.height != next.height;
         self.geometry = next;
         if (!formatChanged && !rateChanged) {
-            // New rectangle only: following frames carry the new geometry.
+            // A static window may move without producing a new sample. Anchor
+            // the new revision even then, so its viewer can resume input.
+            if (self.independentWindow && current.revision != next.revision) {
+                atomic_store(&self->forceKeyframe, true);
+                [self encodeLatest];
+            }
             dispatch_semaphore_signal(done);
             return;
         }
@@ -1437,7 +1614,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
 // retry a picture that waited for the encoder or to repeat a static screen.
 - (void)encodeLatest {
     if (atomic_load(&stopping) || atomic_load(&failed) || atomic_load(&held) || atomic_load(&configuring)
-        || !self.latest || !self.encoder) return;
+        || atomic_load(&windowHidden) || !self.latest || !self.encoder) return;
     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(self.lastPTS) && CMTimeCompare(pts, self.lastPTS) <= 0)) return;
     uint64_t pts_us = (uint64_t)CMTimeConvertScale(pts, 1000000, kCMTimeRoundingMethod_Default).value;
@@ -1449,7 +1626,8 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     if (repeat) {
         // Leave room for the first update after idle. A recovery request on a
         // static screen must not have to wait for the next keepalive.
-        if (!oink_video_repeat_due(pts_us - previous_us, atomic_load(&inFlight), atomic_load(&forceKeyframe))) return;
+        if (!oink_video_repeat_due(pts_us - previous_us, atomic_load(&inFlight), atomic_load(&forceKeyframe),
+                                   self.independentWindow)) return;
     } else {
         slot = oink_video_fresh_slot(pts_us, self.freshSlotUs, fps);
         if (!slot) {
@@ -1476,9 +1654,10 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     }
     uint64_t duration_us = oink_video_frame_duration(pts_us, previous_us, fps);
     CMTime duration = CMTimeMake((int64_t)duration_us, 1000000);
-    // Sleep, a suspended capture or a stalled encoder starts a fresh keyframe
-    // cadence. A multi-second pause is not the duration of the resumed frame.
-    if (previous_us == 0 || pts_us - previous_us > 1000000) {
+    // A display gap can indicate sleep or a stalled encoder. An independent
+    // window often has no updates for seconds: keep its valid prediction chain.
+    // A real suspension clears lastPTS and forces a keyframe in either mode.
+    if (previous_us == 0 || (!self.independentWindow && pts_us - previous_us > 1000000)) {
         atomic_store(&forceKeyframe, true);
     }
     OinkFrameContext *context = calloc(1, sizeof(*context));
@@ -1509,7 +1688,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     int64_t callbackUs = CMTimeConvertScale(now, 1000000, kCMTimeRoundingMethod_Default).value;
     // A picture encoded before a hold began must not leave once the display may
     // have changed; the next delivered frame after the hold is a keyframe.
-    if (atomic_load(&held) || atomic_load(&failed) || atomic_load(&configuring)) {
+    if (atomic_load(&held) || atomic_load(&failed) || atomic_load(&configuring) || atomic_load(&windowHidden)) {
         atomic_store(&forceKeyframe, true);
         return;
     }
@@ -1572,7 +1751,7 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     [self.callbackLock unlock];
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    [self report:error.localizedDescription ?: @"display capture stopped"];
+    [self report:error.localizedDescription ?: (self.independentWindow ? WINDOW_UNAVAILABLE : @"display capture stopped")];
     dispatch_async(self.queue, ^{ [self pauseFrames]; });
 }
 - (void)cleanup {
@@ -1622,6 +1801,78 @@ static SCDisplay *shareable_display(CGDirectDisplayID displayID, char **error) {
     return nil;
 }
 
+static BOOL start_stream(OinkDisplayCapture *capture, SCContentFilter *filter, OinkVideoGeometry geometry,
+                         char **error) {
+    capture.geometry = geometry;
+    SCStreamConfiguration *configuration = [SCStreamConfiguration new];
+    configuration.width = geometry.width; configuration.height = geometry.height;
+    // A floor of exactly one 60 Hz period drops every frame that WindowServer
+    // delivers slightly early (measured: 56.4 of 58.2 source updates/s kept).
+    // Admit early pictures here and pace them in encodeLatest. The capture
+    // interval alone is not a reliable rate limit on 120 Hz displays.
+    configuration.minimumFrameInterval = capture_interval(OinkDefaultFps);
+    configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    configuration.colorSpaceName = kCGColorSpaceITUR_709;
+    configuration.queueDepth = 3;
+    configuration.capturesAudio = NO;
+    configuration.showsCursor = !capture.independentWindow;
+    configuration.streamName = capture.independentWindow ? @"Meldow Window" : @"Meldow Extended Display";
+    if (capture.independentWindow) {
+        configuration.ignoreShadowsSingleWindow = YES;
+        configuration.ignoreGlobalClipSingleWindow = YES;
+        configuration.shouldBeOpaque = YES;
+        configuration.captureResolution = SCCaptureResolutionBest;
+        configuration.scalesToFit = YES;
+        configuration.preservesAspectRatio = NO;
+        // The exact window was selected before starting capture. A static
+        // application may never emit a second complete frame after startup.
+        atomic_store(&capture->held, false);
+    }
+    capture.configuration = configuration;
+    capture.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:capture];
+    NSError *failure = nil;
+    if (![capture.stream addStreamOutput:capture type:SCStreamOutputTypeScreen sampleHandlerQueue:capture.queue error:&failure]) {
+        [capture stop]; set_error(error, failure.localizedDescription); return NO;
+    }
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    __block NSError *startFailure = nil;
+    [capture.stream startCaptureWithCompletionHandler:^(NSError *problem) {
+        startFailure = problem;
+        dispatch_semaphore_signal(started);
+    }];
+    // A dedicated blocking worker owns startup; no main-queue wait or UI
+    // run-loop dependency is introduced here.
+    dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+    if (startFailure) { [capture stop]; set_error(error, startFailure.localizedDescription); return NO; }
+    capture.started = YES;
+    return YES;
+}
+
+void *oink_video_start_window(uint32_t windowID, int32_t expectedPID, OinkVideoGeometry geometry, void *context,
+                              OinkVideoFrame onFrame, OinkVideoError onError, char **error) {
+    @autoreleasepool {
+        if (!valid_geometry(geometry)) { set_error(error, @"invalid window capture geometry"); return NULL; }
+        SCShareableContent *content = get_content(error);
+        if (!content) return NULL;
+        SCWindow *selected = nil;
+        for (SCWindow *window in content.windows) {
+            if (window.windowID == windowID && window.owningApplication.processID == expectedPID && shareable(window)) {
+                selected = window;
+                break;
+            }
+        }
+        if (!selected) { set_error(error, WINDOW_UNAVAILABLE); return NULL; }
+        // Never substitute a display, an application, or another window from
+        // the same process. Occlusion on the source must not change the pixels.
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:selected];
+        OinkDisplayCapture *capture = [OinkDisplayCapture new];
+        capture.independentWindow = YES;
+        capture.callbackContext = context; capture.onFrame = onFrame; capture.onError = onError;
+        if (!start_stream(capture, filter, geometry, error)) return NULL;
+        return (__bridge_retained void *)capture;
+    }
+}
+
 void *oink_video_start_display(uint32_t displayID, OinkVideoGeometry geometry, void *context,
                                OinkVideoFrame onFrame, OinkVideoError onError, char **error) {
     @autoreleasepool {
@@ -1643,39 +1894,8 @@ void *oink_video_start_display(uint32_t displayID, OinkVideoGeometry geometry, v
             return NULL;
         }
         capture.displayGuard = displayGuard;
-        capture.geometry = geometry;
-        SCStreamConfiguration *configuration = [SCStreamConfiguration new];
-        configuration.width = geometry.width; configuration.height = geometry.height;
-        // A floor of exactly one 60 Hz period drops every frame that WindowServer
-        // delivers slightly early (measured: 56.4 of 58.2 source updates/s kept).
-        // Admit early pictures here and pace them in encodeLatest. The capture
-        // interval alone is not a reliable rate limit on 120 Hz displays.
-        configuration.minimumFrameInterval = capture_interval(OinkDefaultFps);
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        configuration.colorSpaceName = kCGColorSpaceITUR_709;
-        configuration.queueDepth = 3;
-        // The Mac pointer is part of the extended screen when it is over it.
-        configuration.showsCursor = YES;
-        configuration.capturesAudio = NO;
-        configuration.streamName = @"Meldow Extended Display";
-        capture.configuration = configuration;
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-        capture.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:capture];
-        NSError *failure = nil;
-        if (![capture.stream addStreamOutput:capture type:SCStreamOutputTypeScreen sampleHandlerQueue:capture.queue error:&failure]) {
-            [capture stop]; set_error(error, failure.localizedDescription); return NULL;
-        }
-        dispatch_semaphore_t started = dispatch_semaphore_create(0);
-        __block NSError *startFailure = nil;
-        [capture.stream startCaptureWithCompletionHandler:^(NSError *problem) {
-            startFailure = problem;
-            dispatch_semaphore_signal(started);
-        }];
-        // A dedicated blocking worker owns startup; no main-queue wait or UI
-        // run-loop dependency is introduced here.
-        dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
-        if (startFailure) { [capture stop]; set_error(error, startFailure.localizedDescription); return NULL; }
-        capture.started = YES;
+        if (!start_stream(capture, filter, geometry, error)) return NULL;
         // The arrangement may have changed between the first check and the
         // callback registration without a callback for it: confirm the current
         // state before any frame is delivered. Releasing on the main thread
@@ -1791,9 +2011,24 @@ void oink_video_counters(void *handle, OinkVideoCounters *out) {
         atomic_load(&capture->targetFps), atomic_load(&capture->encodeTimeUs),
     };
 }
+// Keep consuming changes into the single latest buffer while the viewer
+// is minimized. Reopening must refresh even a window that is now static.
+void oink_video_set_window_visible(void *handle, bool visible) {
+    OinkDisplayCapture *capture = (__bridge OinkDisplayCapture *)handle;
+    if (!capture || !capture.independentWindow) return;
+    dispatch_async(capture.queue, ^{
+        bool wasHidden = atomic_exchange(&capture->windowHidden, !visible);
+        if (visible && wasHidden) {
+            atomic_store(&capture->forceKeyframe, true);
+            [capture encodeLatest];
+        }
+    });
+}
 void oink_video_keyframe(void *handle) {
     OinkDisplayCapture *capture = (__bridge OinkDisplayCapture *)handle;
-    if (capture) atomic_store(&capture->forceKeyframe, true);
+    if (!capture) return;
+    atomic_store(&capture->forceKeyframe, true);
+    if (capture.independentWindow) dispatch_async(capture.queue, ^{ [capture encodeLatest]; });
 }
 void oink_video_stop(void *handle) {
     @autoreleasepool {

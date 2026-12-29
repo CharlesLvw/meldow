@@ -115,7 +115,7 @@ impl ExtendedScreen {
         Ok((screen, bounds))
     }
 
-    fn bounds(&self) -> Result<WindowRect, String> {
+    pub(super) fn bounds(&self) -> Result<WindowRect, String> {
         self.display
             .as_ref()
             .and_then(VirtualDisplay::bounds)

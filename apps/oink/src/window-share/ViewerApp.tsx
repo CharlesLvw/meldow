@@ -42,6 +42,8 @@ export function ViewerApp() {
   const toolbar = useRef<HTMLElement>(null);
   const lastFrame = useRef<{ width: number; height: number; rtpTimestamp?: number } | null>(null);
   const native = receiver === 'native';
+  // Legacy shared windows have a page receiver and no independent track.
+  const independent = native && session?.display === false;
   // The native picture is the only witness of what it shows.
   const showing = native ? !!nativeStatus?.playing && !nativeStatus.error : playing;
   const shownRevision = native ? nativeStatus?.presented_revision ?? 0 : presentedRevision;
@@ -196,9 +198,17 @@ export function ViewerApp() {
   useEffect(() => {
     // The native picture ended (decoder, device or connection): so does the session.
     if (!native || !nativeStatus?.error || ended) return;
-    setError(tr('窗口连接已中断'));
+    setError(nativeStatus.error === 'window_presentation_unavailable'
+      ? tr('无法打开独立窗口，请检查显卡驱动后重试。') : tr('窗口连接已中断'));
     void viewer.stop(false).catch(() => {});
   }, [native, nativeStatus?.error, ended]);
+  useEffect(() => {
+    // A window closed or returned at the source goes away here as well.
+    // Leave an actionable failure visible until the user closes it.
+    if (independent && session?.state === 'closed' && !error && !nativeStatus?.error && !session.error) {
+      void shell.close().catch(() => {});
+    }
+  }, [independent, session?.state, session?.error, nativeStatus?.error, error]);
   useEffect(() => {
     // The same patience as the page's receiver has for its first picture.
     if (!native || showing || ended || error) return;
@@ -254,7 +264,7 @@ export function ViewerApp() {
   }, [publishBounds]);
   useEffect(publishBounds, [session, showing, error, shownRevision, transport, native, fullscreen, overlay, publishBounds]);
 
-  // A Mac of the first release shares one window and keeps its own size.
+  // Only an extended desktop offers a fixed transport size.
   const display = session?.display ?? false;
   const status = error ?? (session?.state === 'failed' ? tr('窗口连接已中断')
     : session?.state === 'closed' ? (display ? tr('扩展屏已结束') : tr('窗口共享已结束'))
@@ -293,7 +303,7 @@ export function ViewerApp() {
           {fullscreen ? tr('退出全屏') : tr('全屏')}
         </Button>}
         <Button size="sm" className="window-viewer__stop" onClick={() => { void viewer.stop().catch(() => { void shell.close(); }); }}>
-          {ended ? tr('关闭') : display ? tr('停止扩展屏') : tr('停止共享窗口')}
+          {ended ? tr('关闭') : display ? tr('停止扩展屏') : independent ? tr('送回 Mac') : tr('停止共享窗口')}
         </Button>
       </span>
     </footer>

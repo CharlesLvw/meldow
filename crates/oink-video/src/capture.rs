@@ -1,4 +1,4 @@
-//! Extended-display capture. Call blocking entry points away from the UI thread.
+//! Extended-display and application window capture. Call blocking entry points away from the UI thread.
 //! On macOS the host must initialize AppKit on its main thread first; Oink's macOS backend
 //! already owns that application/run-loop lifetime.
 //!
@@ -99,6 +99,27 @@ fn annex_b(avcc: &[u8], length_bytes: usize, parameters: &[u8]) -> Result<Vec<u8
     Ok(result)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn geometry_at_scale(window: &WindowInfo, revision: u64, backing: f64) -> Option<WindowGeometry> {
+    if !window.valid() || revision == 0 || !backing.is_finite() || backing <= 0.0 {
+        return None;
+    }
+    let rect = window.rect;
+    let pixels = (
+        (rect.width * backing).round() as u32,
+        (rect.height * backing).round() as u32,
+    );
+    let (width, height) = oink_foundation::window_share::encode_size(pixels, None);
+    let geometry = WindowGeometry {
+        revision,
+        rtp_timestamp: None,
+        rect,
+        width,
+        height,
+    };
+    geometry.valid().then_some(geometry)
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -136,6 +157,13 @@ mod platform {
 
     unsafe extern "C" {
         fn oink_video_windows(error: *mut *mut c_char) -> *mut c_char;
+        fn oink_window_left_drag_point(x: *mut f64, y: *mut f64) -> bool;
+        fn oink_window_return_drop_pointer(display: NativeRect, x: f64, y: f64) -> bool;
+        fn oink_window_at_point(x: f64, y: f64) -> *mut c_char;
+        fn oink_window_info(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_focus(window: u32, expected_pid: i32, activate: bool) -> bool;
+        fn oink_window_resize(window: u32, expected_pid: i32, width: f64, height: f64) -> bool;
+        fn oink_window_scale(x: f64, y: f64, width: f64, height: f64) -> f64;
         fn oink_window_move_to_display(
             window: u32,
             expected_pid: i32,
@@ -167,6 +195,15 @@ mod platform {
         fn oink_vdisplay_destroy(handle: *mut c_void);
         fn oink_vdisplay_is_dedicated(display: u32) -> bool;
         fn oink_vdisplay_return_windows(handle: *mut c_void, moved: *mut u32, left: *mut u32) -> i32;
+        fn oink_video_start_window(
+            window: u32,
+            expected_pid: i32,
+            geometry: NativeGeometry,
+            context: *mut c_void,
+            frame: NativeFrameCallback,
+            error_callback: NativeErrorCallback,
+            error: *mut *mut c_char,
+        ) -> *mut c_void;
         fn oink_video_start_display(
             display: u32,
             geometry: NativeGeometry,
@@ -193,6 +230,7 @@ mod platform {
             hot_x: *mut u16,
             hot_y: *mut u16,
         ) -> bool;
+        fn oink_video_set_window_visible(handle: *mut c_void, visible: bool);
         fn oink_video_keyframe(handle: *mut c_void);
         fn oink_video_counters(handle: *mut c_void, out: *mut CaptureCounters);
         fn oink_video_stop(handle: *mut c_void);
@@ -257,6 +295,12 @@ mod platform {
             rect.valid().then_some(rect)
         }
 
+        /// Pause encoding for a hidden application window. Showing it again
+        /// immediately refreshes the latest image, including a static picture.
+        pub fn set_window_visible(&self, visible: bool) {
+            // SAFETY: The owner is alive. The native queue takes only a copy of the flag.
+            unsafe { oink_video_set_window_visible(self.native.as_ptr(), visible) };
+        }
         pub fn request_keyframe(&self) {
             // SAFETY: The native owner remains alive for the lifetime of self.
             unsafe { oink_video_keyframe(self.native.as_ptr()) };
@@ -506,6 +550,73 @@ mod platform {
         Ok(windows)
     }
 
+    /// Global Quartz coordinates while the left button is down.
+    pub fn left_drag_point() -> Option<(f64, f64)> {
+        let (mut x, mut y) = (0.0, 0.0);
+        // SAFETY: Native code only reads pointer state and writes the two output values.
+        unsafe { oink_window_left_drag_point(&mut x, &mut y) }.then_some((x, y))
+    }
+
+    /// Return the released pointer only if it still lies on our dedicated screen.
+    pub fn return_drop_pointer(display: WindowRect, x: f64, y: f64) -> bool {
+        let bounds = NativeRect {
+            x: display.x,
+            y: display.y,
+            width: display.width,
+            height: display.height,
+        };
+        // SAFETY: The native function validates these plain values against live display bounds.
+        unsafe { oink_window_return_drop_pointer(bounds, x, y) }
+    }
+
+    fn parse_window(json: Option<String>) -> Option<WindowInfo> {
+        let info: WindowInfo = serde_json::from_str(&json?).ok()?;
+        info.valid().then_some(info)
+    }
+
+    /// Topmost application window at this point. Never look through an overlay.
+    pub fn window_at_point(x: f64, y: f64) -> Option<WindowInfo> {
+        // SAFETY: The result is either null or a native-owned JSON string transferred once.
+        parse_window(unsafe { take_string(oink_window_at_point(x, y)) })
+    }
+
+    /// Refresh metadata only for the original window and owning process.
+    pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
+        if !window.valid() {
+            return None;
+        }
+        // SAFETY: Only plain identity values go in. The result transfers ownership once.
+        parse_window(unsafe { take_string(oink_window_info(window.id, window.pid)) })
+            .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
+    /// The source window's backing pixels, bounded by the existing H.264 budget.
+    /// Pointer input remains in global points at every backing scale.
+    pub fn window_geometry(window: &WindowInfo, revision: u64) -> Option<WindowGeometry> {
+        let rect = window.rect;
+        // SAFETY: The native function only inspects display modes and validates its inputs.
+        let scale = unsafe { oink_window_scale(rect.x, rect.y, rect.width, rect.height) };
+        geometry_at_scale(window, revision, scale)
+    }
+
+    /// Raise the selected window and confirm that exact AX object has focus.
+    pub fn activate_window(window: &WindowInfo) -> bool {
+        // SAFETY: The native code checks the window ID against its owning process.
+        window.valid() && unsafe { oink_window_focus(window.id, window.pid, true) }
+    }
+
+    /// Check focus without changing the active application.
+    pub fn window_focused(window: &WindowInfo) -> bool {
+        // SAFETY: As above, but without activation.
+        window.valid() && unsafe { oink_window_focus(window.id, window.pid, false) }
+    }
+
+    /// Request a size in global points. Read the actual frame back with `window_info`.
+    pub fn resize_window(window: &WindowInfo, width: f64, height: f64) -> bool {
+        // SAFETY: The native code validates the identity and size before changing the window.
+        window.valid() && unsafe { oink_window_resize(window.id, window.pid, width, height) }
+    }
+
     /// Moves `window` onto `display` (global points) and activates it there.
     /// Returns the window's previous frame for [`restore_window`].
     pub fn move_window_to_display(window: &WindowInfo, display: WindowRect) -> Result<WindowRect> {
@@ -697,9 +808,39 @@ mod platform {
         on_frame: FrameCallback,
         on_error: ErrorCallback,
     ) -> Result<CaptureSession> {
-        if display == 0 || !geometry.valid() || !geometry.width.is_multiple_of(2) || !geometry.height.is_multiple_of(2)
-        {
+        if display == 0 {
             bail!("invalid display capture request");
+        }
+        start_capture(Target::Display(display), geometry, on_frame, on_error)
+    }
+
+    /// Capture one application window without its shadow or the system cursor.
+    /// A static picture is retained for recovery, with no periodic video repeats.
+    pub fn start_window(
+        window: &WindowInfo,
+        geometry: WindowGeometry,
+        on_frame: FrameCallback,
+        on_error: ErrorCallback,
+    ) -> Result<CaptureSession> {
+        if !window.valid() || geometry.rect != window.rect {
+            bail!("invalid window capture request");
+        }
+        start_capture(Target::Window(window), geometry, on_frame, on_error)
+    }
+
+    enum Target<'a> {
+        Display(u32),
+        Window(&'a WindowInfo),
+    }
+
+    fn start_capture(
+        target: Target<'_>,
+        geometry: WindowGeometry,
+        on_frame: FrameCallback,
+        on_error: ErrorCallback,
+    ) -> Result<CaptureSession> {
+        if !geometry.valid() || !geometry.width.is_multiple_of(2) || !geometry.height.is_multiple_of(2) {
+            bail!("invalid capture geometry");
         }
         let mut context = Box::new(CallbackContext {
             on_frame,
@@ -707,23 +848,31 @@ mod platform {
             clock: Mutex::new(None),
         });
         let mut error = std::ptr::null_mut();
+        let callback = (&mut *context as *mut CallbackContext).cast();
+        let geometry = native_geometry(geometry);
         // SAFETY: The boxed callback context has a stable address. Native startup
         // failure stops/revokes callbacks before returning, and success transfers
         // their lifetime to CaptureSession::drop.
         let raw = unsafe {
-            oink_video_start_display(
-                display,
-                native_geometry(geometry),
-                (&mut *context as *mut CallbackContext).cast(),
-                frame_callback,
-                error_callback,
-                &mut error,
-            )
+            match target {
+                Target::Display(display) => {
+                    oink_video_start_display(display, geometry, callback, frame_callback, error_callback, &mut error)
+                }
+                Target::Window(window) => oink_video_start_window(
+                    window.id,
+                    window.pid,
+                    geometry,
+                    callback,
+                    frame_callback,
+                    error_callback,
+                    &mut error,
+                ),
+            }
         };
         // SAFETY: Consume the optional owned native error string exactly once.
         let problem = unsafe { take_string(error) };
         let native = NonNull::new(raw)
-            .ok_or_else(|| anyhow::anyhow!(problem.unwrap_or_else(|| "display capture failed".into())))?;
+            .ok_or_else(|| anyhow::anyhow!(problem.unwrap_or_else(|| "video capture failed".into())))?;
         Ok(CaptureSession { native, context })
     }
 
@@ -848,8 +997,9 @@ pub(crate) fn start_sender_display(
 }
 #[cfg(target_os = "macos")]
 pub use platform::{
-    CaptureSession, VirtualDisplay, is_extended_display, move_window_to_display, restore_window, screenshot,
-    start_display, windows,
+    CaptureSession, VirtualDisplay, activate_window, is_extended_display, left_drag_point, move_window_to_display,
+    resize_window, restore_window, return_drop_pointer, screenshot, start_display, start_window, window_at_point,
+    window_focused, window_geometry, window_info, windows,
 };
 
 #[cfg(windows)]
@@ -980,6 +1130,37 @@ pub use unavailable::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_geometry_uses_physical_pixels_without_changing_input_points() {
+        let mut window = WindowInfo {
+            id: 42,
+            pid: 300,
+            app_name: "Editor".into(),
+            title: String::new(),
+            rect: WindowRect {
+                x: -1450.,
+                y: 75.,
+                width: 1281.,
+                height: 721.,
+            },
+        };
+        for (density, pixels) in [(1., (1280, 720)), (2., (2562, 1442))] {
+            let g = geometry_at_scale(&window, 11, density).unwrap();
+            assert_eq!(g.rect, window.rect);
+            assert_eq!(g.revision, 11);
+            assert_eq!((g.width, g.height), pixels);
+        }
+        window.rect.width = 2560.;
+        window.rect.height = 1440.;
+        let g = geometry_at_scale(&window, 12, 2.).unwrap();
+        assert_eq!((g.width, g.height), (3840, 2160));
+        assert!(geometry_at_scale(&window, 12, 0.).is_none());
+        assert!(geometry_at_scale(&window, 12, f64::NAN).is_none());
+        assert!(geometry_at_scale(&window, 0, 2.).is_none());
+        window.pid = 0;
+        assert!(geometry_at_scale(&window, 12, 2.).is_none());
+    }
+
     #[test]
     fn cursor_reports_only_points_inside_the_extended_display() {
         let rect = WindowRect {
@@ -1130,15 +1311,18 @@ mod tests {
     #[test]
     fn keepalives_yield_to_encoder_work_and_recovery_does_not_wait_for_idle() {
         unsafe extern "C" {
-            fn oink_video_repeat_due(elapsed_us: u64, in_flight: u32, keyframe: bool) -> bool;
+            fn oink_video_repeat_due(elapsed_us: u64, in_flight: u32, keyframe: bool, independent: bool) -> bool;
         }
         // SAFETY: Pure native pacing calculation with no pointers.
         unsafe {
-            assert!(!oink_video_repeat_due(249_999, 0, false));
-            assert!(oink_video_repeat_due(250_000, 0, false));
-            assert!(!oink_video_repeat_due(250_000, 1, false));
-            assert!(!oink_video_repeat_due(250_000, 2, true));
-            assert!(oink_video_repeat_due(16_667, 0, true));
+            assert!(!oink_video_repeat_due(249_999, 0, false, false));
+            assert!(oink_video_repeat_due(250_000, 0, false, false));
+            assert!(!oink_video_repeat_due(250_000, 1, false, false));
+            assert!(!oink_video_repeat_due(250_000, 2, true, false));
+            assert!(oink_video_repeat_due(16_667, 0, true, false));
+            assert!(!oink_video_repeat_due(u64::MAX, 0, false, true));
+            assert!(!oink_video_repeat_due(250_000, 1, true, true));
+            assert!(oink_video_repeat_due(1, 0, true, true));
         }
     }
     #[cfg(target_os = "macos")]

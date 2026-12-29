@@ -10,6 +10,9 @@ pub(super) struct State {
     // One recent-session tombstone survives blur, queue failure and reattachment.
     // Session replacement bounds this memory without permitting sequence rollback.
     viewer_sequence: Option<(String, u64)>,
+    // Several independent windows can alternate focus on one connection.
+    // Reattaching A after B must never rewind A's input sequence.
+    independent_sequence: u64,
     terminal_sequence: Option<(String, u64)>,
     // Keep consumed DOWNs until their real UP, even after a viewer loses focus.
     key_debt: HashSet<(DeviceId, KeyCode)>,
@@ -169,6 +172,11 @@ impl Router {
                 .as_ref()
                 .filter(|(id, _)| *id == surface.session_id)
                 .map_or(0, |(_, sequence)| *sequence);
+            let sequence = if oink_foundation::window_share::independent_slot(&surface.session_id).is_some() {
+                self.window_share.independent_sequence
+            } else {
+                sequence
+            };
             self.window_share.viewer = Some(Viewer {
                 peer,
                 surface,
@@ -300,6 +308,9 @@ impl Router {
             return;
         };
         viewer.sequence = sequence;
+        if oink_foundation::window_share::independent_slot(&viewer.surface.session_id).is_some() {
+            self.window_share.independent_sequence = sequence;
+        }
         self.window_share.viewer_sequence = Some((viewer.surface.session_id.clone(), sequence));
         self.out.push(Output::WindowInput {
             peer: viewer.peer,
@@ -1034,6 +1045,21 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+    #[test]
+    fn independent_window_input_sequences_survive_a_b_a_focus_changes() {
+        let mut win = router(WIN);
+        let mut previous = 0;
+        for i in [0, 1, 0, 2, 1, 3, 0] {
+            let mut focus = surface();
+            focus.session_id = format!("af{:022x}000001a{i}", 15);
+            win.set_window_share_surface(MAC, focus.clone());
+            win.emit_window_input(boot(WIN), WindowInputEvent::Pointer { u: 0.1, v: 0.3 });
+            let last = take_window(&mut win).pop().unwrap();
+            assert_eq!(last.session_id, focus.session_id);
+            assert!(last.sequence > previous);
+            previous = last.sequence;
+        }
     }
     #[test]
     fn window_share_preserves_mac_origin_on_return_without_changing_device_holder() {

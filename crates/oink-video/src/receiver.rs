@@ -1,4 +1,4 @@
-//! Receives one extended display's video without a jitter buffer: every frame
+//! Receives extended-display or independent-window video without a jitter buffer: every frame
 //! is handed on the moment its last packet arrives. The source's offer and
 //! this receiver's answer travel over Oink's authenticated link.
 
@@ -20,4 +20,7 @@ pub use assembly::AssemblyCounters;
 #[cfg(any(target_os = "macos", windows))]
 pub use local_network::LocalNetworkBlocked;
 #[cfg(any(target_os = "macos", windows))]
-pub use native::{CursorCallback, ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters};
+pub use native::{
+    CursorCallback, ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters, WindowReceiver,
+    WindowTrack,
+};

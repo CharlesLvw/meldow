@@ -1,0 +1,527 @@
+//! One paired connection carries a bounded set of independent application
+//! windows. The extended desktop retains its original owner and protocol.
+use super::*;
+#[cfg(target_os = "macos")]
+mod source;
+
+pub(super) const BUSY: &str = "independent_busy: another screen or window session is open";
+const UNSUPPORTED: &str = "independent_unsupported: use compatible test builds on a directly paired Mac and PC";
+
+#[derive(Default, Debug)]
+pub(super) struct Catalog {
+    pub(super) peers: Vec<DeviceId>,
+    views: Vec<WindowSession>,
+    stopping: Vec<String>,
+    focused: Option<String>,
+}
+
+impl Catalog {
+    pub(super) fn views(&self) -> &[WindowSession] {
+        &self.views
+    }
+
+    fn publish(&mut self, view: &WindowSession) {
+        self.views.retain(|v| v.id != view.id);
+        if matches!(view.state, WindowState::Failed | WindowState::Closed) {
+            self.stopping.retain(|v| v != &view.id);
+            if self.focused.as_ref() == Some(&view.id) {
+                self.focused = None;
+            }
+        } else {
+            self.views.push(view.clone());
+        }
+    }
+
+    fn blocked(&self, id: &str) -> bool {
+        self.stopping
+            .iter()
+            .any(|s| s == id || self.views.iter().any(|v| v.id == *s && v.source_window.id == u32::MAX))
+    }
+
+    fn accepts(&self, id: &str) -> bool {
+        self.views.iter().any(|v| v.id == id) && !self.blocked(id)
+    }
+
+    fn focus(&mut self, surface: &WindowSurface) -> bool {
+        if !self.accepts(&surface.session_id) {
+            return false;
+        }
+        if surface.focused && surface.visible && surface.media_ready {
+            self.focused = Some(surface.session_id.clone());
+        } else if self.focused.as_ref() == Some(&surface.session_id) {
+            self.focused = None;
+        } else {
+            // A delayed blur from A must not replace a newly focused B.
+            return false;
+        }
+        true
+    }
+}
+
+impl Handle {
+    pub fn independent_peers(&self) -> Vec<DeviceId> {
+        lock(&self.catalog).peers.clone()
+    }
+    pub fn independent_start(&self, peer: DeviceId) -> ApiResult<WindowSession> {
+        if !self.independent_peers().contains(&peer) {
+            return Err(unavailable(UNSUPPORTED));
+        }
+        self.request(|reply| Command::IndependentStart { peer, reply })
+    }
+    pub fn independent_send(&self, peer: DeviceId, id: u32, pid: i32) -> ApiResult<()> {
+        if id == 0 || id == u32::MAX || pid <= 0 {
+            return Err(invalid("Invalid application window"));
+        }
+        self.request(|reply| Command::IndependentSend { peer, id, pid, reply })
+    }
+    pub(super) fn app_stop(&self, id: &str) -> bool {
+        let mut state = lock(&self.catalog);
+        if !state.views.iter().any(|v| v.id == id) {
+            return false;
+        }
+        if !state.blocked(id) {
+            state.stopping.push(id.to_owned());
+            if let Some(input) = self.input.upgrade() {
+                input.send(InputCommand::WindowShareRelease { session_id: id.into() });
+            }
+            self.wake.notify_one();
+        }
+        true
+    }
+    pub(super) fn app_surface(&self, session: &WindowSession, surface: WindowSurface) -> ApiResult<()> {
+        if surface.geometry_revision != session.geometry.revision {
+            return Err(state_error("Window geometry changed"));
+        }
+        let mut state = lock(&self.catalog);
+        if !state.accepts(&session.id) {
+            return Err(state_error("Window is closing"));
+        }
+        if state.focus(&surface)
+            && let Some(input) = self.input.upgrade()
+        {
+            input.send(InputCommand::WindowShareSurface {
+                peer: session.peer,
+                surface: surface.clone(),
+            });
+        }
+        drop(state);
+        self.tx
+            .try_send(Command::AppVisibility {
+                id: session.id.clone(),
+                visible: surface.visible,
+                focused: surface.focused && surface.visible,
+            })
+            .map_err(|_| unavailable("Window sharing is busy or stopped"))
+    }
+}
+
+struct App {
+    session: Session,
+    visibility: Option<(bool, bool)>,
+    #[cfg(target_os = "macos")]
+    original: Option<WindowRect>,
+    #[cfg(target_os = "macos")]
+    point: Option<(f64, f64)>,
+    #[cfg(target_os = "macos")]
+    resize_after: Option<Instant>,
+}
+impl App {
+    fn new(view: WindowSession) -> Self {
+        Self {
+            session: Session::new(view, false),
+            visibility: None,
+            #[cfg(target_os = "macos")]
+            original: None,
+            #[cfg(target_os = "macos")]
+            point: None,
+            #[cfg(target_os = "macos")]
+            resize_after: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Desk {
+    windows: Vec<App>,
+    #[cfg(target_os = "macos")]
+    source: Option<source::Source>,
+}
+
+impl Desk {
+    pub(super) fn active(&self) -> bool {
+        self.peer().is_some()
+    }
+    pub(super) fn peer(&self) -> Option<DeviceId> {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = &self.source {
+            return Some(s.marker.peer);
+        }
+        self.windows.first().map(|s| s.session.view.peer)
+    }
+    pub(super) fn source_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.source.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+    fn index(&self, id: &str) -> Option<usize> {
+        self.windows.iter().position(|s| s.session.view.id == id)
+    }
+    fn accept_offer(&self, peer: DeviceId, id: &str, first: bool) -> bool {
+        let Some(slot) = independent_slot(id) else { return false };
+        if self.windows.is_empty() {
+            return first && !self.source_active();
+        }
+        !first
+            && self.windows.len() < WINDOW_SLOTS
+            && self.windows.iter().all(|s| {
+                let v = &s.session.view;
+                v.direction == WindowDirection::Viewer
+                    && v.peer == peer
+                    && v.state == WindowState::Ready
+                    && independent_group(&v.id) == independent_group(id)
+                    && independent_slot(&v.id) != Some(slot)
+            })
+    }
+}
+
+impl Owner {
+    fn publish_app(&self, view: &WindowSession) {
+        lock(&self.handle.catalog).publish(view);
+        self.node.emit(ApiEvent::WindowShare { session: view.clone() });
+    }
+    async fn close_app(&mut self, id: &str, reason: Option<String>, notify: bool) {
+        let Some(index) = self.apps.index(id) else {
+            return;
+        };
+        let mut app = self.apps.windows.remove(index);
+        let view = &mut app.session.view;
+        self.input(InputCommand::WindowShareRelease { session_id: id.into() });
+        if notify {
+            let _ = self.streams.send(
+                view.peer,
+                &Action::Close {
+                    id: id.into(),
+                    reason: reason.clone(),
+                },
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(s) = self.apps.source.as_mut() {
+            s.remove(view, app.original, self.apps.windows.is_empty()).await;
+        }
+        view.offer_sdp = None;
+        view.state = if reason.is_some() {
+            WindowState::Failed
+        } else {
+            WindowState::Closed
+        };
+        view.error = reason;
+        self.publish_app(view);
+        self.retired.push_back(view.id.clone());
+        if self.retired.len() > 64 {
+            self.retired.pop_front();
+        }
+    }
+    pub(super) async fn close_apps(&mut self, reason: Option<String>, notify: bool) {
+        while let Some(app) = self.apps.windows.last() {
+            let id = app.session.view.id.clone();
+            self.close_app(&id, reason.clone(), notify).await;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(source) = self.apps.source.take() {
+            let marker = source.finish(reason).await;
+            lock(&self.handle.snapshot).publish(&marker, false);
+            self.publish_app(&marker);
+        }
+    }
+
+    pub(super) async fn check_apps(&mut self) {
+        let Some(peer) = self.apps.peer() else {
+            return;
+        };
+        let sending = self.apps.source_active();
+        let reason = if !self.streams.independent(peer, sending) {
+            Some(request::INTERRUPTED)
+        } else if (sending && request::source_paused(&self.node))
+            || (!sending && request::peer_paused(&self.node, peer))
+        {
+            Some(request::PAUSED)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.close_apps(Some(reason.into()), true).await;
+            return;
+        }
+        let stopping = lock(&self.handle.catalog).stopping.clone();
+        for id in stopping {
+            if self.apps.index(&id).is_some() {
+                self.close_app(&id, None, true).await;
+            } else {
+                self.close_apps(None, true).await;
+                break;
+            }
+        }
+        if let Some(app) = self.apps.windows.iter().find(|app| {
+            app.session.view.state == WindowState::Connecting && app.session.opened.elapsed() > Duration::from_secs(25)
+        }) {
+            let id = app.session.view.id.clone();
+            self.close_app(&id, Some(request::TIMEOUT.into()), true).await;
+        }
+    }
+
+    pub(super) async fn answer_app(&mut self, id: String, sdp: String) -> ApiResult<()> {
+        let Some(index) = self.apps.index(&id) else {
+            return Err(state_error("Unknown application window"));
+        };
+        let view = &self.apps.windows[index].session.view;
+        if view.state != WindowState::Connecting
+            || view.direction != WindowDirection::Viewer
+            || view.offer_sdp.is_none()
+            || !lock(&self.handle.catalog).accepts(&id)
+        {
+            return Err(state_error("This window is no longer waiting for an answer"));
+        }
+        if self
+            .streams
+            .send(view.peer, &Action::Answer { id: id.clone(), sdp })
+            .is_err()
+        {
+            self.close_app(&id, Some(request::INTERRUPTED.into()), true).await;
+            return Err(unavailable(request::INTERRUPTED));
+        }
+        let view = &mut self.apps.windows[index].session.view;
+        view.offer_sdp = None;
+        view.state = WindowState::Ready;
+        self.publish_app(&self.apps.windows[index].session.view);
+        Ok(())
+    }
+
+    pub(super) fn app_visibility(&mut self, id: String, visible: bool, focused: bool) {
+        let Some(index) = self.apps.index(&id) else {
+            return;
+        };
+        let app = &mut self.apps.windows[index];
+        let v = &app.session.view;
+        if v.direction == WindowDirection::Viewer
+            && v.state == WindowState::Ready
+            && app.visibility != Some((visible, focused))
+            && self
+                .streams
+                .send(v.peer, &Action::AppVisibility { id, visible, focused })
+                .is_ok()
+        {
+            app.visibility = Some((visible, focused));
+        }
+    }
+    pub(super) fn app_size(&mut self, id: String, size: ViewerSize) {
+        let Some(index) = self.apps.index(&id) else {
+            return;
+        };
+        let s = &mut self.apps.windows[index].session;
+        if s.view.direction == WindowDirection::Viewer
+            && s.viewer != Some(size)
+            && self.streams.send(s.view.peer, &Action::ViewerSize { id, size }).is_ok()
+        {
+            s.viewer = Some(size);
+        }
+    }
+    pub(super) async fn app_output(&mut self, peer: DeviceId, input: WindowInput) {
+        let Some(index) = self.apps.index(&input.session_id) else {
+            return;
+        };
+        let s = &mut self.apps.windows[index].session;
+        if s.view.direction != WindowDirection::Viewer
+            || s.view.peer != peer
+            || s.view.state != WindowState::Ready
+            || s.view.geometry.revision != input.geometry_revision
+            || s.last_input >= input.sequence
+        {
+            return;
+        }
+        s.last_input = input.sequence;
+        if self.streams.send(peer, &Action::Input { input }).is_err() {
+            self.close_apps(Some(request::INTERRUPTED.into()), false).await;
+        }
+    }
+
+    pub(super) async fn app_receive(&mut self, peer: DeviceId, action: Action) {
+        if let Action::AppOffer {
+            id,
+            window,
+            geometry,
+            sdp,
+        } = action
+        {
+            if self.retired.contains(&id) {
+                return;
+            }
+            if self.session.is_some()
+                || !self.streams.independent(peer, false)
+                || !self.apps.accept_offer(peer, &id, sdp.is_some())
+            {
+                let _ = self.streams.send(
+                    peer,
+                    &Action::Close {
+                        id,
+                        reason: Some(BUSY.into()),
+                    },
+                );
+                return;
+            }
+            let view = WindowSession {
+                id,
+                peer,
+                source_window: window,
+                geometry,
+                direction: WindowDirection::Viewer,
+                state: if sdp.is_some() {
+                    WindowState::Connecting
+                } else {
+                    WindowState::Ready
+                },
+                offer_sdp: sdp,
+                error: None,
+                display: false,
+                source_display_key: None,
+            };
+            self.publish_app(&view);
+            self.apps.windows.push(App::new(view));
+            return;
+        }
+        let id = action.id().to_owned();
+        let Some(index) = self.apps.index(&id) else {
+            return;
+        };
+        let v = &self.apps.windows[index].session.view;
+        if v.peer != peer || !lock(&self.handle.catalog).accepts(&id) {
+            return;
+        }
+        let sending = v.direction == WindowDirection::Source;
+        if !self.streams.independent(peer, sending) {
+            return;
+        }
+        match action {
+            Action::Close { reason, .. } => self.close_app(&id, reason, false).await,
+            Action::Geometry {
+                geometry,
+                source_display_key: None,
+                ..
+            } if !sending && geometry_newer(v.geometry, geometry) => {
+                let s = &mut self.apps.windows[index].session;
+                s.view.source_window.rect = geometry.rect;
+                s.view.geometry = geometry;
+                self.input(InputCommand::WindowShareRelease { session_id: id });
+                self.publish_app(&self.apps.windows[index].session.view);
+            }
+            #[cfg(target_os = "macos")]
+            action if sending => self.app_control(index, action).await,
+            _ => {}
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn open_apps(&mut self, _peer: DeviceId) -> ApiResult<WindowSession> {
+        Err(unavailable(UNSUPPORTED))
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn send_app(
+        &mut self,
+        _peer: DeviceId,
+        _id: u32,
+        _pid: i32,
+        _original: Option<WindowRect>,
+    ) -> ApiResult<()> {
+        Err(unavailable(UNSUPPORTED))
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn poll_apps(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PC: DeviceId = DeviceId([6; 32]);
+    fn slot(slot: usize) -> WindowSession {
+        let id = format!("af{:022x}000001a{slot}", 54);
+        let mut s = placeholder(PC, id, "Trial", WindowDirection::Viewer);
+        s.display = false;
+        s.state = WindowState::Ready;
+        s
+    }
+    fn surface(s: &WindowSession, focused: bool) -> WindowSurface {
+        WindowSurface {
+            session_id: s.id.clone(),
+            content_rect: s.geometry.rect,
+            geometry_revision: 1,
+            focused,
+            visible: true,
+            media_ready: true,
+        }
+    }
+    #[test]
+    fn only_one_offer_with_sdp_per_group_and_one_window_per_slot() {
+        let mut desk = Desk::default();
+        assert!(!desk.accept_offer(PC, &slot(1).id, false));
+        assert!(desk.accept_offer(PC, &slot(0).id, true));
+        desk.windows.push(App::new(slot(0)));
+        assert!(!desk.accept_offer(PC, &slot(0).id, false));
+        assert!(!desk.accept_offer(PC, &slot(1).id, true));
+        assert!(!desk.accept_offer(DeviceId([8; 32]), &slot(2).id, false));
+        assert!(!desk.accept_offer(PC, &format!("af{:022x}000001a1", 77), false));
+        for i in 1..4 {
+            let view = slot(i);
+            assert!(desk.accept_offer(PC, &view.id, false));
+            let action = Action::AppOffer {
+                id: view.id.clone(),
+                window: view.source_window.clone(),
+                geometry: view.geometry,
+                sdp: None,
+            };
+            assert_eq!(wire::decode(wire::encode(&action).unwrap()).unwrap(), action);
+            desk.windows.push(App::new(view));
+        }
+        assert!(!desk.accept_offer(PC, &slot(4).id, false));
+        desk.windows.remove(0);
+        let new = format!("af{:022x}000002a0", 54);
+        assert!(desk.accept_offer(PC, &new, false));
+        assert_ne!(new, slot(0).id);
+    }
+    #[test]
+    fn late_blur_and_close_do_not_retire_the_front_window() {
+        let mut c = Catalog::default();
+        let mut a = slot(0);
+        let b = slot(1);
+        c.publish(&a);
+        c.publish(&b);
+        assert!(c.focus(&surface(&a, true)));
+        assert!(c.focus(&surface(&b, true)));
+        assert!(!c.focus(&surface(&a, false)));
+        c.stopping.push(a.id.clone());
+        assert!(!c.accepts(&a.id));
+        assert!(c.accepts(&b.id));
+        a.state = WindowState::Closed;
+        c.publish(&a);
+        assert_eq!(c.focused, Some(b.id.clone()));
+        assert_eq!(c.views(), &[b]);
+    }
+    #[test]
+    fn stopping_the_mac_host_blocks_every_slot_before_cleanup() {
+        let mut host = slot(0);
+        host.id = "0".repeat(32);
+        host.source_window.id = u32::MAX;
+        let mut c = Catalog::default();
+        c.publish(&host);
+        for i in 0..4 {
+            c.publish(&slot(i));
+        }
+        c.stopping.push(host.id);
+        for i in 0..4 {
+            assert!(!c.accepts(&slot(i).id));
+        }
+    }
+}

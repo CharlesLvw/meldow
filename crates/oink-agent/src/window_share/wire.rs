@@ -17,6 +17,19 @@ pub(crate) enum Action {
         geometry: WindowGeometry,
         sdp: String,
     },
+    /// Only the first window of a group carries SDP. Subsequent windows
+    /// attach to their already negotiated video track.
+    AppOffer {
+        id: String,
+        window: WindowInfo,
+        geometry: WindowGeometry,
+        sdp: Option<String>,
+    },
+    AppVisibility {
+        id: String,
+        visible: bool,
+        focused: bool,
+    },
     Answer {
         id: String,
         sdp: String,
@@ -44,6 +57,8 @@ impl Action {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::RequestDisplay { id }
+            | Self::AppOffer { id, .. }
+            | Self::AppVisibility { id, .. }
             | Self::Offer { id, .. }
             | Self::Answer { id, .. }
             | Self::Geometry { id, .. }
@@ -56,6 +71,20 @@ impl Action {
         valid_session_id(self.id())
             && match self {
                 Self::RequestDisplay { .. } => true,
+                Self::AppOffer {
+                    id,
+                    window,
+                    geometry,
+                    sdp,
+                } => {
+                    independent_slot(id).is_some()
+                        && window.valid()
+                        && window.id != u32::MAX
+                        && geometry.valid()
+                        && geometry.rect == window.rect
+                        && sdp.as_deref().is_none_or(valid_sdp)
+                }
+                Self::AppVisibility { id, .. } => independent_slot(id).is_some(),
                 Self::Offer {
                     window, geometry, sdp, ..
                 } => window.valid() && geometry.valid() && valid_sdp(sdp),

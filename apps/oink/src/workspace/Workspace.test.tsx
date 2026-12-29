@@ -14,7 +14,7 @@ const commands = vi.hoisted(() => ({ pauseAll: vi.fn(), refresh: vi.fn(), grant:
 vi.mock('../api/client', async original => ({ ...await original<typeof import('../api/client')>(),
   api: { pauseAll: commands.pauseAll, deviceCards: vi.fn(), requestPermission: commands.grant, permissions: vi.fn() } }));
 vi.mock('../api/store', () => ({ agent: { refresh: commands.refresh, query: commands.query, onEvent: () => () => {} } }));
-const share = vi.hoisted(() => ({ directions: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: async () => [], access: async () => [] }));
+const share = vi.hoisted(() => ({ independentPeers: async () => [], directions: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: async () => [], access: async () => [] }));
 vi.mock('../window-share/api', () => ({ windowShare: share }));
 
 beforeAll(() => {
@@ -40,6 +40,7 @@ const available = { state: 'available' } as const;
 const hidden = { state: 'not_offered' } as const;
 function state(): ComponentProps<typeof DisplayAction>['display'] {
   return {
+    independent: { peers: [], host: undefined, sent: [], selected: null, select: vi.fn(), busy: false },
     lookup: 'ready', live: { localDeviceId: local.id, sessions: [] }, driverPrompt: null,
     status: new Map([first, second].map(({ id }) => [id, { peer: id, give: available, show: hidden }])),
     active: new Set<string>(), start: vi.fn(), stop: vi.fn(), setAccess: vi.fn(), saving: null, pending: null, grants: [],

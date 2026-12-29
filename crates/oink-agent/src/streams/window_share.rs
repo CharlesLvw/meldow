@@ -252,10 +252,37 @@ impl WindowStreams {
         self.display_request(peer) && self.can_show(peer)
     }
 
+    pub fn independent(&self, peer: DeviceId, sending: bool) -> bool {
+        let (source, viewer) = if sending {
+            (self.local, self.peer_os(peer))
+        } else {
+            (self.peer_os(peer), self.local)
+        };
+        policy().test_build
+            && !self.paused
+            && source == Os::Macos
+            && viewer == Os::Windows
+            && self.extends(peer)
+            && self.agreed(peer, display::INDEPENDENT_CAPABILITY)
+            && self
+                .current(&self.links.links(), peer)
+                .is_some_and(|l| l.path == LinkPath::Direct && l.remote_address.is_some())
+    }
+
+    pub fn independent_peers(&self) -> Vec<DeviceId> {
+        self.peers
+            .keys()
+            .copied()
+            .filter(|peer| self.independent(*peer, true))
+            .collect()
+    }
+
     fn permits(&self, peer: DeviceId, action: &Action, outbound: bool) -> bool {
         match action {
             // Deliver a disallowed incoming offer or request to its owner so
             // that it can send Close rather than leaving the peer waiting.
+            Action::AppOffer { .. } => self.independent(peer, outbound),
+            Action::AppVisibility { .. } => self.independent(peer, !outbound),
             Action::Offer { .. } if outbound => self.can_give(peer),
             Action::RequestDisplay { .. } if outbound => self.display_source(peer),
             Action::RequestDisplay { .. } => self.display_request(peer),

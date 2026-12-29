@@ -430,3 +430,54 @@ it('names a local network refusal on this Mac and leads to its switch in System 
   await publishSession({ ...session(), state: 'closed', offer_sdp: null });
   expect(view.getByText('Open Local Network Settings')).toBeTruthy();
 });
+
+function appWindow(): WindowSession {
+  return {
+    ...session('af' + '1'.repeat(28) + 'a3', null), display: false, state: 'ready',
+    source_window: { id: 12, pid: 3, app_name: 'Editor', title: 'Notes', rect: { x: 20, y: 30, width: 800, height: 600 } },
+  };
+}
+
+it('shows a later native track without a second offer and returns only that window', async () => {
+  native.attach.mockResolvedValue({ session: appWindow(), language: 'en', native: waiting });
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ x: 0, y: 0, width: 800, height: 600 } as DOMRect);
+  const view = await openViewer();
+  const latest = () => native.bounds.mock.calls.at(-1)?.[0];
+  expect(view.getByRole('status').textContent).toBe('Connecting to the shared window…');
+  expect(view.queryByRole('radiogroup')).toBeNull();
+  expect(view.getByText('Editor')).toBeTruthy();
+  expect(Peer.instances).toHaveLength(0);
+  expect(native.answer).not.toHaveBeenCalled();
+  await publishPicture({ playing: true, presented_revision: 0, error: null });
+  expect(latest().media_ready).toBe(false);
+  await publishPicture({ playing: true, presented_revision: 1, error: null });
+  expect(latest().media_ready).toBe(true);
+  expect(view.queryByRole('status')).toBeNull();
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Return to Mac' })); });
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith();
+});
+
+it('closes the local window when its source returned it', async () => {
+  native.close.mockResolvedValue(undefined);
+  native.attach.mockResolvedValue({ session: appWindow(), language: 'en', native: waiting });
+  await openViewer();
+  await publishSession({ ...appWindow(), state: 'closed' });
+  expect(native.close).toHaveBeenCalledOnce();
+  expect(native.stop).not.toHaveBeenCalled();
+});
+
+it('reports a failed independent window without giving a four-track offer to the page', async () => {
+  native.attach.mockResolvedValue({ session: { ...appWindow(), offer_sdp: 'four tracks' }, language: 'en',
+    native: { ...waiting, sequence: 1, error: 'window_presentation_unavailable' } });
+  const view = await openViewer();
+  expect(Peer.instances).toHaveLength(0);
+  expect(native.answer).not.toHaveBeenCalled();
+  expect(native.stop).toHaveBeenCalledExactlyOnceWith(false);
+  const error = 'Could not open this window. Check the graphics driver and try again.';
+  expect(view.getByRole('alert').textContent).toBe(error);
+  await publishSession({ ...appWindow(), state: 'closed' });
+  expect(native.close).not.toHaveBeenCalled();
+  expect(view.getByRole('alert').textContent).toBe(error);
+  await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Close' })); });
+  expect(native.stop).toHaveBeenCalledTimes(2);
+});

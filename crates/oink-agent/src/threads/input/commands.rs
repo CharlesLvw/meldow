@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 const ACTION_CAPACITY: usize = 1024;
-const LOCAL_STATE_CAPACITY: usize = 28;
+const LOCAL_STATE_CAPACITY: usize = 28 + oink_foundation::window_share::WINDOW_SLOTS;
 const STATE_CAPACITY: usize = LOCAL_STATE_CAPACITY + 2 * oink_protocol::v1::limits::MEMBERS;
 
 type StateKey = (u8, Option<oink_foundation::DeviceId>);
@@ -18,7 +18,11 @@ type StateKey = (u8, Option<oink_foundation::DeviceId>);
 fn state_key(command: &InputCommand) -> Option<StateKey> {
     use InputCommand::*;
     let kind = match command {
-        WindowShareRelease { .. } => 24,
+        // Returning four windows may enqueue their releases in one turn.
+        // Do not overwrite the focused window's release with a sibling's.
+        WindowShareRelease { session_id } => {
+            oink_foundation::window_share::independent_slot(session_id).map_or(24, |slot| 28 + slot as u8)
+        }
         WindowShareSource { .. } => 25,
         WindowShareSurface { .. } => 26,
         WindowShareOutput(_) => 27,
@@ -245,6 +249,18 @@ mod tests {
             device_id,
             nonce: [1; 16],
         }
+    }
+
+    #[test]
+    fn independent_releases_for_all_tracks_survive_a_shared_queue_marker() {
+        let commands = Commands::new();
+        for slot in [3, 0, 1, 1, 2] {
+            commands.push(InputCommand::WindowShareRelease {
+                session_id: format!("af{:022x}000001a{slot}", 15),
+            });
+        }
+        assert_eq!(commands.queue_len(), 1);
+        assert_eq!(commands.take_state().len(), 4);
     }
 
     #[test]

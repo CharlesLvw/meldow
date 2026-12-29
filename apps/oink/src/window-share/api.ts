@@ -2,7 +2,7 @@ import { call } from '../api/client';
 import { transport } from '../api/transport';
 import type { DisplayDirections } from './extendScreen';
 import type { PresentedRate } from './presented';
-import type { NativeStatus, ViewerBounds, WindowSession } from './types';
+import type { NativeStatus, SharedWindow, ViewerBounds, WindowSession } from './types';
 
 export interface DisplayAccess { peer: string; scope: string; allowed: boolean }
 
@@ -14,6 +14,11 @@ export const windowShare = {
   request: (peer: string) => call<WindowSession>('window_share_request', { peer }),
   /** Opens an empty extended display shown on `peer`. */
   start: (peer: string) => call<WindowSession>('window_share_start', { peer }),
+  independentPeers: () => call<string[]>('independent_peers'),
+  independentStart: (peer: string) => call<WindowSession>('independent_start', { peer }),
+  independentWindows: () => call<SharedWindow[]>('independent_windows'),
+  independentSend: (peer: string, { id, pid }: SharedWindow) =>
+    call<null>('independent_send', { peer, id, pid }),
   sessions: () => call<WindowSession[]>('window_share_sessions'),
   stop: (sessionId: string) => call<null>('window_share_stop', { session_id: sessionId }),
 };

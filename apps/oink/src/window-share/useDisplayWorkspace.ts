@@ -61,14 +61,21 @@ function explainNotifications() {
   });
 }
 
+// The host owns the virtual display. It is a local control, never a draggable window.
+const HOST_WINDOW_ID = 0xffffffff;
+
 function isLive(session: WindowSession) {
-  return session.display && (session.state === 'connecting' || session.state === 'ready');
+  return session.state === 'connecting' || session.state === 'ready';
 }
 
 export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', devices: readonly Device[],
   permissions: readonly PermissionItem[] = []) {
   const [live, setLive] = useState<ReadonlyMap<string, WindowSession>>(new Map());
   const [status, setStatus] = useState<ReadonlyMap<string, DisplayDirections>>(new Map());
+  const [independentPeers, setIndependentPeers] = useState<readonly string[]>([]);
+  const [windowPeer, setWindowPeer] = useState<string | null>(null);
+  const managingPeer = useRef<string | null>(null);
+  managingPeer.current = windowPeer;
   const [lookup, setLookup] = useState<'checking' | 'unavailable' | 'ready'>('checking');
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<string | null>(null);
@@ -95,7 +102,15 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       if (event.type === 'emergency_stop') preparing.current?.abort();
       if (event.type !== 'window_share') return;
       const session = event.data.session;
-      if (!session.display) return;
+      // A rejected drop is a one-shot local notice. Keep the host open,
+      // and do not let the notice replace a newer snapshot or revive a closed host.
+      if (!session.display && session.direction === 'source' && session.state === 'ready'
+        && session.source_window.id === HOST_WINDOW_ID && session.error) {
+        if (managingPeer.current !== session.peer) toast.warning({
+          id: 'independent-window-drop', title: tr('未能发送窗口'), description: shareErrorText(session.error),
+        });
+        return;
+      }
       if (loading) changed.add(session.id);
       setLive(previous => {
         const next = new Map(previous);
@@ -104,7 +119,12 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
         return next;
       });
       if (session.state !== 'failed') return;
-      if (platform === 'mac' && session.direction === 'source' && needsScreenRecording(session.error)) askScreenRecording();
+      if (!session.display) {
+        if (session.direction === 'source') toast.danger({
+          title: tr('独立窗口已中断'),
+          description: session.error ? shareErrorText(session.error) : tr('窗口连接已中断'),
+        });
+      } else if (platform === 'mac' && session.direction === 'source' && needsScreenRecording(session.error)) askScreenRecording();
       else toast.danger({
         title: tr('扩展屏已中断'),
         description: session.error ? shareErrorText(session.error) : tr('窗口连接已中断'),
@@ -122,12 +142,30 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     return () => { active = false; unsubscribe(); preparing.current?.abort(); };
   }, [enabled, localDeviceId, platform]);
 
-  const sessions = [...live.values()];
+  const all = [...live.values()];
+  const sessions = all.filter(s => s.display);
+  const windows = all.filter(s => !s.display);
+  const host = windows.find(s => s.direction === 'source' && s.source_window.id === HOST_WINDOW_ID);
+  const canStart = platform === 'mac' && !pending && !live.size && !devices.some(d => d.group === 'self' && d.paused);
+  const canOpen = host ? [host.peer] : !canStart ? [] : devices
+    .filter(d => d.os === 'win' && d.group === 'online' && !d.paused && independentPeers.includes(d.id))
+    .map(d => d.id);
+  const independent = {
+    peers: canOpen,
+    host,
+    sent: windows.filter(s => s.direction === 'source' && s.source_window.id !== HOST_WINDOW_ID && s.peer === host?.peer),
+    selected: windowPeer && canOpen.includes(windowPeer) ? windowPeer : null,
+    select: setWindowPeer,
+    busy: windows.length > 0,
+  };
+  useEffect(() => {
+    if (windowPeer && !independent.selected) setWindowPeer(null);
+  }, [windowPeer, independent.selected]);
   const sharing = platform === 'mac' && sessions.some(s => s.direction === 'source' && s.state === 'ready');
   useEffect(() => { if (sharing) explainNotifications(); }, [sharing]);
   // Updating a video frame must not cause a new profile query. Binding, closing
   // or replacing a display, on the other hand, can change native editability.
-  const binding = JSON.stringify(sessions.map(s => [s.id, s.state, s.source_display_key, s.peer, s.geometry.rect.width, s.geometry.rect.height]));
+  const binding = JSON.stringify([...sessions, ...(host ? [host] : [])].map(s => [s.id, s.state, s.source_display_key, s.peer, s.geometry.rect.width, s.geometry.rect.height]));
   const previousBinding = useRef('[]');
   useEffect(() => {
     if (!enabled || previousBinding.current === binding) return;
@@ -138,6 +176,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
 
   useEffect(() => {
     setStatus(new Map());
+    setIndependentPeers([]);
     if (!enabled || !peers) { setLookup('ready'); return; }
     const ids = peers.split(',');
     let active = true;
@@ -151,6 +190,13 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
         timer = setTimeout(refresh, delay);
         delay = Math.min(delay * 2, 5000);
       };
+      if (platform === 'mac') {
+        void windowShare.independentPeers().then(compatible => {
+          if (active && current === request) setIndependentPeers(compatible ?? []);
+        }).catch(() => {
+          if (active && current === request) setIndependentPeers([]);
+        });
+      }
       void windowShare.directions().then(rows => {
         if (!active || current !== request) return;
         const next = new Map(rows.map(row => [row.peer, row]));
@@ -182,7 +228,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       window.removeEventListener('focus', refresh);
       off();
     };
-  }, [enabled, peers, localDeviceId]);
+  }, [enabled, peers, localDeviceId, platform]);
 
   const windowsSource = platform === 'win' && [...status.values()].some(row => row.give.state !== 'not_offered');
   useEffect(() => {
@@ -248,6 +294,10 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
 
   const start = (id: string, direction: DisplayDirection) => {
     if (!enabled || starting.current) return;
+    if (windows.length) {
+      toast.info({ title: tr('请先停止独立窗口或扩展屏，再开始新的共享。') });
+      return;
+    }
     if (sessions.length) {
       toast.info({ title: tr('已有扩展屏正在使用，请先停止当前扩展。') });
       return;
@@ -279,6 +329,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
   };
   const active = new Set(sessions.map(s => s.peer));
-  return { status, lookup, active, start, stop, grants, saving, setAccess, pending, driverPrompt,
+  return { status, lookup, active, start, stop, grants, saving, setAccess, pending, driverPrompt, independent,
     live: { localDeviceId, sessions } } as const;
 }

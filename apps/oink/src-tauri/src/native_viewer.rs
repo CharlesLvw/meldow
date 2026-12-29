@@ -1,12 +1,15 @@
-//! Shows an extended display without the page's video element: frames go from
-//! the network receiver straight to the GPU decoder and a picture window on
-//! top of the page. If native presentation cannot start, the page's own WebRTC
-//! receiver shows the stream.
+//! Frames go from the network receiver straight to the GPU decoder and a
+//! picture window above the page. Extended displays can fall back to the
+//! page's WebRTC receiver. Independent windows share a native connection.
+
+mod cadence;
+mod group;
+pub(crate) use group::WindowGroup;
 
 use oink_foundation::window_share::WindowGeometry;
 use oink_present::{CursorBitmap, CursorOverlay, Event, Frame, Presenter, Rect, Stats, Window};
 use oink_video::cursor::{CursorBitmap as SourceBitmap, CursorSample};
-use oink_video::receiver::{ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters};
+use oink_video::receiver::{ErrorCallback, FrameCallback, ReceivedFrame, Receiver, ReceiverCounters, WindowTrack};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -75,6 +78,7 @@ struct State {
     /// The first failure; presentation does not resume after one.
     error: Option<String>,
     cursor: CursorState,
+    cadence: cadence::Cadence,
     /// What the page was last told.
     status: Status,
     closed: bool,
@@ -156,6 +160,7 @@ struct Shared {
     state: Mutex<State>,
     cursor_presenter: OnceLock<Weak<Presenter>>,
     visible: AtomicBool,
+    media: OnceLock<Weak<Media>>,
 }
 
 impl Shared {
@@ -217,15 +222,57 @@ pub(crate) struct GeometrySink(Arc<Shared>);
 impl GeometrySink {
     /// A picture of the previous geometry no longer counts.
     pub fn changed(&self, geometry: WindowGeometry) {
-        self.0.update(|state| state.geometry = geometry);
+        self.0.update(|state| {
+            if geometry.revision > state.geometry.revision
+                || (geometry.revision == state.geometry.revision && state.geometry.rtp_timestamp.is_none())
+            {
+                state.geometry = geometry;
+            }
+        });
+        // The first keyframe may have reached the track before signaling
+        // delivered its RTP anchor. Until then a reused slot stays blank.
+        if let Some(media) = self.0.media.get().and_then(Weak::upgrade)
+            && let Media::Track(track) = media.as_ref()
+            && let Some(anchor) = lock(&self.0.state).geometry.rtp_timestamp
+        {
+            track.update_anchor(anchor);
+        }
     }
+}
+
+/// WebRTC feedback and accounting are per video track, even when the
+/// underlying peer connection is shared.
+enum Media {
+    Display(Receiver),
+    Track(WindowTrack),
+}
+
+impl Media {
+    fn request_keyframe(&self) {
+        match self {
+            Self::Display(receiver) => receiver.request_keyframe(),
+            Self::Track(track) => track.request_keyframe(),
+        }
+    }
+
+    fn counters(&self) -> ReceiverCounters {
+        match self {
+            Self::Display(receiver) => receiver.counters(),
+            Self::Track(track) => track.counters(),
+        }
+    }
+}
+
+pub(crate) struct Subscription {
+    pub group: Arc<WindowGroup>,
+    pub slot: usize,
 }
 
 /// One session's receiver and presenter.
 pub(crate) struct NativeViewer {
     shared: Arc<Shared>,
     presenter: Arc<Presenter>,
-    receiver: Arc<Receiver>,
+    receiver: Arc<Media>,
 }
 
 impl NativeViewer {
@@ -237,8 +284,10 @@ impl NativeViewer {
         label: &str,
         window: Window,
         geometry: WindowGeometry,
-        offer: &str,
-    ) -> anyhow::Result<(Self, String)> {
+        offer: Option<&str>,
+        subscription: Option<Subscription>,
+    ) -> anyhow::Result<(Self, Option<String>)> {
+        let independent = subscription.is_some();
         let shared = Arc::new(Shared {
             app: app.clone(),
             label: label.to_owned(),
@@ -247,15 +296,15 @@ impl NativeViewer {
                 picture: None,
                 error: None,
                 cursor: CursorState::default(),
+                cadence: cadence::Cadence::default(),
                 status: Status::default(),
                 closed: false,
             }),
             cursor_presenter: OnceLock::new(),
             visible: AtomicBool::new(false),
+            media: OnceLock::new(),
         });
-        let keyframes: Arc<OnceLock<Weak<Receiver>>> = Arc::new(OnceLock::new());
         let events = Arc::clone(&shared);
-        let wanted = Arc::clone(&keyframes);
         let started = tauri::async_runtime::spawn_blocking(move || {
             Presenter::start(
                 window,
@@ -265,6 +314,9 @@ impl NativeViewer {
                         height,
                         rtp_timestamp,
                     } => events.update(|state| {
+                        if events.visible.load(Ordering::Relaxed) {
+                            state.cadence.presented(Instant::now());
+                        }
                         state.picture = Some(Picture {
                             width,
                             height,
@@ -272,15 +324,17 @@ impl NativeViewer {
                         });
                     }),
                     Event::KeyframeNeeded => {
-                        if let Some(receiver) = wanted.get().and_then(Weak::upgrade) {
+                        if let Some(receiver) = events.media.get().and_then(Weak::upgrade) {
                             receiver.request_keyframe();
                         }
                     }
                     Event::Failed(error) => {
-                        // This machine decodes or presents unreliably: stay on the page's receiver from now on.
-                        UNAVAILABLE.store(true, Ordering::Relaxed);
-                        tracing::warn!(view = %events.label, %error,
-                            "native extended display presentation failed; later sessions use the page's receiver");
+                        // A single failed track must not force every extended
+                        // display on this machine onto the page receiver.
+                        if !independent {
+                            UNAVAILABLE.store(true, Ordering::Relaxed);
+                        }
+                        tracing::warn!(view = %events.label, %error, "native presentation failed");
                         events.fail(error);
                     }
                 }),
@@ -292,12 +346,13 @@ impl NativeViewer {
             Err(error) => {
                 // No hardware decoder, no device, or a start that timed out:
                 // do not make every later session wait for the same answer.
-                UNAVAILABLE.store(true, Ordering::Relaxed);
+                if !independent {
+                    UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
                 return Err(error.context("this machine cannot present natively"));
             }
         };
         let frames = Arc::downgrade(&presenter);
-        let failed = Arc::clone(&shared);
         let on_frame: FrameCallback = Arc::new(move |frame: ReceivedFrame| {
             if let Some(presenter) = frames.upgrade() {
                 presenter.submit(Frame {
@@ -311,28 +366,40 @@ impl NativeViewer {
                 });
             }
         });
-        let on_error: ErrorCallback = Arc::new(move |error| failed.fail(error));
-        let (receiver, answer) = if presenter.cursor_available() {
-            let _ = shared.cursor_presenter.set(Arc::downgrade(&presenter));
-            let cursor = Arc::clone(&shared);
-            Receiver::answer_with_cursor(
-                offer,
-                on_frame,
-                on_error,
-                Arc::new(move |sample| cursor.update_cursor(sample)),
-            )
-            .await?
+        let (receiver, answer) = if let Some(Subscription { group, slot }) = subscription {
+            let (track, answer) = group.attach(slot, &shared, offer, on_frame).await?;
+            (Media::Track(track), answer)
         } else {
-            Receiver::answer(offer, on_frame, on_error).await?
+            let offer = offer.ok_or_else(|| anyhow::anyhow!("the extended display has no offer"))?;
+            let failed = Arc::clone(&shared);
+            let on_error: ErrorCallback = Arc::new(move |error| failed.fail(error));
+            let (receiver, answer) = if presenter.cursor_available() {
+                let _ = shared.cursor_presenter.set(Arc::downgrade(&presenter));
+                let cursor = Arc::clone(&shared);
+                Receiver::answer_with_cursor(
+                    offer,
+                    on_frame,
+                    on_error,
+                    Arc::new(move |sample| cursor.update_cursor(sample)),
+                )
+                .await?
+            } else {
+                Receiver::answer(offer, on_frame, on_error).await?
+            };
+            (Media::Display(receiver), Some(answer))
         };
         let receiver = Arc::new(receiver);
-        let _ = keyframes.set(Arc::downgrade(&receiver));
+        let _ = shared.media.set(Arc::downgrade(&receiver));
         tauri::async_runtime::spawn(report(
             Arc::downgrade(&shared),
             Arc::downgrade(&presenter),
             Arc::downgrade(&receiver),
         ));
-        tracing::info!(view = label, "extended display is presented natively");
+        if independent {
+            tracing::info!(view = label, "independent window is presented natively");
+        } else {
+            tracing::info!(view = label, "extended display is presented natively");
+        }
         Ok((
             Self {
                 shared,
@@ -361,7 +428,9 @@ impl NativeViewer {
     pub fn place(&self, rect: Option<Rect>, shown: bool, toolbar_top: Option<i32>) {
         let status = self.status();
         let visible = rect.is_some() && shown && status.playing && status.error.is_none();
-        self.shared.visible.store(visible, Ordering::Relaxed);
+        if self.shared.visible.swap(visible, Ordering::Relaxed) && !visible {
+            lock(&self.shared.state).cadence.hidden();
+        }
         match rect {
             Some(rect) => {
                 self.presenter.place(rect, visible);
@@ -381,8 +450,14 @@ impl NativeViewer {
         let Self {
             presenter, receiver, ..
         } = self;
+        // Retire callbacks before a different window can attach to this slot.
+        if let Media::Track(track) = receiver.as_ref() {
+            track.detach();
+        }
         tauri::async_runtime::spawn(async move {
-            receiver.close().await;
+            if let Media::Display(display) = receiver.as_ref() {
+                display.close().await;
+            }
             drop(presenter);
         });
     }
@@ -406,8 +481,10 @@ fn playback_pressure(stats: &Stats, received: u64, seconds: f64, visible: bool) 
 }
 
 /// Logs measured rates and per-stage delays once per window while the session lives.
-async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak<Receiver>) {
-    let mut previous = (Instant::now(), ReceiverCounters::default());
+async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak<Media>) {
+    // Reused window slots keep cumulative counters for the life of the connection.
+    let initial = receiver.upgrade().map(|media| media.counters()).unwrap_or_default();
+    let mut previous = (Instant::now(), initial);
     loop {
         tokio::time::sleep(REPORT_WINDOW).await;
         let (Some(shared), Some(presenter), Some(receiver)) =
@@ -416,17 +493,25 @@ async fn report(shared: Weak<Shared>, presenter: Weak<Presenter>, receiver: Weak
             return;
         };
         let stats = presenter.take_stats();
+        let intervals = lock(&shared.state).cadence.take();
+        let (gaps, p95, long_gaps) = cadence::summarize(intervals);
         let current = (Instant::now(), receiver.counters());
         let seconds = current.0.duration_since(previous.0).as_secs_f64().max(0.001);
         let (a, b) = (previous.1, current.1);
         let received = b.assembly.frames.saturating_sub(a.assembly.frames);
         let visible = shared.visible.load(Ordering::Relaxed);
         let overloaded = playback_pressure(&stats, received, seconds, visible);
-        receiver.set_playback_pressure(overloaded);
+        if let Media::Display(display) = receiver.as_ref() {
+            display.set_playback_pressure(overloaded);
+        }
         let pair = |mean: f64, max: f64| format!("{mean:.1}/{max:.1}");
         tracing::info!(
             view = %shared.label,
+            independent = matches!(receiver.as_ref(), Media::Track(_)),
             refresh_hz = presenter.refresh_hz(),
+            picture_intervals = gaps,
+            picture_interval_p95_ms = %format!("{p95:.2}"),
+            picture_intervals_over_33ms = long_gaps,
             visible,
             overloaded,
             window_ms = (seconds * 1000.0).round() as u64,
@@ -554,6 +639,7 @@ mod tests {
             picture: None,
             error: None,
             cursor: CursorState::default(),
+            cadence: cadence::Cadence::default(),
             status: Status::default(),
             closed: false,
         };

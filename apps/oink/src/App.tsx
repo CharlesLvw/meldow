@@ -61,6 +61,7 @@ import type { SectionId } from './settings/schema';
 import { problemText, tr, useLanguage } from './i18n';
 import { version } from './version';
 import { useDisplayWorkspace } from './window-share/useDisplayWorkspace';
+import { IndependentAction, IndependentDialog } from './window-share/IndependentWindows';
 import { DisplaySourceSetup } from './window-share/DisplaySourceSetup';
 import './settings/settings.css';
 import { distinguishDevices } from './workspace/labels';
@@ -585,7 +586,7 @@ export function App() {
     };
     useEffect(() => {
         const key = (event: KeyboardEvent) => {
-            if (onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
+            if (onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || display.independent.selected || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
             if (event.key.toLowerCase() === 'z') { event.preventDefault(); void travel(event.shiftKey ? 'redo' : 'undo'); }
             else if (event.ctrlKey && event.key.toLowerCase() === 'y') { event.preventDefault(); void travel('redo'); }
         };
@@ -672,7 +673,10 @@ export function App() {
         onGameMode: (id, mode) => { void invoke(id, 'game', mode); }, onSpeaker: speaker, onMicrophone: microphone, onGrantPermission: grantDevicePermission,
         onPause: (id, paused) => { void invoke(id, 'pause', paused); }, onLeave: setLeaveId,
         onEditAddress: id => { const device=devices.find(d=>d.id===id); if(device)void address.open(device); },
-        onExtendScreen: view === 'main' ? display.start : undefined,
+        onExtendScreen: view === 'main' && !display.independent.busy ? display.start : undefined,
+        windowPeers: display.independent.peers,
+        onWindows: display.independent.select,
+        hostingWindows: !!display.independent.host,
         onStopExtendScreen: display.stop,
         activeExtendedScreens: display.active,
         extendScreenStatus: display.status,
@@ -748,7 +752,8 @@ export function App() {
               {/* Two screens with arrows closing their gap: compaction after a manual edit. */}
               <Tooltip interactive={false} placement="bottom" content={tr('自动靠拢')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('自动靠拢')} aria-pressed={compactLayout} disabled={savingLayout} onClick={toggleCompact}><CompactIcon/></Button></Tooltip>
             </div>
-            <DisplayAction display={display} devices={devices}/>
+            <IndependentAction control={display.independent} devices={devices}/>
+            {!display.independent.busy && <DisplayAction display={display} devices={devices}/>}
           </header>
           <div className="disp__canvas" ref={canvas} aria-busy={savingLayout}>
             <Arrangement platform={platform}
@@ -773,6 +778,8 @@ export function App() {
         {view === 'main' && <UpgradeDialog container={winEl} covered={onboarding || !state.overview}/>}
         {view === 'main' && <CreateProfileDialog open={createOpen} state={profiles} container={winEl} onClose={() => setCreateOpen(false)} onSubmit={createProfile}/>}
         <FileProviderDialog {...fileProvider.dialog} container={winEl}/>
+        {view === 'main' && display.independent.selected && <IndependentDialog key={display.independent.selected}
+          control={display.independent} peer={display.independent.selected} devices={devices} permissions={state.permissions} container={winEl}/>}
         {view === 'main' && display.driverPrompt && <DisplaySourceSetup {...display.driverPrompt} container={winEl}/>}
         <QuitDialog pendingOperations={[...controlTargets.values()].reduce((count,actions)=>count+actions.length,0)} open={quitAsk} container={winEl} onCancel={() => setQuitAsk(false)} onQuit={() => { void shell.quit().catch(fail); }}/>
         <LeaveDialog device={devices.find(d => d.id === leaveId) ?? null} container={winEl} onCancel={() => setLeaveId(null)} onConfirm={() => { const d = devices.find(d => d.id === leaveId); if (d)

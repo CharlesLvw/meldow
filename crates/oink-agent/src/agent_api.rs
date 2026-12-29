@@ -906,6 +906,43 @@ impl AgentApi for Node {
             .ok_or_else(|| unavailable("Window sharing is not running"))?
             .start(self, peer.0)
     }
+    fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.independent_peers().into_iter().map(DeviceKey::from).collect())
+            .unwrap_or_default())
+    }
+    fn independent_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .independent_start(peer.0)
+    }
+    fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
+        #[cfg(target_os = "macos")]
+        if env!("OINK_RELEASE_VERSION").ends_with("-test") && self.inner.native_services {
+            if permission_state(self, PermissionKind::Accessibility) != PermissionState::Granted {
+                return Err(command_err("accessibility_required".into()));
+            }
+            if permission_state(self, PermissionKind::ScreenRecording) != PermissionState::Granted {
+                return Err(command_err("screen_recording_permission_required".into()));
+            }
+            return oink_video::capture::windows().map_err(|error| unavailable(error.to_string()));
+        }
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
+    fn independent_send(&self, peer: DeviceKey, id: u32, pid: i32) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .independent_send(peer.0, id, pid)
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())
     }

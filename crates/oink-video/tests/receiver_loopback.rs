@@ -552,3 +552,6 @@ async fn sustained_large_pictures_keep_their_frame_order_and_clock() -> Result<(
     );
     link.close().await
 }
+
+#[path = "support/window_tracks.rs"]
+mod window_tracks;

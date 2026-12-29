@@ -22,7 +22,7 @@ export interface WindowSession {
   state: 'connecting' | 'ready' | 'closed' | 'failed';
   offer_sdp: string | null;
   error: string | null;
-  /** True for a whole extended display, false for a legacy window share. */
+  /** True for a whole extended display, false for individual windows. */
   display: boolean;
   /** Native display key on the desktop source, valid for this live session only. */
   source_display_key?: string | null;

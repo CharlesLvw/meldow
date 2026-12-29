@@ -2,10 +2,11 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
-use crate::native_viewer::{self, NativeViewer};
+use crate::native_viewer::{self, NativeViewer, Subscription, WindowGroup};
 use oink_agent::api::{AgentApi, ApiError, PermissionKind};
 use oink_foundation::window_share::{
-    ViewerSize, WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface,
+    ViewerSize, WindowDirection, WindowRect, WindowSession, WindowState, WindowSurface, independent_group,
+    independent_slot,
 };
 use oink_video::receiver::LocalNetworkBlocked;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,9 @@ pub(crate) struct Viewers {
 
 struct Entry {
     session: WindowSession,
+    // A pending sibling already owns the connection, even if the first
+    // viewer closes before that sibling's WebView finishes loading.
+    group: Option<Arc<WindowGroup>>,
     generation: u32,
     bounds: Option<ContentBounds>,
     last_rect: Option<WindowRect>,
@@ -39,6 +43,9 @@ struct Entry {
     refresh_hz: u32,
     #[cfg(windows)]
     display_watch: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Minimize/restore can leave a WebView suspended, without a DOM notification.
+    #[cfg(windows)]
+    reported_visible: Option<bool>,
     /// Receives and presents the stream natively instead of the page.
     native: Option<NativeViewer>,
     /// A native start is in flight; a second attach must not start another.
@@ -187,16 +194,32 @@ pub(crate) fn preparing(app: &AppHandle, label: &str, generation: u32) -> Option
 
 pub(crate) fn creation_failed(app: &AppHandle, label: &str) {
     let entry = app.state::<Viewers>().entries.lock().unwrap().remove(label);
-    if let Some(mut entry) = entry
-        && let Ok(api) = api(app)
-    {
+    if let Some(mut entry) = entry {
         if let Some(native) = entry.native.take() {
             native.close();
         }
-        tauri::async_runtime::spawn_blocking(move || {
-            let _ = api.window_share_stop(entry.session.id);
-        });
+        if let Ok(api) = api(app) {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = api.window_share_stop(entry.session.id);
+            });
+        }
     }
+}
+
+fn group_id(session: &WindowSession) -> Option<&str> {
+    if session.display {
+        None
+    } else {
+        independent_group(&session.id)
+    }
+}
+
+fn shares_receiver(a: &WindowSession, b: &WindowSession) -> bool {
+    a.peer == b.peer && group_id(a).is_some_and(|group| Some(group) == group_id(b))
+}
+
+fn awaiting_offer(session: &WindowSession) -> bool {
+    session.state == WindowState::Connecting && session.offer_sdp.is_none() && group_id(session).is_none()
 }
 
 pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
@@ -205,10 +228,10 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
     }
     // The requesting display waits for the source's offer. A connecting
     // placeholder has no media and must not open a blank native viewer.
-    if value.state == WindowState::Connecting && value.offer_sdp.is_none() {
+    if awaiting_offer(value) {
         return;
     }
-    let (label, create, native_geometry) = {
+    let (label, create, native_geometry, rename) = {
         let registry = app.state::<Viewers>();
         if registry
             .retired
@@ -224,21 +247,38 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
             .iter_mut()
             .find(|(_, e)| e.session.id == value.id && e.session.peer == value.peer)
         {
+            let rename = entry.group.is_some() && entry.session.source_window.title != value.source_window.title;
             entry.session = value.clone();
             let ended = matches!(value.state, WindowState::Closed | WindowState::Failed);
-            if ended && let Some(native) = entry.native.take() {
-                native.close();
+            if ended {
+                if let Some(native) = entry.native.take() {
+                    native.close();
+                }
+                entry.group = None;
             }
-            (label.clone(), false, entry.native.as_ref().map(NativeViewer::geometry))
+            (
+                label.clone(),
+                false,
+                entry.native.as_ref().map(NativeViewer::geometry),
+                rename,
+            )
         } else {
             if matches!(value.state, WindowState::Closed | WindowState::Failed) {
                 return;
             }
             let label = format!("viewer-{}", registry.next.fetch_add(1, Ordering::Relaxed) + 1);
+            let group = group_id(value).map(|_| {
+                entries
+                    .values()
+                    .filter(|other| shares_receiver(value, &other.session))
+                    .find_map(|other| other.group.clone())
+                    .unwrap_or_default()
+            });
             entries.insert(
                 label.clone(),
                 Entry {
                     session: value.clone(),
+                    group,
                     generation: 0,
                     bounds: None,
                     last_rect: None,
@@ -249,6 +289,8 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     refresh_hz: 0,
                     #[cfg(windows)]
                     display_watch: None,
+                    #[cfg(windows)]
+                    reported_visible: None,
                     native: None,
                     native_starting: false,
                     page_behind: false,
@@ -256,7 +298,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     toolbar_watch: None,
                 },
             );
-            (label, true, None)
+            (label, true, None, false)
         }
     };
     // Outside the registry's lock: a changed status refreshes the surface.
@@ -267,7 +309,15 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
         crate::shell::open_viewer(app, label.clone());
     }
     let _ = app.emit_to(EventTarget::webview_window(label.clone()), "viewer-session", value);
-    crate::app::on_main(app, move |app| refresh_surface(app, &label));
+    let title = rename.then(|| crate::shell::viewer_title(&value.source_window.title, &value.source_window.app_name));
+    crate::app::on_main(app, move |app| {
+        if let Some(title) = title
+            && let Some(window) = app.get_webview_window(&label)
+        {
+            let _ = window.set_title(&title);
+        }
+        refresh_surface(app, &label);
+    });
 }
 
 #[tauri::command]
@@ -278,7 +328,7 @@ pub(crate) async fn viewer_attach(
 ) -> Result<Attached, ApiError> {
     let current = session(&app, &window, generation)?;
     #[cfg(windows)]
-    if current.display
+    if (current.display || group_id(&current).is_some())
         && let Some(hwnd) = native_parent(&window)
     {
         watch_display(&app, window.label(), generation, hwnd);
@@ -297,7 +347,22 @@ pub(crate) async fn viewer_attach(
     {
         tracing::warn!(%error, "could not localize extended display title");
     }
-    let native = attach_native(&app, &window).await;
+    let mut native = attach_native(&app, &window).await;
+    let current = if group_id(&current).is_some() {
+        // The source may already have returned this window during startup.
+        // Never give a four-track offer to the page's single-track receiver.
+        let latest = session(&app, &window, generation)?;
+        native.get_or_insert_with(|| {
+            if matches!(latest.state, WindowState::Closed | WindowState::Failed) {
+                native_viewer::Status::default()
+            } else {
+                native_viewer::Status::failed(WINDOW_PRESENTATION_UNAVAILABLE)
+            }
+        });
+        latest
+    } else {
+        current
+    };
     Ok(Attached {
         session: current,
         language,
@@ -379,7 +444,18 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 _ = &mut stopped => return,
                 _ = interval.tick() => {}
             }
-            let sample = tauri::async_runtime::spawn_blocking(move || display_hz(hwnd)).await;
+            let sample = tauri::async_runtime::spawn_blocking(move || {
+                use windows::Win32::{
+                    Foundation::HWND,
+                    UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
+                };
+                let handle = HWND(hwnd as _);
+                // SAFETY: Both queries only inspect window state and tolerate
+                // a window being destroyed between samples.
+                let visible = unsafe { IsWindowVisible(handle).as_bool() && !IsIconic(handle).as_bool() };
+                (display_hz(hwnd), visible)
+            })
+            .await;
             {
                 let registry = app.state::<Viewers>();
                 let mut entries = registry.entries.lock().unwrap();
@@ -390,13 +466,17 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 }) else {
                     return;
                 };
-                // Retain the previous reading through transient monitor changes.
-                let Ok(Some(hz)) = sample else { continue };
-                if hz == entry.refresh_hz {
+                let Ok((hz, visible)) = sample else { continue };
+                // Native events normally report the change immediately. If an
+                // update raced the Ready event, retry until the agent accepts it.
+                if let Some(hz) = hz
+                    && hz != entry.refresh_hz
+                {
+                    entry.refresh_hz = hz;
+                    tracing::info!(view = %label, refresh_hz = hz, "viewer monitor refresh changed");
+                } else if entry.group.is_none() || entry.reported_visible == Some(visible) {
                     continue;
                 }
-                entry.refresh_hz = hz;
-                tracing::info!(view = %label, refresh_hz = hz, "viewer monitor refresh changed");
             }
             let current = label.clone();
             crate::app::on_main(&app, move |app| refresh_surface(app, &current));
@@ -409,6 +489,7 @@ const NATIVE_START_PATIENCE: std::time::Duration = std::time::Duration::from_sec
 
 /// What the page is told when macOS keeps this program from the local network.
 const LOCAL_NETWORK_REQUIRED: &str = "local_network_permission_required";
+const WINDOW_PRESENTATION_UNAVAILABLE: &str = "window_presentation_unavailable";
 
 /// Starts native presentation for a session that is still waiting for its
 /// answer, or reports the one already running. `None` leaves the stream to
@@ -416,7 +497,7 @@ const LOCAL_NETWORK_REQUIRED: &str = "local_network_permission_required";
 async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native_viewer::Status> {
     let label = window.label().to_owned();
     let waiting_since = std::time::Instant::now();
-    let session = loop {
+    let (session, subscription) = loop {
         {
             let registry = app.state::<Viewers>();
             let mut entries = registry.entries.lock().unwrap();
@@ -427,14 +508,26 @@ async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native
             if !entry.native_starting {
                 if entry.closing
                     || !native_viewer::allowed()
-                    || !entry.session.display
-                    || entry.session.state != WindowState::Connecting
-                    || entry.session.offer_sdp.is_none()
+                    || matches!(entry.session.state, WindowState::Closed | WindowState::Failed)
                 {
                     return None;
                 }
+                let subscription = if let Some(group) = &entry.group {
+                    Some(Subscription {
+                        group: Arc::clone(group),
+                        slot: independent_slot(&entry.session.id)?,
+                    })
+                } else {
+                    if !entry.session.display
+                        || entry.session.state != WindowState::Connecting
+                        || entry.session.offer_sdp.is_none()
+                    {
+                        return None;
+                    }
+                    None
+                };
                 entry.native_starting = true;
-                break entry.session.clone();
+                break (entry.session.clone(), subscription);
             }
         }
         // A reloaded page attached while the first start is in flight: its
@@ -444,7 +537,7 @@ async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     };
-    let started = start_native(app, window, &label, &session).await;
+    let started = start_native(app, window, &label, &session, subscription).await;
     let (status, installed) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
@@ -471,7 +564,14 @@ async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native
                 if let Some(entry) = entry {
                     entry.native_starting = false;
                 }
-                if error.downcast_ref::<LocalNetworkBlocked>().is_some() {
+                if group_id(&session).is_some() {
+                    tracing::warn!(view = %label, error = %format!("{error:#}"),
+                        "independent window presentation could not start");
+                    (
+                        Some(native_viewer::Status::failed(WINDOW_PRESENTATION_UNAVAILABLE)),
+                        None,
+                    )
+                } else if error.downcast_ref::<LocalNetworkBlocked>().is_some() {
                     // The page's receiver belongs to the same program and would be refused too.
                     tracing::warn!(view = %label, "extended display needs local network access for this program");
                     (Some(native_viewer::Status::failed(LOCAL_NETWORK_REQUIRED)), None)
@@ -499,10 +599,11 @@ async fn start_native(
     window: &WebviewWindow,
     label: &str,
     current: &WindowSession,
+    subscription: Option<Subscription>,
 ) -> anyhow::Result<NativeViewer> {
     use anyhow::Context;
     let window = window.clone();
-    let offer = current.offer_sdp.as_deref().context("the session has no offer")?;
+    let offer = current.offer_sdp.as_deref();
     // The picture window belongs to the viewer window's thread; everything
     // after it must run elsewhere so that thread keeps answering messages.
     let (created, picture) = tokio::sync::oneshot::channel();
@@ -513,7 +614,11 @@ async fn start_native(
         let _ = created.send(picture);
     })?;
     let picture = picture.await.context("the viewer window closed")??;
-    let (native, answer) = NativeViewer::start(app, label, picture, current.geometry, offer).await?;
+    let (native, answer) = NativeViewer::start(app, label, picture, current.geometry, offer, subscription).await?;
+    let Some(answer) = answer else {
+        // Subsequent slots use the first window's connection.
+        return Ok(native);
+    };
     let api = api(app).map_err(|error| anyhow::anyhow!("{error:?}"));
     let id = current.id.clone();
     let delivered = match api {
@@ -545,13 +650,14 @@ pub(crate) async fn viewer_answer(
         return Err(invalid("answer exceeds the session limit"));
     }
     // One offer, one answer: a window that presents natively answers itself.
-    if app
-        .state::<Viewers>()
-        .entries
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .is_some_and(|entry| entry.native.is_some() || entry.native_starting)
+    if group_id(&current).is_some()
+        || app
+            .state::<Viewers>()
+            .entries
+            .lock()
+            .unwrap()
+            .get(window.label())
+            .is_some_and(|entry| entry.native.is_some() || entry.native_starting)
     {
         return Err(invalid("this viewer answers natively"));
     }
@@ -1015,6 +1121,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         let resize = requested_size(bounds, scale, pixels, entry.refresh_hz)
             .filter(|size| {
                 !entry.closing
+                    && (entry.group.is_none() || visible)
                     && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
                     && entry.sent_size != Some(*size)
             })
@@ -1064,8 +1171,16 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             .unwrap()
             .get(&label)
             .is_some_and(|entry| entry.surface_sequence == sequence);
-        if current && let Err(error) = api.window_share_surface(surface) {
+        if !current {
+            return;
+        }
+        if let Err(error) = api.window_share_surface(surface) {
             tracing::debug!(%error, "viewer surface was not accepted");
+        } else {
+            #[cfg(windows)]
+            if let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(&label) {
+                entry.reported_visible = Some(visible);
+            }
         }
     });
 }
@@ -1189,6 +1304,64 @@ mod full_screen_windows_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn application(id: String) -> WindowSession {
+        use oink_foundation::window_share::{WindowGeometry, WindowInfo};
+        let rect = bounds().rect;
+        WindowSession {
+            id,
+            peer: oink_foundation::DeviceId([1; 32]),
+            source_window: WindowInfo {
+                id: 1,
+                pid: 2,
+                app_name: "Editor".into(),
+                title: "Notes".into(),
+                rect,
+            },
+            geometry: WindowGeometry {
+                revision: 1,
+                rtp_timestamp: None,
+                rect,
+                width: 600,
+                height: 400,
+            },
+            direction: WindowDirection::Viewer,
+            state: WindowState::Connecting,
+            offer_sdp: None,
+            error: None,
+            display: false,
+            source_display_key: None,
+        }
+    }
+
+    #[test]
+    fn independent_tracks_share_only_their_own_peers_connection() {
+        let id = |generation, slot| format!("af{}{generation:06x}a{slot}", "1".repeat(22));
+        let mut first = application(id(0, 0));
+        first.offer_sdp = Some("offer".into());
+        for slot in 0..4 {
+            let sibling = application(id(1, slot));
+            assert!(shares_receiver(&first, &sibling));
+            assert!(!awaiting_offer(&sibling));
+            assert_eq!(independent_slot(&sibling.id), Some(slot));
+        }
+        let mut other = application(id(1, 0));
+        other.peer = oink_foundation::DeviceId([2; 32]);
+        assert!(!shares_receiver(&first, &other));
+        other.peer = first.peer;
+        other.id.replace_range(2..3, "2");
+        assert!(!shares_receiver(&first, &other));
+        other.id = first.id.clone();
+        other.display = true;
+        assert!(!shares_receiver(&first, &other));
+        assert!(awaiting_offer(&other));
+        let mut legacy = application("f".repeat(32));
+        assert!(!shares_receiver(&legacy, &legacy));
+        assert!(awaiting_offer(&legacy));
+        legacy.offer_sdp = Some("legacy window".into());
+        assert!(!awaiting_offer(&legacy));
+    }
+
     fn bounds() -> ContentBounds {
         ContentBounds {
             rect: WindowRect {

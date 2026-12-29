@@ -69,7 +69,7 @@ pub(super) fn source_paused(node: &Node) -> bool {
     state.paused || state.emergency || !lock(&node.inner.config).settings.screen_shared
 }
 
-fn peer_paused(node: &Node, peer: DeviceId) -> bool {
+pub(super) fn peer_paused(node: &Node, peer: DeviceId) -> bool {
     let Ok(config) = node.link_config() else { return false };
     let members = config.members();
     let Some(member) = members.members.iter().find(|m| m.device == peer && m.online) else {
@@ -165,7 +165,7 @@ impl Session {
 
 impl Owner {
     pub(super) fn request_display(&mut self, peer: DeviceId) -> ApiResult<WindowSession> {
-        if self.session.is_some() {
+        if self.session.is_some() || self.apps.active() {
             return Err(state_error(BUSY));
         }
         if !self.streams.display_source(peer) {
@@ -200,7 +200,7 @@ impl Owner {
             crate::display_driver::UNSUPPORTED
         } else if !self.node.allows_display_request(peer) {
             DENIED
-        } else if self.session.is_some() {
+        } else if self.session.is_some() || self.apps.active() {
             BUSY
         } else if self.begin(peer, Some(id.clone())).await.is_ok() {
             return;
@@ -307,6 +307,7 @@ mod tests {
         let handle = Handle {
             tx,
             snapshot: Default::default(),
+            catalog: Default::default(),
             directions: Default::default(),
             input: Default::default(),
             surface_generation: Default::default(),

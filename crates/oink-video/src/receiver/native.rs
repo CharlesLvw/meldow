@@ -1,6 +1,7 @@
 //! The WebRTC side of the receiver: answers the source's offer and turns the
 //! video track's packets into frames.
 
+mod windows;
 use super::assembly::{Assembler, AssemblyCounters, Frame, Output, Packet};
 use super::{CURSOR_SDP_HINT, h264};
 use crate::cursor::{CHANNEL_LABEL, CursorInbox, CursorMessage, CursorSample};
@@ -27,6 +28,8 @@ use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState, RTCPeerConnectionState,
     RTCSessionDescription, SettingEngineBuilder,
 };
+use windows::{Delivery, Target};
+pub use windows::{WindowReceiver, WindowTrack};
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Match rtc-interceptor's NACK send history. This H.264 track has no RTX
@@ -76,15 +79,32 @@ struct State {
     closed: AtomicBool,
     stopping: Notify,
     gathering: watch::Sender<bool>,
-    on_frame: FrameCallback,
+    slots: Vec<Arc<Slot>>,
     on_error: ErrorCallback,
     on_cursor: Option<CursorCallback>,
     playback_pressure: watch::Sender<bool>,
+    cursor_reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct Slot {
+    target: Target,
+    changed: Notify,
     /// The decoder cannot continue from the frames it was given.
     keyframe_wanted: Notify,
     counters: Mutex<ReceiverCounters>,
     reader: Mutex<Option<JoinHandle<()>>>,
-    cursor_reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Slot {
+    fn new(target: Target) -> Self {
+        Self {
+            target,
+            changed: Notify::new(),
+            keyframe_wanted: Notify::new(),
+            counters: Mutex::default(),
+            reader: Mutex::new(None),
+        }
+    }
 }
 
 impl State {
@@ -124,10 +144,15 @@ impl PeerConnectionEventHandler for Handler {
             return;
         }
         let state = Arc::clone(&self.0);
-        let mut reader = lock(&self.0.reader);
-        if reader.is_none() {
+        let ssrc = track.ssrcs().await.first().copied().unwrap_or_default();
+        let Some(index) = state.slots.iter().position(|slot| slot.target.accepts(ssrc)) else {
+            state.fail("unknown window video track");
+            return;
+        };
+        let mut reader = lock(&self.0.slots[index].reader);
+        if reader.is_none() && !state.closed.load(Ordering::Acquire) {
             *reader = Some(tokio::spawn(async move {
-                read_track(&state, track).await;
+                read_track(&state, &state.slots[index], track, ssrc).await;
                 state.fail("window video track ended");
             }));
         }
@@ -244,6 +269,16 @@ impl Receiver {
         on_error: ErrorCallback,
         on_cursor: Option<CursorCallback>,
     ) -> Result<(Self, String)> {
+        let slots = vec![Arc::new(Slot::new(Target::Display(on_frame)))];
+        Self::open(offer, slots, on_error, on_cursor).await
+    }
+
+    async fn open(
+        offer: &str,
+        slots: Vec<Arc<Slot>>,
+        on_error: ErrorCallback,
+        on_cursor: Option<CursorCallback>,
+    ) -> Result<(Self, String)> {
         ensure!(
             !offer.is_empty() && offer.len() <= MAX_SDP_BYTES,
             "invalid window video offer size"
@@ -258,13 +293,10 @@ impl Receiver {
             closed: AtomicBool::new(false),
             stopping: Notify::new(),
             gathering,
-            on_frame,
+            slots,
             on_error,
             on_cursor,
             playback_pressure: watch::channel(false).0,
-            keyframe_wanted: Notify::new(),
-            counters: Mutex::new(ReceiverCounters::default()),
-            reader: Mutex::new(None),
             cursor_reader: Mutex::new(None),
         });
         let mut media_engine = MediaEngine::default();
@@ -321,15 +353,17 @@ impl Receiver {
 
     async fn negotiate(&self, offer: &str) -> Result<String> {
         let advertise_cursor = self.state.on_cursor.is_some() && offer.lines().any(data_media_section);
-        self.connection
-            .add_transceiver_from_kind(
-                RtpCodecKind::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Recvonly,
-                    ..Default::default()
-                }),
-            )
-            .await?;
+        for _ in &self.state.slots {
+            self.connection
+                .add_transceiver_from_kind(
+                    RtpCodecKind::Video,
+                    Some(RTCRtpTransceiverInit {
+                        direction: RTCRtpTransceiverDirection::Recvonly,
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+        }
         let offer = RTCSessionDescription::offer(offer.to_owned()).context("invalid window video offer")?;
         self.connection.set_remote_description(offer).await?;
         let answer = self.connection.create_answer(None).await?;
@@ -372,7 +406,7 @@ impl Receiver {
 
     /// The decoder cannot continue: drop what is held and ask for a keyframe.
     pub fn request_keyframe(&self) {
-        self.state.keyframe_wanted.notify_one();
+        self.state.slots[0].keyframe_wanted.notify_one();
     }
 
     /// Report each completed playback window, even if the state is unchanged.
@@ -382,17 +416,19 @@ impl Receiver {
     }
 
     pub fn counters(&self) -> ReceiverCounters {
-        *lock(&self.state.counters)
+        *lock(&self.state.slots[0].counters)
     }
 
     /// Stops receiving and closes the peer connection. No error is reported for it.
     pub async fn close(&self) {
         self.state.closed.store(true, Ordering::Release);
         self.state.stopping.notify_waiters();
-        let reader = lock(&self.state.reader).take();
-        if let Some(reader) = reader {
-            reader.abort();
-            let _ = reader.await;
+        for slot in &self.state.slots {
+            let reader = lock(&slot.reader).take();
+            if let Some(reader) = reader {
+                reader.abort();
+                let _ = reader.await;
+            }
         }
         let cursor_reader = lock(&self.state.cursor_reader).take();
         if let Some(reader) = cursor_reader {
@@ -416,8 +452,10 @@ fn data_media_section(line: &str) -> bool {
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.state.closed.store(true, Ordering::Release);
-        if let Some(reader) = lock(&self.state.reader).take() {
-            reader.abort();
+        for slot in &self.state.slots {
+            if let Some(reader) = lock(&slot.reader).take() {
+                reader.abort();
+            }
         }
         if let Some(reader) = lock(&self.state.cursor_reader).take() {
             reader.abort();
@@ -449,8 +487,8 @@ fn offered_host(offer: &str) -> Result<SocketAddr> {
     bail!("no numeric UDP host candidate")
 }
 
-async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
-    let media_ssrc = track.ssrcs().await.first().copied().unwrap_or_default();
+async fn read_track(state: &State, slot: &Slot, track: Arc<dyn TrackRemote>, media_ssrc: u32) {
+    let mut delivery = slot.target.update(None);
     let mut assembler = Assembler::new();
     let mut counters = ReceiverCounters::default();
     let mut size = (0, 0);
@@ -462,9 +500,9 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
         if state.closed.load(Ordering::Acquire) {
             return;
         }
-        let keyframe_due = assembler
-            .waiting_for_keyframe()
-            .then(|| asked_at.map_or(started + FIRST_KEYFRAME_GRACE, |asked| asked + KEYFRAME_RETRY));
+        let keyframe_due = (delivery == Delivery::Waiting
+            || (delivery == Delivery::Playing && assembler.waiting_for_keyframe()))
+        .then(|| asked_at.map_or(started + FIRST_KEYFRAME_GRACE, |asked| asked + KEYFRAME_RETRY));
         let wake = assembler.deadline().into_iter().chain(keyframe_due).min();
         let mut outputs = tokio::select! {
             _ = &mut stopping => return,
@@ -488,7 +526,16 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
             _ = tokio::time::sleep_until(wake.unwrap_or(started).into()), if wake.is_some() => {
                 assembler.poll(Instant::now())
             }
-            _ = state.keyframe_wanted.notified() => {
+            _ = slot.changed.notified() => {
+                // The anchor can arrive in the middle of the first IDR of a
+                // reused track. Do not flush the packets already assembled.
+                delivery = slot.target.update(None);
+                if delivery == Delivery::Waiting {
+                    asked_at = Some(Instant::now());
+                }
+                continue;
+            }
+            _ = slot.keyframe_wanted.notified() => {
                 // A second decoder notification must not discard the new IDR
                 // already coming in. The retry timer covers a lost response.
                 if assembler.waiting_for_keyframe() {
@@ -499,7 +546,7 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
             }
         };
         let now = Instant::now();
-        if assembler.waiting_for_keyframe()
+        if (delivery == Delivery::Waiting || assembler.waiting_for_keyframe())
             && keyframe_due.is_some_and(|due| now >= due)
             && !outputs.iter().any(|output| matches!(output, Output::KeyframeNeeded))
         {
@@ -508,9 +555,14 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
         for output in outputs {
             let feedback: Box<dyn rtc::rtcp::Packet> = match output {
                 Output::Frame(frame) => {
-                    if let Err(error) = deliver(state, frame, &mut size) {
-                        state.fail(error.to_string());
-                        return;
+                    match convert(frame, &mut size) {
+                        Ok(frame) => {
+                            delivery = slot.target.update(Some(frame));
+                        }
+                        Err(error) => {
+                            state.fail(error.to_string());
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -523,6 +575,9 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
                     })
                 }
                 Output::KeyframeNeeded => {
+                    if delivery == Delivery::Idle {
+                        continue;
+                    }
                     asked_at = Some(now);
                     counters.keyframe_requests += 1;
                     Box::new(PictureLossIndication {
@@ -536,11 +591,11 @@ async fn read_track(state: &State, track: Arc<dyn TrackRemote>) {
             }
         }
         counters.assembly = assembler.counters();
-        *lock(&state.counters) = counters;
+        *lock(&slot.counters) = counters;
     }
 }
 
-fn deliver(state: &State, frame: Frame, size: &mut (u32, u32)) -> Result<()> {
+fn convert(frame: Frame, size: &mut (u32, u32)) -> Result<ReceivedFrame> {
     let Frame {
         mut unit,
         rtp_timestamp,
@@ -556,7 +611,7 @@ fn deliver(state: &State, frame: Frame, size: &mut (u32, u32)) -> Result<()> {
             unit.replace_sps(&immediate);
         }
     }
-    (state.on_frame)(ReceivedFrame {
+    Ok(ReceivedFrame {
         data: unit.data,
         rtp_timestamp,
         keyframe,
@@ -564,8 +619,7 @@ fn deliver(state: &State, frame: Frame, size: &mut (u32, u32)) -> Result<()> {
         height: size.1,
         first_packet,
         completed,
-    });
-    Ok(())
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

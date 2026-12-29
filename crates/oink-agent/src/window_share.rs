@@ -2,6 +2,7 @@
 //! A source shares one extended display per device: it starts empty, any
 //! number of windows move on and off it, and only stopping the share ends it.
 //! The first release permits one share per device; identities remain session scoped.
+mod independent;
 mod layout_restore;
 mod placement;
 mod request;
@@ -161,6 +162,21 @@ fn placeholder(peer: DeviceId, id: String, name: &str, direction: WindowDirectio
 
 type Reply<T> = std::sync::mpsc::SyncSender<ApiResult<T>>;
 enum Command {
+    IndependentStart {
+        peer: DeviceId,
+        reply: Reply<WindowSession>,
+    },
+    IndependentSend {
+        peer: DeviceId,
+        id: u32,
+        pid: i32,
+        reply: Reply<()>,
+    },
+    AppVisibility {
+        id: String,
+        visible: bool,
+        focused: bool,
+    },
     RequestDisplay {
         peer: DeviceId,
         reply: Reply<WindowSession>,
@@ -202,6 +218,7 @@ enum Command {
 pub(crate) struct Handle {
     tx: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
+    catalog: Arc<Mutex<independent::Catalog>>,
     directions: Arc<Mutex<Vec<DisplayDirections>>>,
     input: std::sync::Weak<crate::threads::input::InputThread>,
     surface_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -213,6 +230,11 @@ impl Handle {
         if self.tx.is_closed() {
             return Vec::new();
         }
+        let apps = lock(&self.catalog);
+        if !apps.views().is_empty() {
+            return apps.views().to_vec();
+        }
+        drop(apps);
         lock(&self.snapshot).sessions()
     }
     fn request<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> ApiResult<T> {
@@ -287,6 +309,9 @@ impl Handle {
         if !surface.valid() {
             return Err(invalid("Invalid viewer bounds"));
         }
+        if !session.display && independent_slot(&session.id).is_some() {
+            return self.app_surface(&session, surface);
+        }
         let _surface_gate = lock(&self.surface_gate);
         let generation = self
             .surface_generation
@@ -312,6 +337,9 @@ impl Handle {
     pub fn stop(&self, id: String) -> ApiResult<()> {
         if !valid_session_id(&id) {
             return Err(invalid("Invalid session"));
+        }
+        if self.app_stop(&id) {
+            return Ok(());
         }
         if !lock(&self.snapshot).stop(&id)? {
             return Ok(());
@@ -515,6 +543,7 @@ struct Owner {
     streams: WindowStreams,
     handle: Handle,
     session: Option<Session>,
+    apps: independent::Desk,
     retired: VecDeque<String>,
     updates: Arc<Mutex<CaptureUpdate>>,
     update_wake: Arc<tokio::sync::Notify>,
@@ -623,6 +652,9 @@ impl Owner {
     async fn begin(&mut self, peer: DeviceId, request_id: Option<String>) -> ApiResult<WindowSession> {
         if request::source_paused(&self.node) {
             return Err(state_error(request::PAUSED));
+        }
+        if self.apps.active() {
+            return Err(state_error(independent::BUSY));
         }
         if self.session.is_some() {
             return Err(state_error("Stop the active extended display first"));
@@ -870,6 +902,22 @@ impl Owner {
     }
     async fn command(&mut self, command: Command) {
         match command {
+            Command::IndependentStart { peer, reply } => {
+                let result = self.open_apps(peer).await;
+                let opened = result.is_ok();
+                if reply.send(result).is_err() && opened {
+                    self.close_apps(None, true).await;
+                }
+            }
+            Command::IndependentSend { peer, id, pid, reply } => {
+                let result = self.send_app(peer, id, pid, None).await;
+                let _ = reply.send(result);
+            }
+            Command::AppVisibility { id, visible, focused } => self.app_visibility(id, visible, focused),
+            Command::ViewerSize { id, size } if self.apps.active() => self.app_size(id, size),
+            Command::Answer { id, sdp, reply } if self.apps.active() => {
+                let _ = reply.send(self.answer_app(id, sdp).await);
+            }
             Command::RequestDisplay { peer, reply } => {
                 let result = self.request_display(peer);
                 let started = result.is_ok();
@@ -1012,6 +1060,20 @@ impl Owner {
         }
     }
     async fn receive(&mut self, peer: DeviceId, action: Action) {
+        if matches!(action, Action::AppOffer { .. } | Action::AppVisibility { .. }) || self.apps.active() {
+            if matches!(action, Action::Offer { .. } | Action::RequestDisplay { .. }) {
+                let _ = self.streams.send(
+                    peer,
+                    &Action::Close {
+                        id: action.id().into(),
+                        reason: Some(independent::BUSY.into()),
+                    },
+                );
+            } else {
+                self.app_receive(peer, action).await;
+            }
+            return;
+        }
         if let Action::RequestDisplay { id } = action {
             self.accept_request(peer, id).await;
             return;
@@ -1143,7 +1205,10 @@ impl Owner {
                 }
             }
             Action::Input { input } => self.receive_input(peer, input).await,
-            Action::Offer { .. } | Action::RequestDisplay { .. } => {}
+            Action::Offer { .. }
+            | Action::RequestDisplay { .. }
+            | Action::AppOffer { .. }
+            | Action::AppVisibility { .. } => {}
         }
     }
     /// Starts resizing the extended display to the latest viewer size, if needed.
@@ -1491,6 +1556,7 @@ pub(crate) fn start(
     let handle = Handle {
         tx,
         snapshot: Default::default(),
+        catalog: Default::default(),
         directions: Default::default(),
         input: Arc::downgrade(&input),
         surface_generation: Default::default(),
@@ -1504,6 +1570,7 @@ pub(crate) fn start(
         streams,
         handle: handle.clone(),
         session: None,
+        apps: Default::default(),
         retired: VecDeque::new(),
         updates: Default::default(),
         update_wake: update_wake.clone(),
@@ -1514,6 +1581,8 @@ pub(crate) fn start(
         let mut viewer_inputs = Vec::with_capacity(32);
         let mut bounds_check = tokio::time::interval(Duration::from_millis(200));
         bounds_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut app_poll = tokio::time::interval(Duration::from_millis(25));
+        app_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1526,6 +1595,7 @@ pub(crate) fn start(
             let mut check_bounds = false;
             tokio::select! {
                 _=stop.changed()=>break,
+                _=app_poll.tick(),if owner.apps.source_active()=>owner.poll_apps().await,
                 _=bounds_check.tick(), if watch_display => check_bounds = true,
                 _=tokio::time::sleep_until(drag_at.unwrap_or_else(Instant::now).into()), if drag_at.is_some()=>{},
                 _=tokio::time::sleep_until(resize_at.unwrap_or_else(tokio::time::Instant::now)), if resize_at.is_some()=>owner.apply_resize(),
@@ -1535,6 +1605,7 @@ pub(crate) fn start(
                 command=commands.recv()=>match command{Some(command)=>owner.command(command).await,None=>break},
                 count=inputs.recv_many(&mut viewer_inputs,32)=>{
                     if count == 0 {
+                        owner.close_apps(Some("Window input queue overflowed".into()),true).await;
                         owner.close(Some("Window input queue overflowed".into()),true).await;
                         let (tx,rx)=mpsc::channel(256);
                         inputs=rx;
@@ -1559,24 +1630,32 @@ pub(crate) fn start(
                 owner.close(Some(error.into()), true).await;
             }
             if paused {
+                owner.close_apps(None, true).await;
                 owner.streams.pause_changed(true);
                 owner.close(None, false).await;
             } else {
                 owner.streams.pause_changed(false);
             }
             *lock(&owner.handle.directions) = owner.streams.display_directions();
+            lock(&owner.handle.catalog).peers = owner.streams.independent_peers();
             for peer in owner.streams.take_closed() {
+                if owner.apps.peer() == Some(peer) {
+                    owner.close_apps(Some(request::INTERRUPTED.into()), false).await;
+                }
                 if owner.session.as_ref().is_some_and(|s| s.view.peer == peer) {
                     owner.close(Some(request::INTERRUPTED.into()), false).await;
                 }
             }
+            owner.check_apps().await;
             let actions = owner.streams.poll();
             // Input and a pending drag tail must not outrun the periodic
             // check. The native query reads a snapshot, never waits on AppKit.
             let check_bounds = check_bounds
                 || (watch_display && drag_at.is_some())
                 || actions.iter().any(|(_, action)| matches!(action, Action::Input { .. }));
-            let input_ready = !check_bounds || owner.sync_display_bounds().await;
+            // Independent sessions validate the selected window and its geometry
+            // on admission. Only desktop input needs the display bounds guard.
+            let input_ready = owner.apps.active() || !check_bounds || owner.sync_display_bounds().await;
             for (peer, action) in actions {
                 if input_ready || !matches!(action, Action::Input { .. }) {
                     owner.receive(peer, action).await;
@@ -1585,6 +1664,10 @@ pub(crate) fn start(
             // Retire old geometry before posting the batch. Flush the final
             // position even when the user holds still with the button down.
             for (peer, input) in viewer_inputs.drain(..) {
+                if owner.apps.active() {
+                    owner.app_output(peer, input).await;
+                    continue;
+                }
                 let Some(session) = owner.session.as_mut() else { break };
                 let events = session.viewer_input(owner.node.id(), peer, input, Instant::now());
                 for event in events.into_iter().flatten() {
@@ -1605,7 +1688,9 @@ pub(crate) fn start(
                 owner.flush_drag_due();
             }
         }
+        owner.close_apps(None, true).await;
         owner.close(None, true).await;
+        lock(&owner.handle.catalog).peers.clear();
         lock(&owner.handle.directions).clear();
     });
     Ok((handle, task))

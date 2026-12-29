@@ -25,6 +25,24 @@ pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
 pub const MAC_VIEWER_CAPABILITY: &str = "meldow.display-viewer-macos/1";
 /// Both ends support a Windows source and its display device path.
 pub const WINDOWS_SOURCE_CAPABILITY: &str = "meldow.display-source-windows/1";
+/// Independent Mac windows sharing one four-track video transport.
+pub const INDEPENDENT_CAPABILITY: &str = "meldow.independent-windows/1";
+pub const WINDOW_SLOTS: usize = 4;
+
+/// The prefix identifies one WebRTC connection. Each reuse of a track gets
+/// a fresh suffix, so an old viewer cannot issue commands for its successor.
+pub fn independent_group(id: &str) -> Option<&str> {
+    independent_slot(id).map(|_| &id[..24])
+}
+
+pub fn independent_slot(id: &str) -> Option<usize> {
+    if !valid_session_id(id) || !id.starts_with("af") || id.as_bytes()[30] != b'a' {
+        return None;
+    }
+    let slot = usize::from(id.as_bytes()[31] - b'0');
+    (slot < WINDOW_SLOTS).then_some(slot)
+}
+
 pub const DEFAULT_VIDEO_FPS: u32 = 60;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;

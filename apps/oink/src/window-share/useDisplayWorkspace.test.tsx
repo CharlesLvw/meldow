@@ -17,7 +17,7 @@ const harness = vi.hoisted(() => ({
   prompts: vi.fn(),
   hints: vi.fn(),
   notifications: vi.fn(async () => {}),
-  share: { directions: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: vi.fn(), stop: vi.fn(),
+  share: { independentPeers: vi.fn(async () => [] as string[]), directions: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: vi.fn(), stop: vi.fn(),
     access: vi.fn(), setAccess: vi.fn() },
 }));
 vi.mock('../api/store', () => ({ agent: {

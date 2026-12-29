@@ -287,11 +287,13 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
     builder
 }
 
-fn viewer_title(window: &str, source: &str) -> String {
+pub(crate) fn viewer_title(window: &str, source: &str) -> String {
     const SUFFIX: &str = " — Meldow";
     // Identifying the source comes first when several displays are open.
     let title = if source.trim().is_empty() {
         window.to_owned()
+    } else if window.trim().is_empty() || window == source {
+        source.to_owned()
     } else {
         format!("{source} · {window}")
     };
@@ -308,6 +310,82 @@ pub(crate) fn extended_display_title(source: &str, language: oink_agent::config:
         UiLanguage::SimplifiedChinese => "扩展屏",
     };
     viewer_title(label, source)
+}
+
+/// Size an application viewer in physical pixels, including its toolbar but
+/// excluding the OS frame. Leave the four title bars accessible when opening
+/// several large windows together. The desktop position is local to Windows.
+#[cfg(any(windows, test))]
+fn app_placement(
+    slot: usize,
+    picture: (u32, u32),
+    work: (u32, u32),
+    frame: (u32, u32),
+    scale: f64,
+) -> ((u32, u32), (u32, u32)) {
+    let pixels = |css: f64| (css * scale).round() as u32;
+    let bar = pixels(44.);
+    let room = (work.0.saturating_sub(frame.0), work.1.saturating_sub(frame.1));
+    // If the original pixels fit, reduce the offset before shrinking the image.
+    let fits = picture.0 <= room.0 && picture.1 <= room.1.saturating_sub(bar);
+    let step = |available: u32, original: u32, minimum: u32| {
+        let reserve = if fits { original.max(minimum) } else { minimum };
+        pixels(28.).min(available.saturating_sub(reserve) / 3)
+    };
+    let dx = step(room.0, picture.0, pixels(320.));
+    let dy = step(room.1, picture.1 + bar, pixels(240.));
+    let width = room.0 - 3 * dx;
+    let height = room.1 - 3 * dy;
+    let fit = (f64::from(width) / f64::from(picture.0.max(1)))
+        .min(f64::from(height.saturating_sub(bar)) / f64::from(picture.1.max(1)))
+        .min(1.);
+    let client = (
+        ((f64::from(picture.0) * fit).round() as u32)
+            .max(pixels(320.))
+            .min(width),
+        ((f64::from(picture.1) * fit).round() as u32 + bar)
+            .max(pixels(240.))
+            .min(height),
+    );
+    let index = slot.min(3) as u32;
+    (
+        client,
+        (
+            (width - client.0) / 2 + dx * index,
+            (height - client.1) / 2 + dy * index,
+        ),
+    )
+}
+
+#[cfg(windows)]
+fn place_app_window(window: &tauri::WebviewWindow, slot: usize, picture: (u32, u32)) -> tauri::Result<()> {
+    let monitor = window
+        .cursor_position()
+        .ok()
+        .and_then(|point| window.monitor_from_point(point.x, point.y).ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return Ok(()) };
+    let work = monitor.work_area();
+    let client = window.inner_size()?;
+    let outer = window.outer_size()?;
+    let scale = monitor.scale_factor();
+    let relative = scale / window.scale_factor()?;
+    let border = |out: u32, inside: u32| (f64::from(out.saturating_sub(inside)) * relative).round() as u32;
+    let (size, offset) = app_placement(
+        slot,
+        picture,
+        (work.size.width, work.size.height),
+        (border(outer.width, client.width), border(outer.height, client.height)),
+        scale,
+    );
+    if size.0 > 0 && size.1 > 0 {
+        window.set_position(tauri::PhysicalPosition::new(
+            work.position.x.saturating_add_unsigned(offset.0),
+            work.position.y.saturating_add_unsigned(offset.1),
+        ))?;
+        window.set_size(tauri::PhysicalSize::new(size.0, size.1))?;
+    }
+    Ok(())
 }
 
 fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
@@ -354,6 +432,13 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     #[cfg(windows)]
     let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));
     let window = builder.build()?;
+    #[cfg(windows)]
+    if !session.display
+        && let Some(slot) = oink_foundation::window_share::independent_slot(&session.id)
+        && let Err(error) = place_app_window(&window, slot, (session.geometry.width, session.geometry.height))
+    {
+        tracing::warn!(%error, "could not position application window on the selected monitor");
+    }
     #[cfg(windows)]
     return finish_normal_windows(app, window, true, false);
     #[cfg(target_os = "macos")]
@@ -733,6 +818,29 @@ fn extended_display_titles_use_the_viewing_devices_language() {
         extended_display_title("Studio", UiLanguage::Auto),
         extended_display_title("Studio", crate::system_locale::auto_language())
     );
+}
+
+#[test]
+fn application_windows_preserve_pixels_and_cascade_in_the_work_area() {
+    let position = |slot, picture| app_placement(slot, picture, (2560, 1392), (24, 58), 1.5);
+    let (size, initial) = position(0, (1280, 720));
+    assert_eq!(size, (1280, 720 + 66));
+    assert_eq!(app_placement(3, (1280, 720), (1440, 865), (16, 39), 1.0).0, (1280, 764));
+    let (next_size, next) = position(1, (1280, 720));
+    assert_eq!(next_size, size);
+    assert_eq!(next, (initial.0 + 42, initial.1 + 42));
+    for slot in 0..4 {
+        let ((w, h), (x, y)) = position(slot, (3840, 2160));
+        assert!(x + w + 24 <= 2560 && y + h + 58 <= 1392);
+        assert!((f64::from(w) / f64::from(h - 66) - 16. / 9.).abs() < 0.002);
+    }
+    assert_eq!(app_placement(3, (3840, 2160), (480, 360), (12, 38), 2.).0, (468, 322));
+}
+
+#[test]
+fn application_titles_omit_empty_and_repeated_names() {
+    assert_eq!(viewer_title("", "TextEdit"), "TextEdit — Meldow");
+    assert_eq!(viewer_title("Notes", "Notes"), "Notes — Meldow");
 }
 
 #[cfg(all(test, windows))]

@@ -1899,6 +1899,26 @@ pub trait AgentApi: Send + Sync {
             message: "Window sharing unavailable".into(),
         })
     }
+    /// Windows peers that support individual Mac windows over a direct link.
+    fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(Vec::new())
+    }
+    fn independent_start(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
+    /// Available only through local IPC. Never publish the Mac's window list as a peer event.
+    fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
+    fn independent_send(&self, _peer: DeviceKey, _id: u32, _pid: i32) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(Vec::new())
     }
@@ -2263,6 +2283,16 @@ pub enum Request {
     WindowShareStart {
         peer: DeviceKey,
     },
+    IndependentPeers,
+    IndependentStart {
+        peer: DeviceKey,
+    },
+    IndependentWindows,
+    IndependentSend {
+        peer: DeviceKey,
+        id: u32,
+        pid: i32,
+    },
     WindowShareSessions,
     WindowShareAnswer {
         session_id: String,
@@ -2587,6 +2617,7 @@ pub enum Reply {
     WindowShareDirections(Vec<DisplayDirections>),
     WindowSharePeers(Vec<DeviceKey>),
     WindowShareSession(oink_foundation::window_share::WindowSession),
+    IndependentWindows(Vec<oink_foundation::window_share::WindowInfo>),
     WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
     LayoutProfile(serde_json::Value),
     ConnectionQuality(ConnectionQuality),
@@ -2666,6 +2697,10 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::WindowShareSources => api.window_share_sources().map(Reply::WindowSharePeers),
         R::WindowShareRequest { peer } => api.window_share_request(peer).map(Reply::WindowShareSession),
         R::WindowShareStart { peer } => api.window_share_start(peer).map(Reply::WindowShareSession),
+        R::IndependentPeers => api.independent_peers().map(Reply::WindowSharePeers),
+        R::IndependentStart { peer } => api.independent_start(peer).map(Reply::WindowShareSession),
+        R::IndependentWindows => api.independent_windows().map(Reply::IndependentWindows),
+        R::IndependentSend { peer, id, pid } => unit(api.independent_send(peer, id, pid)),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
         R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),
@@ -2904,6 +2939,33 @@ pub fn parse_address(input: &str, default_port: u16) -> ApiResult<std::net::Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_window_ipc_selects_a_local_window_by_number_and_process() {
+        use serde_json::json;
+        let peer = DeviceKey(DeviceId([0xab; 32]));
+        for (request, value) in [
+            (Request::IndependentPeers, json!({"method":"independent_peers"})),
+            (
+                Request::IndependentStart { peer },
+                json!({"method":"independent_start","params":{"peer":peer}}),
+            ),
+            (Request::IndependentWindows, json!({"method":"independent_windows"})),
+            (
+                Request::IndependentSend { peer, id: 42, pid: 7 },
+                json!({"method":"independent_send","params":{"peer":peer,"id":42,"pid":7}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        }
+        for params in [
+            json!({"peer":peer,"id":42}),
+            json!({"peer":peer,"id":42,"pid":7,"title":"forbidden"}),
+        ] {
+            assert!(serde_json::from_value::<Request>(json!({"method":"independent_send", "params":params})).is_err());
+        }
+    }
+
     #[test]
     fn window_share_directions_keep_independent_states_and_reasons_over_ipc() {
         use DisplayAvailability::{ActionRequired, Available, NotOffered};

@@ -380,6 +380,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::WINDOWS_SOURCE_CAPABILITY,
             oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
             oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
+            oink_foundation::window_share::INDEPENDENT_CAPABILITY,
             crate::computer_use::CAPABILITY,
             "oink.wallpaper/1",
             "oink.layout.projection/1",
@@ -451,6 +452,11 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
             ])
             .map(str::to_owned),
     );
+    if env!("OINK_RELEASE_VERSION").ends_with("-test") && cfg!(any(windows, target_os = "macos")) {
+        profile
+            .capabilities
+            .push(oink_foundation::window_share::INDEPENDENT_CAPABILITY.into());
+    }
     profile.capabilities.sort();
     profile.capabilities.dedup();
     profile.formats = oink_clipboard::negotiation::formats();
