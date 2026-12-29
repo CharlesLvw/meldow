@@ -10,7 +10,7 @@ mod window;
 use crate::{CursorOverlay, Event, EventCallback, Frame, Rect, Stats};
 use anyhow::{Context, Result, anyhow, bail};
 use decoder::{Decoder, Picture, Pixels};
-use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use surface::{Gpu, Output};
@@ -39,6 +39,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Command {
     Frame(Frame),
+    Repaint,
     Stop,
 }
 
@@ -86,12 +87,19 @@ impl Presenter {
             })
             .context("the presentation thread could not start")?;
         match started.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(software)) => Ok(Self {
-                software,
-                window,
-                commands,
-                stats,
-            }),
+            Ok(Ok(software)) => {
+                if !software {
+                    // Attach only after successful startup. A timed-out worker
+                    // must still see its command channel disconnect.
+                    window.enable_gpu_repaint(commands.clone());
+                }
+                Ok(Self {
+                    software,
+                    window,
+                    commands,
+                    stats,
+                })
+            }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(anyhow!("the graphics device did not start in time")),
         }
@@ -127,6 +135,10 @@ impl Presenter {
 
     pub fn hide(&self) {
         self.window.hide();
+    }
+
+    pub fn repaint(&self) {
+        self.window.repaint();
     }
 
     pub fn take_stats(&self) -> Stats {
@@ -193,10 +205,14 @@ fn run(
         unsafe { CoUninitialize() };
         return;
     }
-    // SAFETY: adjusting this thread's own priority.
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     match Pipeline::new(window, on_event, stats, allow_software) {
         Ok(mut pipeline) => {
+            // Keep the GPU submission thread responsive. Several CPU decoders
+            // and resamplers must not outrank the shared UI and input threads.
+            if pipeline.hardware.is_some() {
+                // SAFETY: adjusting this thread's own priority.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            }
             let _ = ready.send(Ok(pipeline.hardware.is_none()));
             if let Err(error) = pipeline.serve(commands)
                 // A failure while the window disappears is the viewer closing.
@@ -260,27 +276,35 @@ impl<'a> Pipeline<'a> {
     fn serve(&mut self, commands: &mpsc::Receiver<Command>) -> Result<()> {
         loop {
             let first = match commands.recv_timeout(IDLE) {
-                Ok(Command::Frame(frame)) => frame,
-                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok(command) => command,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {
-                    self.follow_window()?;
+                    self.follow_window(false)?;
                     continue;
                 }
             };
-            // Everything that arrived meanwhile is decoded in one go.
-            let mut frames = vec![first];
-            loop {
-                match commands.try_recv() {
-                    Ok(Command::Frame(frame)) => frames.push(frame),
-                    Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
-                    Err(TryRecvError::Empty) => break,
+            // Repaints share the decoder's queue. A new picture in this batch
+            // already satisfies the repaint, without presenting the old one first.
+            let mut frames = Vec::new();
+            let mut repaint = false;
+            for command in std::iter::once(first).chain(commands.try_iter()) {
+                match command {
+                    Command::Frame(frame) => frames.push(frame),
+                    Command::Stop => return Ok(()),
+                    Command::Repaint => repaint = true,
                 }
             }
-            self.decode_and_show(frames)?;
+            if repaint {
+                self.window.take_gpu_repaint();
+            }
+            let presented = !frames.is_empty() && self.decode_and_show(frames)?;
+            if repaint && !presented {
+                self.follow_window(true)?;
+            }
         }
     }
 
-    fn decode_and_show(&mut self, mut frames: Vec<Frame>) -> Result<()> {
+    fn decode_and_show(&mut self, mut frames: Vec<Frame>) -> Result<bool> {
         lock(self.stats).submitted += frames.len() as u64;
         // Only the newest picture is shown, and a keyframe depends on nothing
         // before it: start at the batch's last keyframe.
@@ -305,7 +329,7 @@ impl<'a> Pipeline<'a> {
             // The decoder stays: a keyframe resets it by itself.
             self.awaiting_keyframe = true;
             (self.on_event)(Event::KeyframeNeeded);
-            return Ok(());
+            return Ok(false);
         }
         let mut pictures = Vec::new();
         let mut newest: Option<Picture<Meta>> = None;
@@ -374,8 +398,9 @@ impl<'a> Pipeline<'a> {
         if let Some(picture) = newest {
             self.show(picture)?;
             self.failures = 0;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Drops the decoder's state and asks for a keyframe to continue from.
@@ -437,11 +462,12 @@ impl<'a> Pipeline<'a> {
         Ok(())
     }
 
-    /// A still picture is drawn again when its window changes size.
-    fn follow_window(&mut self) -> Result<()> {
+    /// Keep the source sample alive for resize and same-size GPU surface
+    /// loss. A replay is neither a new video frame nor an input-ready event.
+    fn follow_window(&mut self, repaint: bool) -> Result<()> {
         let window = self.window.client_size().ok_or(WindowGone)?;
         if let Some(shown) = self.last.as_mut()
-            && shown.window != window
+            && (repaint || shown.window != window)
             && drawable(window)
         {
             Self::present(&mut self.hardware, self.window, &shown.picture, window)?;

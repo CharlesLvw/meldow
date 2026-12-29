@@ -88,6 +88,8 @@ struct State {
     closed: AtomicBool,
     cursor_advertised: AtomicBool,
     connection: watch::Sender<ConnectionState>,
+    /// Only independent windows can resume their individual streams.
+    interrupted_at: Option<watch::Sender<Option<tokio::time::Instant>>>,
     gathering: watch::Sender<bool>,
     on_error: ErrorCallback,
     /// The receiver's declared H.264 `level_idc`, 0 until negotiated.
@@ -160,8 +162,25 @@ impl PeerConnectionEventHandler for Handler {
         match state {
             RTCPeerConnectionState::Connected if !self.0.closed.load(Ordering::Acquire) => {
                 self.0.connection.send_replace(ConnectionState::Connected);
+                if let Some(interrupted) = &self.0.interrupted_at {
+                    interrupted.send_if_modified(|at| at.take().is_some());
+                }
             }
-            RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed => {
+            RTCPeerConnectionState::Disconnected => {
+                if let Some(interrupted) = &self.0.interrupted_at {
+                    // Repeated callbacks for the same outage must not extend the grace period.
+                    interrupted.send_if_modified(|at| {
+                        if at.is_some() {
+                            return false;
+                        }
+                        *at = Some(tokio::time::Instant::now());
+                        true
+                    });
+                } else {
+                    self.0.fail("window video connection was interrupted");
+                }
+            }
+            RTCPeerConnectionState::Failed => {
                 self.0.fail("window video connection was interrupted");
             }
             RTCPeerConnectionState::Closed => {
@@ -514,6 +533,7 @@ impl Transport {
             closed: AtomicBool::new(false),
             cursor_advertised: AtomicBool::new(false),
             connection: connection_state,
+            interrupted_at: (streams.len() > 1).then(|| watch::channel(None).0),
             gathering,
             on_error,
             negotiated_level: AtomicU8::new(0),
@@ -531,13 +551,19 @@ impl Transport {
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         #[cfg(feature = "test-support")]
         let wire_loss = Arc::new(AtomicU64::new(0));
-        // Pace originals before the NACK cache. Repairs bypass the pacing
-        // backlog so they can still meet the receiver's 40 ms deadline.
+        // Keep the existing desktop's repair fast path. In a window group
+        // simultaneous NACKs can otherwise release hundreds of repairs in one
+        // burst. Meter the combined traffic just after the NACK responder.
+        let (pacer_slot, burst_bytes) = if streams.len() > 1 {
+            (Slot::Pacer, 16 * 1024)
+        } else {
+            (Slot::from(4500), BURST_BYTES)
+        };
         let registry = registry.with(
-            Slot::from(4500),
+            pacer_slot,
             PacerBuilder::new()
                 .with_target_bitrate(BASE_PACING_BPS as f64)
-                .with_burst_bits((BURST_BYTES * 8) as f64)
+                .with_burst_bits((burst_bytes * 8) as f64)
                 .with_queue_limit(4096)
                 .build(),
         );
@@ -1952,6 +1978,8 @@ struct ObservedTrack {
     last_geometry: Option<WindowGeometry>,
     markers: Arc<FrameMarkers>,
     on_geometry: GeometryCallback,
+    /// A shared connection can retire a failed video track on its own.
+    on_track_error: Option<ErrorCallback>,
     /// The negotiated playout-delay extension ID, 0 while there is none.
     playout_delay_id: Arc<AtomicU8>,
 }
@@ -1965,6 +1993,7 @@ impl ObservedTrack {
             last_geometry: None,
             markers: Arc::default(),
             on_geometry,
+            on_track_error: None,
             playout_delay_id: Arc::default(),
         }
     }
@@ -2004,8 +2033,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
                     .set_extension(playout_delay_id, PLAYOUT_DELAY_NONE.to_vec().into())?;
             }
             if stream.last_timestamp != Some(rtp.header.timestamp) {
-                let Some(geometry) = lock(&stream.markers.0).pop_front() else {
-                    self.state.fail("window video frame lost its presentation metadata");
+                let geometry = lock(&stream.markers.0).pop_front();
+                let Some(geometry) = geometry else {
+                    let error = "window video frame lost its presentation metadata";
+                    if let Some(fail) = &stream.on_track_error {
+                        fail(error.into());
+                    } else {
+                        self.state.fail(error);
+                    }
                     return Ok(());
                 };
                 stream.last_timestamp = Some(rtp.header.timestamp);
@@ -2410,6 +2445,7 @@ mod tests {
             closed: AtomicBool::new(false),
             cursor_advertised: AtomicBool::new(false),
             connection: watch::channel(ConnectionState::Pending).0,
+            interrupted_at: None,
             gathering: watch::channel(false).0,
             on_error: Arc::new(|_| {}),
             negotiated_level: AtomicU8::new(0),

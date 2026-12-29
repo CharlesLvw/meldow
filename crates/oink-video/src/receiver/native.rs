@@ -83,6 +83,9 @@ struct State {
     on_error: ErrorCallback,
     on_cursor: Option<CursorCallback>,
     playback_pressure: watch::Sender<bool>,
+    /// Cancel a transient disconnect when this exact connection recovers.
+    recovery: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    ended_track: Notify,
     channel_reader: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -131,6 +134,30 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         tracing::info!(?state, "window video receiver connection state");
         match state {
+            RTCPeerConnectionState::Disconnected if self.0.slots.len() > 1 => {
+                // A brief route change is not a closed peer. Retain all current
+                // pictures while ICE checks the existing authenticated route.
+                let mut recovery = lock(&self.0.recovery);
+                if recovery.is_none() {
+                    let (cancel, stop) = tokio::sync::oneshot::channel();
+                    *recovery = Some(cancel);
+                    let state = Arc::downgrade(&self.0);
+                    tokio::spawn(async move {
+                        if tokio::time::timeout(Duration::from_secs(5), stop).await.is_err()
+                            && let Some(state) = state.upgrade()
+                            && lock(&state.recovery).take_if(|sender| sender.is_closed()).is_some()
+                        {
+                            state.fail("window video connection did not recover");
+                        }
+                    });
+                }
+            }
+            RTCPeerConnectionState::Connected if lock(&self.0.recovery).take().is_some() => {
+                tracing::info!("independent video connection recovered");
+                for slot in &self.0.slots {
+                    slot.keyframe_wanted.notify_one();
+                }
+            }
             RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed => {
                 self.0.fail("window video connection was interrupted");
             }
@@ -152,8 +179,17 @@ impl PeerConnectionEventHandler for Handler {
         let mut reader = lock(&self.0.slots[index].reader);
         if reader.is_none() && !state.closed.load(Ordering::Acquire) {
             *reader = Some(tokio::spawn(async move {
-                read_track(&state, &state.slots[index], track, ssrc).await;
-                state.fail("window video track ended");
+                let slot = &state.slots[index];
+                read_track(&state, slot, track, ssrc).await;
+                if !state.closed.load(Ordering::Acquire) {
+                    if matches!(slot.target, Target::Window { .. }) {
+                        tracing::warn!(index, "independent video track ended");
+                        slot.target.end(true);
+                        state.ended_track.notify_one();
+                    } else {
+                        state.fail("window video track ended");
+                    }
+                }
             }));
         }
     }
@@ -179,15 +215,39 @@ impl PeerConnectionEventHandler for Handler {
 // channel proves readiness in both directions, including when the tracks are
 // still silent and there is no TrackRemote on which to send RTCP feedback.
 async fn announce_ready(state: Arc<State>, channel: Arc<dyn DataChannel>) {
+    let mut open = false;
+    let mut previous = 0;
+    let mut retired = 0u8;
+    let mut report = tokio::time::interval(Duration::from_secs(2));
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !state.closed.load(Ordering::Acquire) {
         tokio::select! {
             _ = state.stopping.notified() => break,
+            _ = state.ended_track.notified(), if open => report.reset_immediately(),
+            _ = report.tick(), if open => {
+                let mut mask=0u8;
+                for (i,slot) in state.slots.iter().enumerate() {
+                    if slot.target.overloaded() {mask|=1<<i;}
+                    if retired&(1<<i)==0 && slot.target.ended() {
+                        let message=[b'X',i as u8];
+                        if channel.try_send(message.as_slice().into()).await.is_ok(){retired|=1<<i;}
+                    }
+                }
+                // Periodic samples expire on the sender. Never queue feedback
+                // behind media or fail a viewer because a hint was lost.
+                if mask!=0 || previous!=0 {
+                    let sample=[b'P',mask];
+                    if channel.try_send(sample.as_slice().into()).await.is_ok(){previous=mask;}
+                }
+            }
             event = channel.poll() => match event {
                 Some(DataChannelEvent::OnOpen) => {
                     if channel.send(WINDOW_READY_MESSAGE.into()).await.is_err() {
                         state.fail("could not confirm window receiver readiness");
                         break;
                     }
+                    open=true;
+                    report.reset();
                 }
                 Some(DataChannelEvent::OnClose | DataChannelEvent::OnClosing) | None => break,
                 _ => {}
@@ -320,6 +380,8 @@ impl Receiver {
             on_error,
             on_cursor,
             playback_pressure: watch::channel(false).0,
+            recovery: Mutex::default(),
+            ended_track: Notify::new(),
             channel_reader: Mutex::new(None),
         });
         let mut media_engine = MediaEngine::default();
@@ -516,6 +578,7 @@ async fn read_track(state: &State, slot: &Slot, track: Arc<dyn TrackRemote>, med
     let mut counters = ReceiverCounters::default();
     let mut size = (0, 0);
     let mut asked_at: Option<Instant> = None;
+    let mut rejected = 0u8;
     let started = Instant::now();
     let stopping = state.stopping.notified();
     tokio::pin!(stopping);
@@ -523,8 +586,8 @@ async fn read_track(state: &State, slot: &Slot, track: Arc<dyn TrackRemote>, med
         if state.closed.load(Ordering::Acquire) {
             return;
         }
-        let keyframe_due = (delivery == Delivery::Waiting
-            || (delivery == Delivery::Playing && assembler.waiting_for_keyframe()))
+        let keyframe_due = (!slot.target.hidden()
+            && (delivery == Delivery::Waiting || (delivery == Delivery::Playing && assembler.waiting_for_keyframe())))
         .then(|| asked_at.map_or(started + FIRST_KEYFRAME_GRACE, |asked| asked + KEYFRAME_RETRY));
         let wake = assembler.deadline().into_iter().chain(keyframe_due).min();
         let mut outputs = tokio::select! {
@@ -580,7 +643,23 @@ async fn read_track(state: &State, slot: &Slot, track: Arc<dyn TrackRemote>, med
                 Output::Frame(frame) => {
                     match convert(frame, &mut size) {
                         Ok(frame) => {
+                            rejected = 0;
                             delivery = slot.target.update(Some(frame));
+                        }
+                        Err(error) if matches!(slot.target, Target::Window { .. }) => {
+                            rejected += 1;
+                            tracing::warn!(rejected, %error, "independent frame rejected");
+                            if rejected >= 3 {
+                                slot.target.end(false);
+                                delivery = Delivery::Idle;
+                                rejected = 0;
+                            }
+                            // A damaged recovery frame must never end a sibling's stream.
+                            assembler.require_keyframe();
+                            if delivery != Delivery::Idle {
+                                asked_at = None;
+                            }
+                            break;
                         }
                         Err(error) => {
                             state.fail(error.to_string());
@@ -590,6 +669,9 @@ async fn read_track(state: &State, slot: &Slot, track: Arc<dyn TrackRemote>, med
                     continue;
                 }
                 Output::Retransmit(mut sequences) => {
+                    if slot.target.hidden() {
+                        continue;
+                    }
                     sequences.sort_unstable();
                     Box::new(TransportLayerNack {
                         sender_ssrc: FEEDBACK_SSRC,
@@ -598,7 +680,7 @@ async fn read_track(state: &State, slot: &Slot, track: Arc<dyn TrackRemote>, med
                     })
                 }
                 Output::KeyframeNeeded => {
-                    if delivery == Delivery::Idle {
+                    if delivery == Delivery::Idle || slot.target.hidden() {
                         continue;
                     }
                     asked_at = Some(now);

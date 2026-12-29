@@ -161,6 +161,10 @@ mod platform {
         fn oink_window_return_drop_pointer(display: NativeRect, x: f64, y: f64) -> bool;
         fn oink_window_at_point(x: f64, y: f64) -> *mut c_char;
         fn oink_window_info(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_icon_png(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_observed(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_still_exists(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_ensure_focus(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
         fn oink_window_focus(window: u32, expected_pid: i32, activate: bool) -> bool;
         fn oink_window_resize(window: u32, expected_pid: i32, width: f64, height: f64) -> bool;
         fn oink_window_scale(x: f64, y: f64, width: f64, height: f64) -> f64;
@@ -580,6 +584,16 @@ mod platform {
         parse_window(unsafe { take_string(oink_window_at_point(x, y)) })
     }
 
+    /// A small application icon for the local picker, never part of signaling.
+    pub fn application_icon_png(id: u32, pid: i32) -> Option<String> {
+        if id == 0 || id == u32::MAX || pid <= 0 {
+            return None;
+        }
+        // SAFETY: the native function verifies both IDs and transfers one
+        // optional strdup-owned string, which take_string frees exactly once.
+        unsafe { take_string(oink_window_icon_png(id, pid)) }
+    }
+
     /// Refresh metadata only for the original window and owning process.
     pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
         if !window.valid() {
@@ -588,6 +602,43 @@ mod platform {
         // SAFETY: Only plain identity values go in. The result transfers ownership once.
         parse_window(unsafe { take_string(oink_window_info(window.id, window.pid)) })
             .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
+    /// Return the original application's current AX frame. A transient
+    /// WindowServer thumbnail or a failed AX lookup is not a resize.
+    pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
+        if !window.valid() {
+            return None;
+        }
+        // SAFETY: The native lookup checks both IDs and transfers one owned string.
+        parse_window(unsafe { take_string(oink_window_observed(window.id, window.pid)) })
+            .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
+    /// Probe identity without assuming that Accessibility can currently respond.
+    pub fn window_still_exists(window: &WindowInfo) -> bool {
+        // SAFETY: Only plain IDs are passed to a read-only WindowServer query.
+        window.valid() && unsafe { oink_window_still_exists(window.id, window.pid) }
+    }
+
+    /// Raise only the selected window, if needed. Its frame must still
+    /// match the input mapping both before and after an activation.
+    pub fn ensure_window_focus(window: &WindowInfo, expected: WindowRect) -> bool {
+        if !window.valid() || !expected.valid() {
+            return false;
+        }
+        // SAFETY: All arguments are plain values. Native code resolves the exact
+        // owner and window and checks the current AX geometry before activation.
+        unsafe {
+            oink_window_ensure_focus(
+                window.id,
+                window.pid,
+                expected.x,
+                expected.y,
+                expected.width,
+                expected.height,
+            )
+        }
     }
 
     /// The source window's backing pixels, bounded by the existing H.264 budget.
@@ -997,9 +1048,10 @@ pub(crate) fn start_sender_display(
 }
 #[cfg(target_os = "macos")]
 pub use platform::{
-    CaptureSession, VirtualDisplay, activate_window, is_extended_display, left_drag_point, move_window_to_display,
-    resize_window, restore_window, return_drop_pointer, screenshot, start_display, start_window, window_at_point,
-    window_focused, window_geometry, window_info, windows,
+    CaptureSession, VirtualDisplay, activate_window, application_icon_png, ensure_window_focus, is_extended_display,
+    left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, return_drop_pointer,
+    screenshot, start_display, start_window, window_at_point, window_focused, window_geometry, window_info,
+    window_still_exists, windows,
 };
 
 #[cfg(windows)]
@@ -1305,6 +1357,35 @@ mod tests {
         let after_idle = previous + 250_000;
         assert_eq!(reserve(after_idle, previous), after_idle);
         assert_eq!(reserve(after_idle + 8333, after_idle), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn independent_windows_keep_the_last_good_picture_and_stage_the_first_resized_frame() {
+        unsafe extern "C" {
+            fn oink_video_sample_action(status: i32, window: bool, configuring: bool, empty_content: bool) -> u32;
+        }
+        // SCFrameStatus values from ScreenCaptureKit's SCStream.h.
+        let [complete, idle, blank, suspended, started, stopped] = [0, 1, 2, 3, 4, 5];
+        let [skip, clear, hold, cache, submit] = [0, 1, 2, 3, 4];
+        // SAFETY: Pure native decision with no pointers or screen access.
+        let action = |s, w, c, e| unsafe { oink_video_sample_action(s, w, c, e) };
+        for status in [blank, suspended] {
+            assert_eq!(action(status, true, false, false), hold);
+            assert_eq!(action(status, false, false, false), clear);
+        }
+        for status in [started, complete] {
+            assert_eq!(action(status, true, false, true), hold);
+            assert_eq!(action(status, true, true, true), hold);
+            assert_eq!(action(status, true, true, false), cache);
+            assert_eq!(action(status, false, true, false), skip);
+            assert_eq!(action(status, true, false, false), submit);
+        }
+        for window in [true, false] {
+            assert_eq!(action(idle, window, false, false), skip);
+            assert_eq!(action(stopped, window, false, false), clear);
+            assert_eq!(action(-1, window, false, false), skip);
+        }
     }
 
     #[cfg(target_os = "macos")]

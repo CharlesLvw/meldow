@@ -35,6 +35,18 @@ impl WindowReceiver {
         first_rtp_timestamp: Option<u32>,
         on_frame: FrameCallback,
     ) -> Result<WindowTrack> {
+        self.attach_with_error(slot, first_rtp_timestamp, on_frame, Arc::new(|_| {}))
+    }
+
+    /// End a single subscription if its own reader dies. The connection's
+    /// error callback remains reserved for a failure of the whole transport.
+    pub fn attach_with_error(
+        &self,
+        slot: usize,
+        first_rtp_timestamp: Option<u32>,
+        on_frame: FrameCallback,
+        on_error: ErrorCallback,
+    ) -> Result<WindowTrack> {
         let slot = self.0.state.slots.get(slot).context("invalid window video slot")?;
         let token = Arc::new(());
         {
@@ -43,12 +55,16 @@ impl WindowReceiver {
                 !self.0.state.closed.load(Ordering::Acquire),
                 "window video receiver closed"
             );
+            ensure!(!binding.ended, "window video track has ended");
             ensure!(binding.owner.is_none(), "window video slot already attached");
             binding.owner = Some(Owner {
                 token: Arc::clone(&token),
                 anchor: first_rtp_timestamp,
                 playing: false,
+                overloaded: false,
+                hidden: false,
                 on_frame,
+                on_error,
             });
         }
         slot.changed.notify_one();
@@ -106,6 +122,31 @@ impl WindowTrack {
         }
     }
 
+    /// A minimized or paused sender deliberately stops producing pictures.
+    /// Stop asking for repairs until this same attachment is visible again.
+    pub fn set_visible(&self, visible: bool) {
+        let mut binding = lock(self.slot.target.binding());
+        if let Some(owner) = binding.owner.as_mut()
+            && Arc::ptr_eq(&owner.token, &self.token)
+            && owner.hidden == visible
+        {
+            owner.hidden = !visible;
+            owner.overloaded = false;
+            self.slot.changed.notify_one();
+        }
+    }
+
+    /// Playback overload belongs to this attachment only. A closing
+    /// decoder must not throttle a new window that reused the same track.
+    pub fn set_playback_pressure(&self, overloaded: bool) {
+        let mut binding = lock(self.slot.target.binding());
+        if let Some(owner) = binding.owner.as_mut()
+            && Arc::ptr_eq(&owner.token, &self.token)
+        {
+            owner.overloaded = overloaded;
+        }
+    }
+
     /// Cumulative for this slot over the lifetime of the connection.
     pub fn counters(&self) -> ReceiverCounters {
         *lock(&self.slot.counters)
@@ -129,6 +170,32 @@ impl Target {
             Self::Window { binding, .. } => binding,
             Self::Display(_) => unreachable!("a display has no window leases"),
         }
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        matches!(self, Self::Window { binding, .. } if lock(binding).ended)
+    }
+
+    /// Bad frame data retires only the current subscriber, not the underlying
+    /// RTP reader. Only a permanent track end prevents a new attachment.
+    pub(super) fn end(&self, permanent: bool) {
+        let owner = {
+            let mut binding = lock(self.binding());
+            binding.ended |= permanent;
+            binding.pending = None;
+            binding.owner.take()
+        };
+        if let Some(owner) = owner {
+            (owner.on_error)("window video track ended".into());
+        }
+    }
+
+    pub(super) fn hidden(&self) -> bool {
+        matches!(self,Self::Window{binding,..} if lock(binding).owner.as_ref().is_some_and(|o|o.hidden))
+    }
+
+    pub(super) fn overloaded(&self) -> bool {
+        matches!(self, Self::Window{binding,..} if lock(binding).owner.as_ref().is_some_and(|o|!o.hidden && o.overloaded))
     }
 
     pub(super) fn accepts(&self, track: u32) -> bool {
@@ -163,12 +230,16 @@ struct Owner {
     token: Arc<()>,
     anchor: Option<u32>,
     playing: bool,
+    overloaded: bool,
+    hidden: bool,
     on_frame: FrameCallback,
+    on_error: ErrorCallback,
 }
 
 #[derive(Default)]
 pub(super) struct Binding {
     owner: Option<Owner>,
+    ended: bool,
     // A static application may have sent its only frame before its viewer
     // opens. Keep it only as long as no newer picture has superseded it.
     pending: Option<ReceivedFrame>,
@@ -303,8 +374,86 @@ mod tests {
             token: Arc::new(()),
             anchor,
             playing: false,
+            overloaded: false,
+            hidden: false,
             on_frame: Arc::new(|_| {}),
+            on_error: Arc::new(|_| {}),
         }
+    }
+
+    #[test]
+    fn late_pressure_cannot_slow_down_the_next_owner_of_a_reused_track() {
+        let first = owner(Some(123));
+        let token = Arc::clone(&first.token);
+        let slot = Arc::new(Slot::new(Target::Window {
+            ssrc: 1,
+            binding: Mutex::new(Binding {
+                owner: Some(first),
+                ..Default::default()
+            }),
+        }));
+        let track = WindowTrack {
+            slot: Arc::clone(&slot),
+            token,
+        };
+        track.set_playback_pressure(true);
+        assert!(slot.target.overloaded());
+        track.set_visible(false);
+        assert!(slot.target.hidden());
+        assert!(!slot.target.overloaded());
+        track.set_visible(true);
+        assert!(!slot.target.hidden());
+        track.detach();
+        assert!(!slot.target.overloaded());
+        lock(slot.target.binding()).owner = Some(owner(Some(456)));
+        track.set_playback_pressure(true);
+        assert!(!slot.target.overloaded());
+    }
+
+    #[test]
+    fn a_dead_track_only_notifies_its_current_owner_once() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::clone(&count);
+        let mut live = owner(Some(1));
+        live.on_error = Arc::new(move |_| {
+            sink.fetch_add(1, Ordering::Relaxed);
+        });
+        let target = Target::Window {
+            ssrc: 1,
+            binding: Mutex::new(Binding {
+                owner: Some(live),
+                ..Default::default()
+            }),
+        };
+        let sibling = Target::Window {
+            ssrc: 2,
+            binding: Mutex::new(Binding {
+                owner: Some(owner(Some(1))),
+                ..Default::default()
+            }),
+        };
+        target.end(true);
+        target.end(true);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(lock(target.binding()).ended);
+        assert_eq!(sibling.update(Some(received(1, true))), Delivery::Playing);
+    }
+
+    #[test]
+    fn damaged_frames_do_not_consume_a_track_forever() {
+        let target = Target::Window {
+            ssrc: 1,
+            binding: Mutex::new(Binding {
+                owner: Some(owner(Some(1))),
+                ..Default::default()
+            }),
+        };
+        target.end(false);
+        assert!(!target.ended());
+        assert!(lock(target.binding()).owner.is_none());
+        lock(target.binding()).owner = Some(owner(Some(333)));
+        assert_eq!(target.update(Some(received(222, true))), Delivery::Waiting);
+        assert_eq!(target.update(Some(received(333, true))), Delivery::Playing);
     }
 
     #[test]

@@ -6,17 +6,17 @@
 //! message to the other one, and on Windows 10 a single click in the picture
 //! then blocks the title bar, the toolbar and all other input of the viewer.
 
+use super::Command;
 use super::cursor::{CursorWindow, UPDATE_CURSOR};
 use super::software::Bitmap;
 use crate::{CursorOverlay, Rect};
 use anyhow::{Context, Result, bail};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, RDW_INVALIDATE,
-    RDW_NOCHILDREN, RDW_UPDATENOW, RedrawWindow, SetWindowRgn, ValidateRect,
+    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, GetUpdateRect, HBRUSH, InvalidateRect, PAINTSTRUCT,
+    RDW_INVALIDATE, RDW_NOCHILDREN, RDW_UPDATENOW, RedrawWindow, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -24,8 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, QS_INPUT, RegisterClassExW,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SIZE,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED_AFTERPARENT,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{PCWSTR, w};
 
@@ -41,9 +42,22 @@ struct Shared {
     alive: AtomicBool,
     preparing_software: AtomicBool,
     paint_pending: AtomicBool,
+    gpu_repaint: OnceLock<mpsc::Sender<Command>>,
     clip: AtomicI32,
     cursor: Option<CursorWindow>,
     bitmap: Mutex<Option<Arc<Bitmap>>>,
+}
+
+impl Shared {
+    // One wakeup per damaged GPU surface, independent of how many exposure
+    // events arrive before the presenter can consume it.
+    fn request_gpu_repaint(&self) {
+        if let Some(sender) = self.gpu_repaint.get()
+            && !self.paint_pending.swap(true, Ordering::AcqRel)
+        {
+            let _ = sender.send(Command::Repaint);
+        }
+    }
 }
 
 pub(crate) struct PictureWindow {
@@ -110,6 +124,7 @@ impl PictureWindow {
             alive: AtomicBool::new(true),
             preparing_software: AtomicBool::new(false),
             paint_pending: AtomicBool::new(false),
+            gpu_repaint: OnceLock::new(),
             bitmap: Mutex::default(),
             clip: AtomicI32::new(UNCLIPPED),
             cursor,
@@ -161,6 +176,23 @@ impl PictureWindow {
         }
     }
 
+    pub(super) fn enable_gpu_repaint(&self, sender: mpsc::Sender<Command>) {
+        let _ = self.shared.gpu_repaint.set(sender);
+    }
+
+    pub(super) fn take_gpu_repaint(&self) {
+        self.shared.paint_pending.store(false, Ordering::Release);
+    }
+
+    pub(super) fn repaint(&self) {
+        let Some(hwnd) = self.hwnd() else { return };
+        if self.shared.gpu_repaint.get().is_some() {
+            self.shared.request_gpu_repaint();
+        } else {
+            let _ = self.queue_software_paint(hwnd);
+        }
+    }
+
     /// Only the software presenter needs a redirected GDI surface. Ask
     /// the owner while the picture is still hidden and before sending Ready.
     pub(super) fn prepare_software_surface(&self) -> Result<()> {
@@ -192,6 +224,10 @@ impl PictureWindow {
     pub(super) fn publish(&self, bitmap: Bitmap) -> Result<()> {
         let hwnd = self.hwnd().context("the picture window is gone")?;
         *super::lock(&self.shared.bitmap) = Some(Arc::new(bitmap));
+        self.queue_software_paint(hwnd)
+    }
+
+    fn queue_software_paint(&self, hwnd: HWND) -> Result<()> {
         // A busy front window can keep winning ordinary WM_PAINT selection.
         // Queue one turn per picture, replacing its frame until that turn.
         if !self.shared.paint_pending.swap(true, Ordering::AcqRel) {
@@ -295,8 +331,21 @@ pub(super) fn client_size(hwnd: isize) -> Option<(u32, u32)> {
 extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_ERASEBKGND => LRESULT(1),
+        // A minimized window can return at exactly the old size. Moving it
+        // to a new display can also leave the viewport dimensions unchanged.
+        WM_SHOWWINDOW | WM_DISPLAYCHANGE | WM_DPICHANGED_AFTERPARENT => {
+            // SAFETY: this procedure owns hwnd. The invalidated region is
+            // painted once the window becomes visible, never on a timer.
+            unsafe {
+                if message != WM_SHOWWINDOW || wparam.0 != 0 {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
         WM_PAINT => {
-            let bitmap = shared_for_message(hwnd).and_then(|s| super::lock(&s.bitmap).clone());
+            let state = shared_for_message(hwnd);
+            let bitmap = state.as_ref().and_then(|s| super::lock(&s.bitmap).clone());
             if let Some(bitmap) = bitmap
                 && let Some(client) = client_size(hwnd.0 as isize)
             {
@@ -310,8 +359,19 @@ extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     let _ = EndPaint(hwnd, &paint);
                 }
             } else {
-                // SAFETY: the system passes this window's own live handle.
-                let _ = unsafe { ValidateRect(Some(hwnd), None) };
+                // A flip-discard back buffer cannot be used as the retained
+                // frame. Validate real damage before asking the D3D thread
+                // to blit its last decoded texture. Ignore internal paint
+                // messages without damage, and coalesce repeated invalidations.
+                // SAFETY: this is the window's own WM_PAINT callback.
+                let damaged = unsafe {
+                    let damaged = GetUpdateRect(hwnd, None, false).as_bool();
+                    let _ = ValidateRect(Some(hwnd), None);
+                    damaged
+                };
+                if damaged && let Some(state) = state {
+                    state.request_gpu_repaint();
+                }
             }
             LRESULT(0)
         }
@@ -473,6 +533,16 @@ mod tests {
     }
 
     fn test_window(parent: Option<HWND>, style: WINDOW_STYLE, extended: WINDOW_EX_STYLE) -> HWND {
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_procedure),
+                lpszClassName: TEST_CLASS,
+                ..Default::default()
+            };
+            // SAFETY: the class name and the procedure are static.
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        });
         // SAFETY: a plain window of the registered class, owned by the calling thread.
         unsafe {
             CreateWindowExW(
@@ -507,18 +577,52 @@ mod tests {
         unsafe { WindowFromPoint(POINT { x, y }) }.0 as isize
     }
 
+    // A real picture HWND with a recording command channel exercises the GPU
+    // wakeup path even on a Windows machine without a hardware video decoder.
+    #[test]
+    fn a_static_gpu_picture_replays_once_per_exposure_even_without_a_size_change() {
+        let viewer = test_window(None, WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        let picture = PictureWindow::create(viewer.0 as isize).unwrap();
+        let (tx, rx) = mpsc::channel();
+        picture.enable_gpu_repaint(tx);
+        let child = picture.hwnd().unwrap();
+        let damage = || {
+            // SAFETY: this thread owns the test window and its visible child.
+            unsafe { RedrawWindow(Some(child), None, None, RDW_INVALIDATE | RDW_UPDATENOW) }
+                .ok()
+                .unwrap();
+        };
+        picture.place(AREA, true);
+        pump();
+        damage();
+        damage();
+        picture.repaint();
+        assert!(matches!(rx.try_recv(), Ok(Command::Repaint)));
+        assert!(rx.try_recv().is_err());
+        picture.take_gpu_repaint();
+        // An internal paint with no damage must not start a present loop.
+        window_procedure(child, WM_PAINT, WPARAM(0), LPARAM(0));
+        assert!(rx.try_recv().is_err());
+        let size = picture.client_size();
+        picture.hide();
+        pump();
+        picture.place(AREA, true);
+        pump();
+        assert_eq!(picture.client_size(), size);
+        assert!(matches!(rx.try_recv(), Ok(Command::Repaint)));
+        assert!(rx.try_recv().is_err());
+        picture.take_gpu_repaint();
+        damage();
+        assert!(matches!(rx.try_recv(), Ok(Command::Repaint)));
+        // SAFETY: this thread owns the entire test window hierarchy.
+        let _ = unsafe { DestroyWindow(viewer) };
+    }
+
     /// The page belongs to the browser's process; a window of another thread
     /// stands in for it here. Windows asks each of the two threads whose mouse
     /// it is, so both have to find the page, never the picture over it.
     #[test]
     fn every_thread_finds_the_page_under_the_picture_and_its_cursor() {
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(test_procedure),
-            lpszClassName: TEST_CLASS,
-            ..Default::default()
-        };
-        // SAFETY: the class name and the procedure are static.
-        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
         let viewer = test_window(None, WS_POPUP, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
         let parent = viewer.0 as isize;
         let centre = (60 + AREA.width / 2, 60 + AREA.height / 2);

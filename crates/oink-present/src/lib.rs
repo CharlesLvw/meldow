@@ -330,6 +330,13 @@ impl Presenter {
         self.inner.hide();
     }
 
+    /// Restore the last picture after the Windows compositor lost its surface.
+    /// The Mac display layer already retains the current picture.
+    pub fn repaint(&self) {
+        #[cfg(windows)]
+        self.inner.repaint();
+    }
+
     /// Returns and resets the statistics window.
     pub fn take_stats(&self) -> Stats {
         #[cfg(any(windows, target_os = "macos"))]

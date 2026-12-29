@@ -350,8 +350,7 @@ static BOOL ax_set_frame(AXUIElementRef window, CGRect frame) {
 
 // Brings the window's application to the front and raises the window, which
 // also puts it on the current Stage Manager stage of the display holding it.
-static BOOL ax_activate(AXUIElementRef app, AXUIElementRef window) {
-    if (ax_is_focused(app, window)) return YES;
+static BOOL ax_raise(AXUIElementRef app, AXUIElementRef window) {
     AXError status = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
     if (status == kAXErrorSuccess) status = AXUIElementPerformAction(window, kAXRaiseAction);
     if (status == kAXErrorSuccess) (void)AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
@@ -361,6 +360,10 @@ static BOOL ax_activate(AXUIElementRef app, AXUIElementRef window) {
         if (!active) [NSThread sleepForTimeInterval:0.01];
     }
     return active;
+}
+
+static BOOL ax_activate(AXUIElementRef app, AXUIElementRef window) {
+    return ax_is_focused(app, window) || ax_raise(app, window);
 }
 
 static BOOL rect_inside(CGRect inner, CGRect outer) {
@@ -380,25 +383,85 @@ bool oink_window_left_drag_point(double *x, double *y) {
     return isfinite(*x) && isfinite(*y);
 }
 
+// A window may still exist while the application is busy or its Space
+// changes. Presence alone never grants a frame or permission to send input.
+static NSDictionary *owned_window_record(CGWindowID windowID, pid_t expectedPID) {
+    if (!windowID || expectedPID <= 0 || expectedPID == getpid()) return nil;
+    NSDictionary *record = window_record(windowID);
+    return [record[(id)kCGWindowOwnerPID] intValue] == expectedPID ? record : nil;
+}
+
+bool oink_window_still_exists(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool { return owned_window_record(windowID, expectedPID) != nil; }
+}
+
+typedef NS_ENUM(NSInteger, OinkWindowFrameSource) {
+    OinkServerFrame,
+    OinkPreferApplicationFrame,
+    OinkRequireApplicationFrame,
+};
+
+static BOOL shareable_record(NSDictionary *record) {
+    pid_t pid = [record[(id)kCGWindowOwnerPID] intValue];
+    if (pid <= 0 || [record[(id)kCGWindowLayer] intValue] != 0) return NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    return app && shareable_owner(pid, app.bundleIdentifier);
+}
+
+// Render only the selected application's own icon. No window image,
+// document thumbnail or filesystem path crosses the picker boundary.
+static char *icon_png(NSImage *image) {
+    if (!image) return NULL;
+    NSRect proposed = NSMakeRect(0, 0, 64, 64);
+    CGImageRef source = [image CGImageForProposedRect:&proposed context:nil hints:nil];
+    if (!source) return NULL;
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!rgb) return NULL;
+    CGContextRef context = CGBitmapContextCreate(NULL, 64, 64, 8, 256, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!context) return NULL;
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextDrawImage(context, CGRectMake(0, 0, 64, 64), source);
+    CGImageRef scaled = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    if (!scaled) return NULL;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:scaled];
+    CGImageRelease(scaled);
+    NSData *data = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (!data.length || data.length > 32768) return NULL;
+    return strdup([data base64EncodedStringWithOptions:0].UTF8String);
+}
+
+char *oink_window_icon_png(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        NSDictionary *record = owned_window_record(windowID, expectedPID);
+        if (!shareable_record(record)) return NULL;
+        NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:expectedPID];
+        return icon_png(owner.icon);
+    }
+}
+
 // WindowServer snapshots are cheap enough to poll during a drag. Do not
 // enumerate every application's AX windows or restart a shareable-content
 // enumeration on the input path. Capture rechecks both IDs with ScreenCaptureKit.
-static char *window_json(NSDictionary *record, BOOL useApplicationFrame) {
+static char *window_json(NSDictionary *record, OinkWindowFrameSource source) {
     pid_t pid = [record[(id)kCGWindowOwnerPID] intValue];
     CGWindowID wid = [record[(id)kCGWindowNumber] unsignedIntValue];
     CGRect frame;
-    if (!wid || pid <= 0 || [record[(id)kCGWindowLayer] intValue] != 0 || !record_rect(record, &frame)) return NULL;
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    if (!app || !shareable_owner(pid, app.bundleIdentifier)) return NULL;
+    if (!wid || !shareable_record(record)) return NULL;
+    if (source != OinkRequireApplicationFrame && !record_rect(record, &frame)) return NULL;
     // WindowServer reports a Stage Manager thumbnail for a shelved
     // window. Preserve the actual document size and return position.
-    if (useApplicationFrame) {
+    if (source != OinkServerFrame) {
         AXUIElementRef owner = NULL, target = NULL;
         CGRect document;
         if (copy_ax_window(wid, pid, &owner, &target, &document, NULL)) {
             frame = document;
             CFRelease(target);
             CFRelease(owner);
+        } else if (source == OinkRequireApplicationFrame) {
+            // Never mistake a Stage Manager thumbnail for a user drag home.
+            return NULL;
         }
     }
     return json_string(@{ @"id": @(wid), @"pid": @(pid),
@@ -409,9 +472,13 @@ static char *window_json(NSDictionary *record, BOOL useApplicationFrame) {
 
 char *oink_window_info(uint32_t windowID, int32_t expectedPID) {
     @autoreleasepool {
-        NSDictionary *record = window_record(windowID);
-        if ([record[(id)kCGWindowOwnerPID] intValue] != expectedPID) return NULL;
-        return window_json(record, YES);
+        return window_json(owned_window_record(windowID, expectedPID), OinkPreferApplicationFrame);
+    }
+}
+
+char *oink_window_observed(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        return window_json(owned_window_record(windowID, expectedPID), OinkRequireApplicationFrame);
     }
 }
 
@@ -450,14 +517,14 @@ char *oink_window_at_point(double x, double y) {
             if (!record_rect(record, &frame) || !CGRectContainsPoint(frame, point)) continue;
             NSNumber *alpha = record[(id)kCGWindowAlpha];
             if (alpha && alpha.doubleValue <= 0) continue;
-            if ([record[(id)kCGWindowLayer] intValue] == 0) return window_json(record, NO);
+            if ([record[(id)kCGWindowLayer] intValue] == 0) return window_json(record, OinkServerFrame);
             pid_t owner = 0;
             CGWindowID wid = hit_window(point, &owner);
             if (!wid || owner <= 0) return NULL;
             NSDictionary *target = window_record(wid);
             if ([target[(id)kCGWindowOwnerPID] intValue] != owner || !record_rect(target, &frame)
                 || !CGRectContainsPoint(frame, point)) return NULL;
-            return window_json(target, NO);
+            return window_json(target, OinkServerFrame);
         }
         return NULL;
     }
@@ -469,6 +536,26 @@ bool oink_window_focus(uint32_t windowID, int32_t expectedPID, bool activate) {
         if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return false;
         BOOL ok = !ax_bool(window, kAXMinimizedAttribute)
             && (activate ? ax_activate(app, window) : ax_is_focused(app, window));
+        CFRelease(window); CFRelease(app);
+        return ok;
+    }
+}
+
+// Validate frame and focus on the same AX object. In particular, scrolling
+// must not enumerate the same application's windows for each separate check.
+bool oink_window_ensure_focus(uint32_t windowID, int32_t expectedPID,
+                              double x, double y, double width, double height) {
+    @autoreleasepool {
+        CGRect expected = CGRectMake(x, y, width, height), frame;
+        if (!valid_rect(expected) || !shareable_record(owned_window_record(windowID, expectedPID))) return false;
+        AXUIElementRef app = NULL, window = NULL;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, &frame, NULL)) return false;
+        BOOL ok = CGRectEqualToRect(frame, expected) && !ax_bool(window, kAXMinimizedAttribute);
+        if (ok && !ax_is_focused(app, window)) {
+            // Raising a window can move it between stages. Old coordinates
+            // must not become actionable until the owner sends a new revision.
+            ok = ax_raise(app, window) && ax_rect(window, &frame) && CGRectEqualToRect(frame, expected);
+        }
         CFRelease(window); CFRelease(app);
         return ok;
     }
@@ -1308,6 +1395,8 @@ typedef struct {
 @property CGDirectDisplayID displayID;
 /// A window stream has no display guard, cadence timer or embedded cursor.
 @property BOOL independentWindow;
+/// A temporary loss of window content must not retire its last valid image.
+@property BOOL interruptedWindow;
 @property NSUInteger ticks;
 /// Registered for display reconfiguration; kept alive by its unregistration.
 @property id displayGuard;
@@ -1438,6 +1527,48 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
     return same;
 }
 
+enum {
+    OinkSkipSample,
+    OinkClearPicture,
+    OinkHoldWindow,
+    OinkCacheWindow,
+    OinkUsePicture,
+};
+
+// ScreenCaptureKit sends status notifications as well as pictures. A display
+// must drop its buffer on a blank or suspension. A desktop-independent window
+// can retain its own last good buffer for a restore or keyframe request.
+uint32_t oink_video_sample_action(int32_t status, bool window, bool configuring, bool emptyContent) {
+    switch (status) {
+        case SCFrameStatusBlank:
+        case SCFrameStatusSuspended:
+            return window ? OinkHoldWindow : OinkClearPicture;
+        case SCFrameStatusStopped:
+            return OinkClearPicture;
+        case SCFrameStatusStarted:
+        case SCFrameStatusComplete:
+            if (window && emptyContent) return OinkHoldWindow;
+            if (configuring) return window ? OinkCacheWindow : OinkSkipSample;
+            return OinkUsePicture;
+        default:
+            return OinkSkipSample;
+    }
+}
+
+// Some transitions have a full-sized surface but no window in it. Check
+// explicit content metadata only. A white document is a valid picture.
+static BOOL empty_window_content(id value) {
+    CGRect rect;
+    if ([value isKindOfClass:NSDictionary.class]) {
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)value, &rect)) return NO;
+    } else if ([value isKindOfClass:NSValue.class] && !strcmp([value objCType], @encode(CGRect))) {
+        rect = [value rectValue];
+    } else {
+        return NO;
+    }
+    return CGRectIsEmpty(rect);
+}
+
 @implementation OinkDisplayCapture
 - (instancetype)init {
     self = [super init];
@@ -1489,6 +1620,7 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
 }
 - (void)pauseFrames {
     [self clearLatest];
+    self.interruptedWindow = NO;
     self.fresh = NO;
     self.lastPTS = kCMTimeInvalid;
     self.freshSlotUs = 0;
@@ -1561,34 +1693,30 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
     NSDictionary *info = attachments.firstObject;
     NSNumber *status = info[SCStreamFrameInfoStatus];
     if (!status) return;
-    switch (status.integerValue) {
-        case SCFrameStatusIdle: return; // The retained frame remains current.
-        case SCFrameStatusBlank:
-        case SCFrameStatusSuspended:
-        case SCFrameStatusStopped:
-            [self pauseFrames];
-            return;
-        case SCFrameStatusStarted:
-        case SCFrameStatusComplete: break;
-        default: return;
-    }
-    if (atomic_load(&configuring)) return;
+    uint32_t action = oink_video_sample_action(status.intValue, self.independentWindow, atomic_load(&configuring),
+        self.independentWindow && empty_window_content(info[SCStreamFrameInfoContentRect]));
+    if (action == OinkSkipSample) return;
+    if (action == OinkClearPicture) { [self pauseFrames]; return; }
+    if (action == OinkHoldWindow) { self.interruptedWindow = YES; return; }
+    if (!CMSampleBufferDataIsReady(sample)) return;
     NSNumber *displayTime = info[SCStreamFrameInfoDisplayTime];
     if (displayTime && displayTime.unsignedLongLongValue < self.earliestDisplayTime) return;
     CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
     if (!image) return;
     // Frames produced before a resize took effect belong to the old geometry.
     if (CVPixelBufferGetWidth(image) != self.geometry.width || CVPixelBufferGetHeight(image) != self.geometry.height) return;
-    if (self.independentWindow && status.integerValue == SCFrameStatusComplete && self.encoder
-        && !atomic_load(&windowHidden) && same_window_picture(image, self.latest)) {
+    if (self.interruptedWindow || (self.independentWindow && status.integerValue == SCFrameStatusStarted)) {
+        // Even a stationary document needs a new independent frame on resume.
+        self.interruptedWindow = NO;
+        self.freshSlotUs = 0;
+        atomic_store(&forceKeyframe, true);
+    }
+    if (self.independentWindow && self.encoder && !atomic_load(&windowHidden)
+        && same_window_picture(image, self.latest)) {
         // Do not displace a pending update, suppress a recovery, or use an
         // unchanged refresh as a reason to encode another video frame.
         if (self.fresh || atomic_load(&forceKeyframe)) [self encodeLatest];
         return;
-    }
-    if (!self.encoder) {
-        NSString *failure = nil;
-        if (![self makeEncoder:&failure]) { [self report:failure]; return; }
     }
     CVPixelBufferRetain(image);
     [self clearLatest];
@@ -1596,6 +1724,9 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
     self.fresh = YES;
     self.waited = NO;
     atomic_fetch_add(&screenFrames, 1);
+    // A static window's only new-size frame may precede the configuration
+    // completion. Keep it, but publish nothing until the update succeeds.
+    if (action == OinkCacheWindow) return;
     // Encode now: waiting for the next timer tick would add up to one frame of
     // latency and, with two independent 60 Hz clocks, duplicate or skip frames.
     [self encodeLatest];
@@ -1674,7 +1805,7 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
                 } else if (rateChanged) {
                     atomic_store(&self->targetFps, nextFps);
                     [self scheduleTimer:nextFps];
-                    if (self.latest && !atomic_load(&self->stopping) && !atomic_load(&self->held)) {
+                    if (!self.independentWindow && self.latest && !atomic_load(&self->stopping) && !atomic_load(&self->held)) {
                         NSString *error = nil;
                         if (![self makeEncoder:&error]) {
                             problem = error;
@@ -1685,6 +1816,7 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
                 if (cursorChanged) self.earliestDisplayTime = applied;
                 atomic_store(&self->configuring, false);
                 atomic_store(&self->changingFormat, false);
+                if (!failure && self.independentWindow) [self encodeLatest];
                 dispatch_semaphore_signal(done);
             });
         }];
@@ -1702,7 +1834,11 @@ static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previ
 // retry a picture that waited for the encoder or to repeat a static screen.
 - (void)encodeLatest {
     if (atomic_load(&stopping) || atomic_load(&failed) || atomic_load(&held) || atomic_load(&configuring)
-        || atomic_load(&windowHidden) || !self.latest || !self.encoder) return;
+        || atomic_load(&windowHidden) || !self.latest) return;
+    if (!self.encoder) {
+        NSString *failure = nil;
+        if (![self makeEncoder:&failure]) { [self report:failure]; return; }
+    }
     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
     if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(self.lastPTS) && CMTimeCompare(pts, self.lastPTS) <= 0)) return;
     uint64_t pts_us = (uint64_t)CMTimeConvertScale(pts, 1000000, kCMTimeRoundingMethod_Default).value;
