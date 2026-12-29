@@ -21,6 +21,15 @@ pub(crate) struct Viewers {
     retired: Mutex<VecDeque<(oink_foundation::DeviceId, String)>>,
 }
 
+/// The display mode of the monitor hosting the viewer window, in its native
+/// pixels. Zero width/height means it has not been sampled yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HostDisplay {
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+}
+
 struct Entry {
     session: WindowSession,
     generation: u32,
@@ -32,7 +41,7 @@ struct Entry {
     /// The picture-area size last reported to the source's extended display.
     sent_size: Option<ViewerSize>,
     /// Reported by the monitor hosting the viewer, independent of the picture size.
-    refresh_hz: u32,
+    host: HostDisplay,
     #[cfg(windows)]
     display_watch: Option<tokio::sync::oneshot::Sender<()>>,
     /// Receives and presents the stream natively instead of the page.
@@ -70,6 +79,9 @@ pub(crate) enum ViewerTransport {
     /// The extended display follows this window's picture area and DPI.
     #[default]
     Follow,
+    /// The extended display follows the hosting monitor's native pixels and
+    /// this window's DPI, so a small window still shows a full-resolution desktop.
+    Monitor,
     /// The extended display and stream stay 1920×1080 whatever the window does.
     #[serde(rename = "fixed_1080p")]
     Fixed1080p,
@@ -234,7 +246,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     surface_sequence: 0,
                     sending: Arc::new(Mutex::new(())),
                     sent_size: None,
-                    refresh_hz: 0,
+                    host: HostDisplay::default(),
                     #[cfg(windows)]
                     display_watch: None,
                     native: None,
@@ -313,7 +325,7 @@ fn monitor_hz(frequency: u32) -> u32 {
 }
 
 #[cfg(windows)]
-fn display_hz(hwnd: isize) -> Option<u32> {
+fn host_display(hwnd: isize) -> Option<HostDisplay> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
@@ -336,14 +348,19 @@ fn display_hz(hwnd: isize) -> Option<u32> {
             return None;
         }
     }
-    Some(if mode.dmFields.contains(DM_DISPLAYFREQUENCY) {
+    let refresh_hz = if mode.dmFields.contains(DM_DISPLAYFREQUENCY) {
         monitor_hz(mode.dmDisplayFrequency)
     } else {
         0
+    };
+    (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some(HostDisplay {
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        refresh_hz,
     })
 }
 
-/// Moving between equally sized displays and changing refresh in Windows
+/// Moving between displays of equal pixel size, or changing refresh in Windows,
 /// need not cause a resize or DPI event. Sample outside the UI and media
 /// threads, including when the page has taken over playback.
 #[cfg(windows)]
@@ -367,7 +384,7 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                 _ = &mut stopped => return,
                 _ = interval.tick() => {}
             }
-            let sample = tauri::async_runtime::spawn_blocking(move || display_hz(hwnd)).await;
+            let sample = tauri::async_runtime::spawn_blocking(move || host_display(hwnd)).await;
             {
                 let registry = app.state::<Viewers>();
                 let mut entries = registry.entries.lock().unwrap();
@@ -379,12 +396,18 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize) {
                     return;
                 };
                 // Retain the previous reading through transient monitor changes.
-                let Ok(Some(hz)) = sample else { continue };
-                if hz == entry.refresh_hz {
+                let Ok(Some(host)) = sample else { continue };
+                if host == entry.host {
                     continue;
                 }
-                entry.refresh_hz = hz;
-                tracing::info!(view = %label, refresh_hz = hz, "viewer monitor refresh changed");
+                entry.host = host;
+                tracing::info!(
+                    view = %label,
+                    width = host.width,
+                    height = host.height,
+                    refresh_hz = host.refresh_hz,
+                    "viewer monitor changed"
+                );
             }
             let current = label.clone();
             crate::app::on_main(&app, move |app| refresh_surface(app, &current));
@@ -734,13 +757,30 @@ fn requested_size(
     bounds: ContentBounds,
     scale: f64,
     client: Option<(u32, u32)>,
-    refresh_hz: u32,
+    host: HostDisplay,
 ) -> Option<ViewerSize> {
     let size = match bounds.transport {
         ViewerTransport::Follow => stage_size(bounds, scale, client),
+        ViewerTransport::Monitor => monitor_size(host, scale).or_else(|| stage_size(bounds, scale, client)),
         ViewerTransport::Fixed1080p => Some(FIXED_1080P),
     }?;
-    Some(ViewerSize { refresh_hz, ..size })
+    Some(ViewerSize {
+        refresh_hz: host.refresh_hz,
+        ..size
+    })
+}
+
+/// The hosting monitor's native pixel grid. The viewer letterboxes and scales
+/// the stream inside its own window; the source desktop keeps the monitor's
+/// resolution instead of shrinking to a small window's physical pixels.
+fn monitor_size(host: HostDisplay, scale: f64) -> Option<ViewerSize> {
+    let size = ViewerSize {
+        width: host.width,
+        height: host.height,
+        scale,
+        refresh_hz: 0,
+    };
+    size.valid().then_some(size)
 }
 
 /// The stage in physical pixels: what the source's extended display should match.
@@ -838,7 +878,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         };
         entry.last_rect = Some(rect);
         if let Some(native) = &entry.native {
-            native.set_refresh_hz(entry.refresh_hz);
+            native.set_refresh_hz(entry.host.refresh_hz);
             // The picture window covers exactly the picture, in client pixels,
             // from before its first picture; it is visible only with one.
             let shown = visible
@@ -872,18 +912,13 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
                 .as_ref()
                 .is_none_or(|native| native.status().presented_revision == entry.session.geometry.revision);
         entry.surface_sequence = entry.surface_sequence.wrapping_add(1);
-        let resize = requested_size(
-            bounds,
-            scale,
-            client.map(|size| (size.width, size.height)),
-            entry.refresh_hz,
-        )
-        .filter(|size| {
-            !entry.closing
-                && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
-                && entry.sent_size != Some(*size)
-        })
-        .map(|size| (entry.session.id.clone(), size));
+        let resize = requested_size(bounds, scale, client.map(|size| (size.width, size.height)), entry.host)
+            .filter(|size| {
+                !entry.closing
+                    && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
+                    && entry.sent_size != Some(*size)
+            })
+            .map(|size| (entry.session.id.clone(), size));
         if let Some((_, size)) = resize {
             entry.sent_size = Some(size);
         }
@@ -1074,7 +1109,7 @@ mod tests {
     }
     /// What `refresh_surface` would send next: the requested size, once per change.
     fn next(sent: &mut Option<ViewerSize>, bounds: ContentBounds, scale: f64) -> Option<ViewerSize> {
-        let size = requested_size(bounds, scale, None, 0).filter(|size| *sent != Some(*size))?;
+        let size = requested_size(bounds, scale, None, HostDisplay::default()).filter(|size| *sent != Some(*size))?;
         *sent = Some(size);
         Some(size)
     }
@@ -1145,7 +1180,10 @@ mod tests {
         assert!((rect.x - 0.).abs() < 1e-6 && (rect.width - 2560.).abs() < 1e-6);
         assert!((rect.y - 47.).abs() < 1e-6 && (rect.height - 1440.).abs() < 1e-6);
         // The stream is still requested at 1080p in full screen.
-        assert_eq!(requested_size(picture, 1.5, Some((2560, 1600)), 0), Some(FIXED_1080P));
+        assert_eq!(
+            requested_size(picture, 1.5, Some((2560, 1600)), HostDisplay::default()),
+            Some(FIXED_1080P)
+        );
     }
     #[test]
     fn fixed_1080p_is_a_1080p_extended_display_and_stream_on_the_source() {
@@ -1155,10 +1193,19 @@ mod tests {
         assert_eq!(encode_size(points, Some(FIXED_1080P)), (1920, 1080));
     }
     #[test]
-    fn switching_monitor_rate_alone_updates_follow_and_fixed_requests() {
-        for transport in [ViewerTransport::Follow, ViewerTransport::Fixed1080p] {
+    fn switching_monitor_rate_alone_updates_follow_monitor_and_fixed_requests() {
+        for transport in [
+            ViewerTransport::Follow,
+            ViewerTransport::Monitor,
+            ViewerTransport::Fixed1080p,
+        ] {
             let area = stage(1600., 900., transport);
-            let request = |hz| requested_size(area, 1.0, None, monitor_hz(hz)).unwrap();
+            let host = |hz| HostDisplay {
+                width: 3840,
+                height: 2160,
+                refresh_hz: monitor_hz(hz),
+            };
+            let request = |hz| requested_size(area, 1.0, None, host(hz)).unwrap();
             let unknown = request(0);
             assert_eq!(request(1), unknown);
             assert_eq!(request(29), unknown);
@@ -1180,6 +1227,65 @@ mod tests {
         }
     }
     #[test]
+    fn monitor_mode_follows_the_monitor_not_the_small_window() {
+        let small = stage(1280., 720., ViewerTransport::Monitor);
+        let uhd = HostDisplay {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+        };
+        let size = requested_size(small, 1.5, Some((1920, 1080)), uhd).unwrap();
+        assert_eq!(
+            size,
+            ViewerSize {
+                width: 3840,
+                height: 2160,
+                scale: 1.5,
+                refresh_hz: 60,
+            }
+        );
+        // The source turns this into a 1920×1080 point, 2x desktop at 4K.
+        let mode = size.display_mode(true);
+        assert_eq!(
+            (mode.points, mode.density, mode.pixels),
+            ((1920, 1080), 2, (3840, 2160))
+        );
+        // A smaller window on the same monitor keeps the same request.
+        let smaller = stage(800., 450., ViewerTransport::Monitor);
+        assert_eq!(requested_size(smaller, 1.5, Some((1200, 675)), uhd), Some(size));
+        // Moving to another monitor follows that monitor's native pixels.
+        let qhd = HostDisplay {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 60,
+        };
+        let moved = requested_size(small, 1.5, Some((1920, 1080)), qhd).unwrap();
+        assert_eq!(
+            moved,
+            ViewerSize {
+                width: 2560,
+                height: 1440,
+                scale: 1.5,
+                refresh_hz: 60,
+            }
+        );
+        // Before the monitor is sampled, fall back to following the window.
+        let unsampled_bounds = ContentBounds {
+            viewport_height: 720.,
+            ..small
+        };
+        let unsampled = requested_size(unsampled_bounds, 1.5, Some((1920, 1080)), HostDisplay::default());
+        assert_eq!(
+            unsampled,
+            Some(ViewerSize {
+                width: 1920,
+                height: 1080,
+                scale: 1.5,
+                refresh_hz: 0,
+            })
+        );
+    }
+    #[test]
     fn transport_defaults_to_follow_for_older_pages_and_rejects_unknown_modes() {
         let json = serde_json::json!({
             "rect": { "x": 0.0, "y": 0.0, "width": 640.0, "height": 360.0 },
@@ -1193,6 +1299,12 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ContentBounds>(fixed).unwrap().transport,
             ViewerTransport::Fixed1080p
+        );
+        let mut monitor = json.clone();
+        monitor["transport"] = "monitor".into();
+        assert_eq!(
+            serde_json::from_value::<ContentBounds>(monitor).unwrap().transport,
+            ViewerTransport::Monitor
         );
         let mut unknown = json;
         unknown["transport"] = "fixed_4k".into();
@@ -1248,7 +1360,7 @@ mod tests {
                     ..stage(css_width, css_height, ViewerTransport::Follow)
                 };
                 assert_eq!(
-                    requested_size(area, scale, Some((2560, 1440)), 0),
+                    requested_size(area, scale, Some((2560, 1440)), HostDisplay::default()),
                     Some(ViewerSize {
                         width: 2560,
                         height: 1440,

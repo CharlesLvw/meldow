@@ -32,7 +32,7 @@ export function ViewerApp() {
   const [inputCompatible, setInputCompatible] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
   const [controls, setControls] = useState(false);
-  const [transport, setTransport] = useState<ViewerTransport>('follow');
+  const [transport, setTransport] = useState<ViewerTransport>('monitor');
   // Who receives the stream: unknown until attached, then the window itself
   // (a native picture above this page) or this page's own receiver.
   const [receiver, setReceiver] = useState<'native' | 'page' | null>(null);
@@ -272,7 +272,11 @@ export function ViewerApp() {
       <span className="window-viewer__actions">
         {display && <Segmented<ViewerTransport> size="sm" aria-label={tr('传输分辨率')} value={transport} disabled={ended}
           onChange={setTransport}
-          options={[{ value: 'follow', label: tr('跟随窗口') }, { value: 'fixed_1080p', label: tr('固定 1080p') }]} />}
+          options={[
+            { value: 'monitor', label: tr('跟随显示器') },
+            { value: 'follow', label: tr('跟随窗口') },
+            { value: 'fixed_1080p', label: tr('固定 1080p') },
+          ]} />}
         {(!ended || fullscreen) && <Button size="sm" onClick={() => changeFullscreen(!fullscreen)}>
           {fullscreen ? tr('退出全屏') : tr('全屏')}
         </Button>}

@@ -2,8 +2,11 @@
 
 Meldow puts the displays of several computers on one canvas, to be used with one keyboard and mouse. A Windows PC can also serve as an extended display of a Mac.
 
+This fork release includes the Windows x64 installer and the corresponding source archive only. The Mac package is unchanged from upstream and is not part of this release.
+
 ## Changes since 0.4.9
 
+- Windows: the extended display adds Follow display, now the default. A small viewer window keeps the hosting monitor's native resolution instead of shrinking the extended desktop to the window's pixels. The existing Follow window and Fixed 1080p modes remain available.
 - Mac: an update could stand still after the click on Restart to update. The window closed and nothing more happened. Meldow now ends itself for the installer and no longer depends on a request from the installer that can fail to arrive.
 - Download update takes the newest version. An offer that had been on the screen for a while could be an older version, and the update then ran twice in a row.
 - Mac: a network failure during an update is shown as one. It could appear as an invalid signature.
@@ -11,26 +14,11 @@ Meldow puts the displays of several computers on one canvas, to be used with one
 
 Meldow 0.4.0 to 0.4.9 offer this version as an update. From 0.4.8 on, the update dialog opens by itself. Install the same version on every computer of a group.
 
-On a Mac, the version that is already installed carries out the update, so the update to this version can still stand still once: the window closes after the click on Restart to update and Meldow does not come back. After a minute, open Activity Monitor, select Meldow, click the Stop button in the toolbar and choose Quit, not Force Quit. The update then goes on by itself.
-
 On Windows, the version that is already installed carries out the update. From 0.4.6 or older, the update can go back to that version at the last step in rare cases. Meldow keeps working in the old version then. Install the MSI from this page over it.
 
 On Windows, 0.4.0 and 0.4.1 still download an update without the proxy and show 0% until it has arrived. When that download does not finish, install the MSI from this page over the installed version.
 
 Known problem: files other than pictures, such as a screen recording, are not recognised when a second clipboard sync tool brings them back. When a paste gives an older file, turn that tool's cross-device copy and paste off on one of the computers.
-
-## Mac (Apple silicon, macOS 14.2 or later)
-
-1. Download the file whose name ends in `macos-arm64.zip`, unzip it and drag `Meldow.app` into the Applications folder in Finder.
-2. Meldow is signed with the project's own certificate and Apple has not notarized it, so macOS blocks the first start. Open the app once, then choose Open Anyway in System Settings under Privacy & Security. Or clear the download mark in Terminal:
-
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/Meldow.app
-   ```
-
-3. Meldow leads you through its permissions on first start: keyboard and mouse control, Screen Recording for the extended display, and System Audio Recording for sending this Mac's sound to another computer. A permission that was skipped can be granted later in Meldow's settings under Permissions.
-
-   System Settings lists keyboard and mouse control under another name in each macOS: Accessibility up to macOS 26, Device Control and Data Access in 27.0 to 27.2, and System & App Protection Override from 27.3 on. In 27.3, choose Override System Protections when you add Meldow. The blue Choose Apps button is not enough. Meldow shows these steps in a small window next to System Settings. The steps for 27.3 were written without such a Mac at hand and have not been tried on one yet, so a detail can differ.
 
 ## Windows (x64)
 
