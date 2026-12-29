@@ -16,9 +16,6 @@ const KEYS: [KeyCode; 4] = [
 ];
 /// How long the pointer pushes when no key belongs to the gesture.
 const PUSH_US: u64 = 500_000;
-/// A window that is let go at the edge itself is tiled by the system, so the button comes up
-/// this far inside the screen.
-const RELEASE_INSET: f64 = 60.;
 
 /// For the owner of the native windows, in this order.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,24 +54,16 @@ impl Router {
         let Some((input, gesture)) = self.dnd_window_waiting().filter(|(_, gesture)| gesture.asked) else {
             return false;
         };
-        let (normal, landing) = (gesture.edge.normal, gesture.landing.clone());
-        let Some(from) = self.pointer.clone() else {
-            return false;
-        };
-        let Some(bounds) = self
-            .displays
-            .iter()
-            .find(|d| d.key == from.screen.display)
-            .map(|d| d.bounds)
-        else {
+        let landing = gesture.landing.clone();
+        // This system lets go where the drag began, and the window is back there. At the edge it
+        // would tile the window. And it puts a window back to where it was dropped when the
+        // unseen screen goes, whatever has moved it since.
+        let Some(start) = self.dnd.press_origin.clone() else {
             return false;
         };
         tracing::info!(?input, to = ?landing.screen.device, epoch = self.epoch + 1, "a dragged window goes along");
         let trail = self.trail_pointer();
-        let at = bounds.clamp(Point::new(
-            from.local.x - normal.0 * RELEASE_INSET,
-            from.local.y - normal.1 * RELEASE_INSET,
-        ));
+        let at = start.local;
         let left = MouseButton::Left;
         // This system has seen the press itself, and the hand still holds the button.
         let own = input == self.me() && self.buttons.get(&left) == Some(&Target::Local);
@@ -83,7 +72,7 @@ impl Router {
         } else {
             InjectEvent::MoveTo { pos: at }
         }));
-        self.pointer = Some(ScreenPos::new(from.screen, at));
+        self.pointer = Some(start);
         self.dnd.window.carried = Some(input);
         if input != self.me() {
             self.release_button_ref(left);

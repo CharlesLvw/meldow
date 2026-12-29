@@ -214,8 +214,8 @@ fn a_window_goes_along_and_every_press_finds_its_release() {
                 desk.drag(mouse, keys);
                 assert!(desk.routers[M].carry_window());
                 desk.settle();
-                // The system lets go inside the screen, where it does not tile the window.
-                assert!(near(desk.cursor[M], 1410., -500.));
+                // The system lets go where the drag began.
+                assert!(near(desk.cursor[M], 1300., -500.));
                 assert_eq!(desk.place(), "windows");
                 assert!((desk.cursor[W].y - 810.).abs() < 1.);
                 assert_eq!(desk.push(mouse, 5., 0.), "windows");
