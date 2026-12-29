@@ -78,7 +78,7 @@ mod volume_diagnostics;
 pub use button_diagnostics::{ButtonHold, ButtonRefusal, ButtonSourcePress};
 pub use dnd::{
     DndCmd, DndEvent, DndIntegrity, DndPreparation, DndSourceEffect, DndTarget, IntegrityOutcome, NativeObservation,
-    PhysicalObservation, RolePartition, SourcePhase,
+    PhysicalObservation, RolePartition, SourcePhase, WindowDragEvent,
 };
 use resistance::Resistance;
 pub use volume_diagnostics::{VolumeAction, VolumeDecision, VolumeDestination, VolumeOriginKind};
@@ -328,6 +328,8 @@ pub enum StatusEvent {
     Hotkey {
         action: String,
     },
+    /// Questions about the window that may hang on the pointer, see [`WindowDragEvent`].
+    WindowDrag(WindowDragEvent),
 }
 
 /// 本机所知的焦点。
@@ -1586,6 +1588,7 @@ impl Router {
 
     /// 取走待执行的输出（按产生顺序）。
     pub fn drain_outputs(&mut self) -> Vec<Output> {
+        self.dnd_window_sync();
         self.refresh_windows_locks();
         self.sync_entry_protection();
         // 任何入口都可能改变焦点、按钮、游戏模式或设置：交出输出前统一同步拖尾状态。
@@ -1734,6 +1737,9 @@ impl Router {
                 }
                 let disposition = self.local_motion(dx, dy, if local_mouse_woke { None } else { ev.cursor }, now);
                 self.window_pointer(self.me());
+                if active {
+                    self.dnd_window_moved();
+                }
                 disposition
             }
             InputEvent::Button { button, pressed } => {
@@ -2115,6 +2121,7 @@ impl Router {
             self.buttons.insert(button, t);
             if button == MouseButton::Left && t == Target::Local {
                 self.dnd.press_origin = self.pointer.clone();
+                self.dnd_window_pressed();
             }
             if let Target::Remote(d) = t {
                 self.send(d, Message::Input(InputMsg::Button { button, pressed }));
@@ -2189,6 +2196,10 @@ impl Router {
             {
                 // Consume both edges: before release this cancels the drag;
                 // after release it protects its pending native completion.
+                self.keys.insert(code, vec![Target::Dropped]);
+                return Disposition::Swallow;
+            }
+            if self.dnd_window_key(self.cfg.device, code) {
                 self.keys.insert(code, vec![Target::Dropped]);
                 return Disposition::Swallow;
             }
@@ -2991,6 +3002,7 @@ impl Router {
                 } else if self.holder == me {
                     self.remote_motion(origin, dx, dy, now);
                     self.window_pointer(origin);
+                    self.dnd_window_moved();
                 } else {
                     self.forward(origin, hops, msg);
                 }
@@ -3106,6 +3118,11 @@ impl Router {
             (HeldItem::Key(KeyCode::ESCAPE), true)
                 if (self.holder == self.me() || self.dnd_drop_released()) && self.dnd_escape(origin) =>
             {
+                return;
+            }
+            (HeldItem::Key(code), true) if self.dnd_window_key(origin, code) => {
+                self.target_mapped_key(origin, code, KeyCode::NONE, true);
+                self.press_routes.entry((origin, item)).or_default().insert(from);
                 return;
             }
             _ => {}
@@ -3648,6 +3665,7 @@ impl Router {
             if *rc == 1 {
                 if button == MouseButton::Left {
                     self.dnd.press_origin = self.pointer.clone();
+                    self.dnd_window_pressed();
                 }
                 self.out
                     .push(Output::Inject(InjectEvent::Button { button, pressed: true }));
@@ -4141,6 +4159,9 @@ impl Router {
                 if holder == me {
                     continue;
                 }
+            }
+            if self.dnd_window_keeps(code) {
+                continue;
             }
             let ts = self.keys.get(&code).cloned().unwrap_or_default();
             let (device, os) = if holder == me {

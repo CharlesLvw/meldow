@@ -6,6 +6,8 @@ use crate::display_layout::TopologyLayout;
 use oink_display::layout as dl;
 use oink_foundation::{input_transform::InputTransform, session::Boot};
 
+mod window_drag;
+
 const M: usize = 0;
 const W: usize = 1;
 const IDS: [DeviceId; 2] = [DeviceId([1; 32]), DeviceId([2; 32])];
@@ -72,6 +74,9 @@ struct Desk {
     cursor: [Point; 2],
     source: usize,
     now: Micros,
+    /// The buttons and keys that the system of each computer gets to see.
+    seen: [Vec<InjectEvent>; 2],
+    dragged: Vec<WindowDragEvent>,
 }
 
 impl Desk {
@@ -121,6 +126,8 @@ impl Desk {
             cursor,
             source,
             now: 1_000_000,
+            seen: Default::default(),
+            dragged: Vec::new(),
         };
         desk.routers[M].reclaim_focus(None);
         desk.settle();
@@ -160,7 +167,7 @@ impl Desk {
         for _ in 0..64 {
             let mut busy = false;
             for from in [M, W] {
-                for out in std::mem::take(&mut self.routers[from].out) {
+                for out in self.routers[from].drain_outputs() {
                     busy = true;
                     match out {
                         Output::Send { msg, .. } => {
@@ -168,6 +175,10 @@ impl Desk {
                         }
                         Output::Inject(InjectEvent::MoveTo { pos } | InjectEvent::MoveToWithDelta { pos, .. })
                         | Output::RestoreLocal { at: pos } => self.cursor[from] = pos,
+                        Output::Inject(event @ (InjectEvent::Button { .. } | InjectEvent::Key { .. })) => {
+                            self.seen[from].push(event)
+                        }
+                        Output::Status(StatusEvent::WindowDrag(event)) => self.dragged.push(event),
                         _ => {}
                     }
                 }
@@ -188,7 +199,17 @@ impl Desk {
             time_us: self.now,
             cursor: Some(self.cursor[mouse]),
         };
-        self.routers[mouse].on_local_event(&event, self.now)
+        let disposition = self.routers[mouse].on_local_event(&event, self.now);
+        if disposition == Disposition::Pass {
+            match event.event {
+                InputEvent::Button { button, pressed } => {
+                    self.seen[mouse].push(InjectEvent::Button { button, pressed });
+                }
+                InputEvent::Key { code, pressed } => self.seen[mouse].push(InjectEvent::Key { code, pressed }),
+                _ => {}
+            }
+        }
+        disposition
     }
 
     /// One report of a mouse. The system moves its own cursor first and knows its own
