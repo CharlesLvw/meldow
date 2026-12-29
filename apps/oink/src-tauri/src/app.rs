@@ -597,14 +597,11 @@ pub fn run() {
             oink_agent::logs::flush();
         }
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen {
-            has_visible_windows, ..
-        } = event
-        {
-            if !crate::viewer::own_process(handle) {
-                show_main(handle);
-            } else if !has_visible_windows {
+        if let tauri::RunEvent::Reopen { .. } = event {
+            if crate::viewer::own_process(handle) {
                 crate::viewer::macos::bring_back(handle);
+            } else {
+                show_main(handle);
             }
         }
         let _ = (handle, event);

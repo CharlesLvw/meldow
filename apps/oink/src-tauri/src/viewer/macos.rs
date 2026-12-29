@@ -257,11 +257,18 @@ pub(super) fn stay_windowed(app: &AppHandle, label: &str) {
     }
 }
 
-/// Takes a viewer out of the Dock again. Its own tile does the same, but there
-/// is none when macOS minimizes windows into the application's icon.
+/// Takes a viewer out of the Dock again when none is in sight. macOS leaves it
+/// there for someone who comes with Command+Tab or clicks on the icon.
 pub(crate) fn bring_back(app: &AppHandle) {
-    let mut windows = app.webview_windows().into_values();
-    if let Some(window) = windows.find(|window| window.is_minimized().unwrap_or(false)) {
+    let windows = app.webview_windows();
+    if !super::own_process(app) || windows.values().any(|window| window.is_visible().unwrap_or(false)) {
+        return;
+    }
+    // Always the same one: a click on the icon also activates the application.
+    let minimized = windows
+        .iter()
+        .filter(|(_, window)| window.is_minimized().unwrap_or(false));
+    if let Some((_, window)) = minimized.max_by_key(|(label, _)| *label) {
         let _ = window.unminimize();
     }
 }
@@ -288,6 +295,7 @@ pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn
         ("NSWindowDidChangeBackingPropertiesNotification", None),
         ("NSApplicationDidHideNotification", None),
         ("NSApplicationDidUnhideNotification", None),
+        ("NSApplicationDidBecomeActiveNotification", None),
         ("NSApplicationDidChangeScreenParametersNotification", None),
         ("NSWindowDidEnterFullScreenNotification", Some(true)),
         ("NSWindowDidExitFullScreenNotification", Some(false)),
@@ -296,6 +304,9 @@ pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn
     .map(|(name, fullscreen)| {
         let app = app.clone();
         let callback = RcBlock::new(move |notification: std::ptr::NonNull<NSNotification>| {
+            if name == "NSApplicationDidBecomeActiveNotification" {
+                return bring_back(&app);
+            }
             // SAFETY: the notification is live throughout this main-queue callback.
             let object = unsafe { notification.as_ref() }.object();
             let labels: Vec<_> = app.state::<Viewers>().entries.lock().unwrap().keys().cloned().collect();
