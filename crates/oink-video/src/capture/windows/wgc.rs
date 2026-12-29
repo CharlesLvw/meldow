@@ -58,6 +58,7 @@ pub(super) struct Capture {
     size: SizeInt32,
     /// Its pictures can have another size than `size`, those of a monitor not.
     window: bool,
+    marked: bool,
 }
 
 impl Capture {
@@ -97,6 +98,7 @@ impl Capture {
         );
         // On newer Windows, let the capture worker pace displays faster than 60 Hz.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+        let marked = session.SetIsBorderRequired(false).is_err();
 
         // Coalesce wakes, never queue pictures on a callback thread or block
         // it on the encoder. Neither callback retains its event source.
@@ -122,6 +124,7 @@ impl Capture {
             device: direct,
             size,
             window,
+            marked,
         };
         capture.session.StartCapture()?;
         Ok(capture)
@@ -129,6 +132,20 @@ impl Capture {
 
     pub(super) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether Windows draws a line along the edge of what is captured. Windows 10 always does. The
+    /// pictures of a window do not have it, those of its monitor do.
+    pub(super) fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// As on Windows 10.
+    #[cfg(test)]
+    pub(super) fn mark(&mut self) -> Result<()> {
+        self.session.SetIsBorderRequired(true)?;
+        self.marked = true;
+        Ok(())
     }
 
     /// The largest picture there is room for. At first that is the window.

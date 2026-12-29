@@ -137,6 +137,44 @@ fn copy(
     Ok(texture)
 }
 
+/// Gives the picture of the monitor the edge that the window has alone. On the monitor, Windows
+/// marks a captured window there.
+fn copy_edge(device: &ID3D11Device, alone: &Picture, onto: &ID3D11Texture2D) -> Result<()> {
+    /// The line is 3 pixels wide on a monitor at 100 %.
+    const EDGE: u32 = 8;
+    let (width, height) = even(alone.size);
+    let (inner_right, inner_bottom) = (width.saturating_sub(EDGE), height.saturating_sub(EDGE));
+    for (left, top, right, bottom) in [
+        (0, 0, width, height - inner_bottom),
+        (0, inner_bottom, width, height),
+        (0, 0, width - inner_right, height),
+        (inner_right, 0, width, height),
+    ] {
+        let region = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        };
+        // SAFETY: both are BGRA textures of this device and have this even size.
+        unsafe {
+            device.GetImmediateContext()?.CopySubresourceRegion(
+                onto,
+                0,
+                left,
+                top,
+                0,
+                &alone.texture,
+                0,
+                Some(&region),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The monitor on which the window stands, as long as the picture comes from it.
 struct Screen {
     capture: Capture,
@@ -280,6 +318,10 @@ impl WindowWorker {
         };
         let device = &self.publisher.device;
         let texture = copy(device, &image, part.corner, part.size, screen.latest.take())?;
+        let marked = self.capture.as_ref().is_some_and(Capture::marked);
+        if let Some(alone) = self.latest.as_ref().filter(|alone| marked && alone.size == part.size) {
+            copy_edge(device, alone, &texture)?;
+        }
         self.newest += 1;
         screen.latest = Some(Picture {
             texture,
@@ -957,7 +999,10 @@ mod tests {
         let neighbour = plain_window(left - 260, 260);
         let _other = menu(WS_POPUP, (left - 160, 280, 100, 60), neighbour.hwnd());
         let (mut worker, mut second) = (share(&window)?, share(&neighbour)?);
+        // Newer systems leave out the line around a captured window, Windows 10 never does.
+        worker.capture.as_mut().context("no capture")?.mark()?;
         until(&mut worker, with_menu(40..140, 50..110)).context("a menu")?;
+        let marked = edges(left, 260);
         until(&mut second, with_menu(100..200, 20..80)).context("a menu of another shared window")?;
         assert!(worker.screen.is_some() && second.screen.is_some());
 
@@ -969,7 +1014,10 @@ mod tests {
         let closing = soon(move || front.close());
         let back = until(&mut worker, with_menu(40..140, 50..110)).context("no window in front any more")?;
         closing.join().expect("the window has gone");
-        note(&format!("RAN: {NAME}: the menu is back after {} ms", back.as_millis()));
+        note(&format!(
+            "RAN: {NAME}: the menu is back after {} ms, edges on the monitor {marked:x?}",
+            back.as_millis()
+        ));
         Ok(())
     }
 }
