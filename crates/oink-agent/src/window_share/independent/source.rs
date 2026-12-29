@@ -8,6 +8,8 @@ use oink_video::{
     WindowSender,
     capture::{self, Absence},
 };
+#[cfg(all(test, debug_assertions))]
+mod both_ways_tests;
 mod drag;
 pub(super) use drag::Grab;
 
@@ -231,8 +233,7 @@ impl Desk {
     fn negotiating(&self) -> bool {
         self.source.as_ref().is_some_and(|source| source.placing.is_some())
             || self
-                .windows
-                .iter()
+                .windows_in(WindowDirection::Source)
                 .any(|app| app.session.view.state == WindowState::Connecting)
     }
 
@@ -540,7 +541,10 @@ impl Owner {
         if !self.streams.independent(peer, true) {
             return Err(unavailable(UNSUPPORTED));
         }
-        if self.session.is_some() || self.apps.active() {
+        if let Some(reason) = self.conflict(peer, WindowDirection::Source, false) {
+            return Err(state_error(reason));
+        }
+        if self.apps.source_active() {
             return Err(state_error(BUSY));
         }
         let mut source = Source::new(self.host(peer)?, false);
@@ -561,10 +565,11 @@ impl Owner {
         .map_err(unavailable)?;
         source.stand(unseen);
         let marker = source.marker.clone();
-        self.apps.bound = self.streams.resume_peer(peer);
+        self.bind(peer);
         self.apps.source = Some(source);
         if request::source_paused(&self.node) || !self.streams.independent(peer, true) {
-            self.close_apps(Some(request::INTERRUPTED.into()), false).await;
+            self.close_side(WindowDirection::Source, Some(request::INTERRUPTED.into()), false)
+                .await;
             return Err(unavailable(request::INTERRUPTED));
         }
         self.publish_app(&marker);
@@ -653,7 +658,11 @@ impl Owner {
         {
             return Err(unavailable(request::INTERRUPTED));
         }
-        if self.apps.windows.iter().any(|s| s.session.view.source_window.id == id) {
+        if self
+            .apps
+            .windows_in(WindowDirection::Source)
+            .any(|s| s.session.view.source_window.id == id)
+        {
             return Err(state_error(UNAVAILABLE));
         }
         if self.apps.negotiating() {
@@ -689,6 +698,7 @@ impl Owner {
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
+        let first = self.apps.windows_in(WindowDirection::Source).next().is_none();
         let source = self.apps.source.as_mut().unwrap();
         let (standing, home) = match opened {
             Ok(ok) => ok,
@@ -703,7 +713,7 @@ impl Owner {
         let scale = standing.scale;
         let mut app = outgoing(peer, slot.id, standing, slot.sdp.is_some());
         app.original = Some(home);
-        app.picker_offer = self.apps.windows.is_empty();
+        app.picker_offer = first;
         let view = app.session.view.clone();
         self.apps.windows.push(app);
         let action = Action::AppOffer {
@@ -1039,7 +1049,8 @@ impl Owner {
                 )
             };
             if !dedicated || !request::recording::allowed() {
-                self.close_apps(Some(screen::IDENTITY_LOST.into()), true).await;
+                self.close_side(WindowDirection::Source, Some(screen::IDENTITY_LOST.into()), true)
+                    .await;
                 return;
             }
             if let Ok(rect) = bounds
@@ -1050,8 +1061,9 @@ impl Owner {
             }
         }
         // A new window may still hang on the pointer, for example a tab that becomes one.
-        let looks = self.apps.source.as_ref().is_some_and(|source| source.look_at <= now);
-        if looks && !self.apps.windows.is_empty() && !self.apps.negotiating() && !button_held(&self.node) {
+        let looks = self.apps.source.as_ref().is_some_and(|source| source.look_at <= now)
+            && self.apps.windows_in(WindowDirection::Source).next().is_some();
+        if looks && !self.apps.negotiating() && !button_held(&self.node) {
             self.share_new_window().await;
             return;
         }
@@ -1085,7 +1097,7 @@ impl Owner {
     /// unseen screen first takes the mode of the monitor that shows its only window. With
     /// several windows it stays as it is, because a new mode moves everything on it.
     async fn requested_points(&mut self, index: usize) -> Option<(f64, f64)> {
-        let alone = self.apps.windows.len() == 1;
+        let alone = self.apps.windows_in(WindowDirection::Source).count() == 1;
         let source = self.apps.source.as_mut()?;
         let screen = source.screen.as_ref()?;
         let app = &mut self.apps.windows[index];

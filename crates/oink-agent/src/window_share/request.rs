@@ -172,8 +172,8 @@ impl Session {
 
 impl Owner {
     pub(super) fn request_display(&mut self, peer: DeviceId) -> ApiResult<WindowSession> {
-        if self.session.is_some() || self.apps.active() {
-            return Err(state_error(BUSY));
+        if let Some(reason) = self.conflict(peer, WindowDirection::Viewer, true) {
+            return Err(state_error(reason));
         }
         if !self.streams.display_source(peer) {
             return Err(unavailable(INTERRUPTED));
@@ -207,8 +207,8 @@ impl Owner {
             crate::display_driver::UNSUPPORTED
         } else if !self.node.allows_display_request(peer) {
             DENIED
-        } else if self.session.is_some() || self.apps.active() {
-            BUSY
+        } else if let Some(reason) = self.conflict(peer, WindowDirection::Source, true) {
+            reason
         } else if self.begin(peer, Some(id.clone())).await.is_ok() {
             return;
         } else if source_paused(&self.node) {

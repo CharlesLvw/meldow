@@ -156,9 +156,8 @@ impl Owner {
 
     pub(super) async fn poll_recovery(&mut self, peer: DeviceId) {
         let now = Instant::now();
-        let authorized = self.apps.bound.is_some()
-            && self.streams.resume_peer(peer) == self.apps.bound
-            && self.streams.independent(peer, self.apps.source_active());
+        let authorized =
+            self.apps.bound.is_some() && self.streams.resume_peer(peer) == self.apps.bound && self.apps_agreed(peer);
         let Some(state) = self.apps.recovery.as_mut() else {
             return;
         };
@@ -206,7 +205,7 @@ impl Owner {
         for index in 0..self.apps.windows.len() {
             self.repeat_control(index);
             #[cfg(any(target_os = "macos", windows))]
-            if self.apps.source_active() {
+            if self.apps.windows[index].session.view.direction == WindowDirection::Source {
                 // Revalidate the original AX identity and current screen before
                 // allowing capture or input again, even on an unchanged track.
                 let app = &mut self.apps.windows[index];

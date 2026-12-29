@@ -5,7 +5,11 @@ mod recovery;
 #[cfg(any(target_os = "macos", windows))]
 mod source;
 
-pub(super) const BUSY: &str = "independent_busy: another screen or window session is open";
+const BUSY: &str = "independent_busy: another screen or window session is open";
+/// Not both at once: a window moves onto the extended display without help.
+pub(super) const GIVES_SCREEN: &str = "independent_gives_screen: the desktop is extended to the other computer already";
+pub(super) const GIVES_WINDOWS: &str = "independent_gives_windows: single windows go to the other computer already";
+pub(super) const OTHER_PEER: &str = "independent_other_peer: something is shared with another computer";
 const UNSUPPORTED: &str = "independent_unsupported: use compatible test builds on two directly connected computers";
 
 #[derive(Default, Debug)]
@@ -34,10 +38,15 @@ impl Catalog {
         }
     }
 
+    /// The desk takes every window with it that this computer gives, and none that it shows.
     fn blocked(&self, id: &str) -> bool {
+        let given = self
+            .views
+            .iter()
+            .any(|v| v.id == id && v.direction == WindowDirection::Source);
         self.stopping
             .iter()
-            .any(|s| s == id || self.views.iter().any(|v| v.id == *s && v.source_window.id == u32::MAX))
+            .any(|s| s == id || (given && self.views.iter().any(|v| v.id == *s && v.source_window.id == u32::MAX)))
     }
 
     fn accepts(&self, id: &str) -> bool {
@@ -236,11 +245,7 @@ impl Desk {
         self.peer().is_some()
     }
     pub(super) fn peer(&self) -> Option<DeviceId> {
-        #[cfg(any(target_os = "macos", windows))]
-        if let Some(s) = &self.source {
-            return Some(s.marker.peer);
-        }
-        self.windows.first().map(|s| s.session.view.peer)
+        self.views().next().map(|view| view.peer)
     }
     pub(super) fn source_active(&self) -> bool {
         #[cfg(any(target_os = "macos", windows))]
@@ -252,7 +257,25 @@ impl Desk {
             false
         }
     }
-    fn index(&self, id: &str) -> Option<usize> {
+    /// The windows of both directions, and the desk that the given ones go to.
+    pub(super) fn views(&self) -> impl Iterator<Item = &WindowSession> {
+        #[cfg(any(target_os = "macos", windows))]
+        let marker = self.source.as_ref().map(|source| &source.marker);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let marker = None;
+        let windows = self.windows.iter().map(|app| &app.session.view);
+        marker.into_iter().chain(windows)
+    }
+    /// Whether single windows go in this direction, or their desk is open.
+    pub(super) fn uses(&self, side: WindowDirection) -> bool {
+        self.views().any(|view| view.direction == side)
+    }
+    /// The windows that this computer gives, or those that it shows.
+    fn windows_in(&self, side: WindowDirection) -> impl Iterator<Item = &App> {
+        let windows = self.windows.iter();
+        windows.filter(move |app| app.session.view.direction == side)
+    }
+    pub(super) fn index(&self, id: &str) -> Option<usize> {
         self.windows.iter().position(|s| s.session.view.id == id)
     }
     pub(super) fn session(&mut self, id: &str) -> Option<&mut Session> {
@@ -268,14 +291,14 @@ impl Desk {
         let Some(slot) = independent_slot(id) else {
             return false;
         };
-        if self.source_active() || self.windows.len() >= MAX_INDEPENDENT_WINDOWS {
+        if self.windows.len() >= MAX_INDEPENDENT_WINDOWS {
             return false;
         }
         let mut groups = std::collections::HashSet::new();
         let mut existing = false;
-        for app in &self.windows {
+        for app in self.windows_in(WindowDirection::Viewer) {
             let view = &app.session.view;
-            if view.peer != peer || view.direction != WindowDirection::Viewer || view.state != WindowState::Ready {
+            if view.peer != peer || view.state != WindowState::Ready {
                 return false;
             }
             let Some(group) = independent_group(&view.id) else {
@@ -306,7 +329,8 @@ impl Owner {
         if let Some(source) = &self.apps.source {
             // Block any later window before retiring this exact unused destination.
             let mut catalog = lock(&self.handle.catalog);
-            if self.apps.windows.is_empty() && source.marker.id == id && catalog.accepts(id) {
+            let empty = self.apps.windows_in(WindowDirection::Source).next().is_none();
+            if empty && source.marker.id == id && catalog.accepts(id) {
                 catalog.stopping.push(id.to_owned());
                 return true;
             }
@@ -325,6 +349,21 @@ impl Owner {
         {
             self.update_wake.notify_one();
         }
+    }
+
+    /// The single windows belong to the run of the peer that the first one of them met.
+    fn bind(&mut self, peer: DeviceId) {
+        if !self.apps.active() {
+            self.apps.bound = self.streams.resume_peer(peer);
+        }
+    }
+
+    /// Whether the connection still carries single windows in every direction that has some.
+    fn apps_agreed(&self, peer: DeviceId) -> bool {
+        [WindowDirection::Source, WindowDirection::Viewer]
+            .into_iter()
+            .filter(|side| self.apps.uses(*side))
+            .all(|side| self.streams.independent(peer, side == WindowDirection::Source))
     }
 
     fn publish_app(&self, view: &WindowSession) {
@@ -349,7 +388,9 @@ impl Owner {
             );
         }
         #[cfg(any(target_os = "macos", windows))]
-        if let Some(s) = self.apps.source.as_mut() {
+        if view.direction == WindowDirection::Source
+            && let Some(s) = self.apps.source.as_mut()
+        {
             let last = !self
                 .apps
                 .windows
@@ -388,35 +429,53 @@ impl Owner {
         }
     }
     pub(super) async fn close_apps(&mut self, reason: Option<String>, notify: bool) {
-        if self.apps.active() {
-            tracing::info!(
-                windows = self.apps.windows.len(),
-                notify,
-                failed = reason.is_some(),
-                "independent desk stopping"
-            );
+        self.close_side(WindowDirection::Viewer, reason.clone(), notify).await;
+        self.close_side(WindowDirection::Source, reason, notify).await;
+    }
+    /// Ends all single windows that this computer gives, or all that it shows.
+    pub(super) async fn close_side(&mut self, side: WindowDirection, reason: Option<String>, notify: bool) {
+        if !self.apps.uses(side) {
+            return;
         }
-        while let Some(app) = self.apps.windows.last() {
-            let id = app.session.view.id.clone();
-            self.close_app(&id, reason.clone(), notify).await;
+        let windows = self.apps.windows_in(side);
+        let ids: Vec<_> = windows.map(|app| app.session.view.id.clone()).collect();
+        tracing::info!(
+            source = side == WindowDirection::Source,
+            windows = ids.len(),
+            notify,
+            failed = reason.is_some(),
+            "independent desk stopping"
+        );
+        for id in ids.iter().rev() {
+            self.close_app(id, reason.clone(), notify).await;
         }
         #[cfg(any(target_os = "macos", windows))]
-        if let Some(source) = self.apps.source.take() {
+        if side == WindowDirection::Source
+            && let Some(source) = self.apps.source.take()
+        {
             let marker = source.finish(reason).await;
-            lock(&self.handle.snapshot).publish(&marker, false);
+            // So that a second stop finds it. An extended display keeps this place for its input.
+            if self.session.is_none() {
+                lock(&self.handle.snapshot).publish(&marker, false);
+            }
             self.publish_app(&marker);
         }
-        self.end_recovery();
+        if !self.apps.active() {
+            self.end_recovery();
+        }
     }
 
     pub(super) async fn check_apps(&mut self) {
         let Some(peer) = self.apps.peer() else {
             return;
         };
-        let sending = self.apps.source_active();
-        if (sending && request::source_paused(&self.node)) || (!sending && request::peer_paused(&self.node, peer)) {
-            self.close_apps(Some(request::PAUSED.into()), true).await;
-            return;
+        if self.apps.uses(WindowDirection::Source) && request::source_paused(&self.node) {
+            self.close_side(WindowDirection::Source, Some(request::PAUSED.into()), true)
+                .await;
+        }
+        if self.apps.uses(WindowDirection::Viewer) && request::peer_paused(&self.node, peer) {
+            self.close_side(WindowDirection::Viewer, Some(request::PAUSED.into()), true)
+                .await;
         }
         let stopping = lock(&self.handle.catalog).stopping.clone();
         for id in stopping {
@@ -425,8 +484,7 @@ impl Owner {
             } else {
                 #[cfg(any(target_os = "macos", windows))]
                 if self.apps.source.as_ref().is_some_and(|source| source.marker.id == id) {
-                    self.close_apps(None, true).await;
-                    break;
+                    self.close_side(WindowDirection::Source, None, true).await;
                 }
             }
         }
@@ -442,7 +500,7 @@ impl Owner {
             self.close_apps(Some(request::INTERRUPTED.into()), false).await;
             return;
         }
-        if !self.streams.independent(peer, sending) {
+        if !self.apps_agreed(peer) {
             self.interrupted_control().await;
         }
         if self.apps.recovery.is_some() {
@@ -665,18 +723,19 @@ impl Owner {
             if self.retired.contains(&id) {
                 return;
             }
-            if self.session.is_some()
-                || self.apps.recovery.is_some()
-                || !self.streams.independent(peer, false)
-                || !self
-                    .apps
-                    .accept_offer(peer, &id, sdp.is_some(), self.streams.window_groups(peer, false))
-            {
+            let refused = self.conflict(peer, WindowDirection::Viewer, false).or_else(|| {
+                let limit = self.streams.window_groups(peer, false);
+                let accepted = self.apps.recovery.is_none()
+                    && self.streams.independent(peer, false)
+                    && self.apps.accept_offer(peer, &id, sdp.is_some(), limit);
+                (!accepted).then_some(BUSY)
+            });
+            if let Some(reason) = refused {
                 let _ = self.streams.send(
                     peer,
                     &Action::Close {
                         id,
-                        reason: Some(BUSY.into()),
+                        reason: Some(reason.into()),
                     },
                 );
                 return;
@@ -702,9 +761,7 @@ impl Owner {
                 icon: None,
                 minimized: false,
             };
-            if self.apps.windows.is_empty() {
-                self.apps.bound = self.streams.resume_peer(peer);
-            }
+            self.bind(peer);
             self.publish_app(&view);
             self.apps.windows.push(App::new(view));
             return;
@@ -887,6 +944,40 @@ mod tests {
         assert!(desk.index(&slot(0).id).is_none());
     }
     #[test]
+    fn what_this_computer_gives_counts_only_for_the_limit_of_all_windows() {
+        let mut desk = Desk::default();
+        for i in 1..MAX_INDEPENDENT_WINDOWS {
+            let mut given = slot(0);
+            given.id = format!("af{i:022x}000001a0");
+            given.direction = WindowDirection::Source;
+            given.state = WindowState::Connecting;
+            desk.windows.push(App::new(given));
+        }
+        assert!(desk.accept_offer(PC, &slot(0).id, true, 1));
+        desk.windows.push(App::new(slot(0)));
+        assert!(!desk.accept_offer(PC, &slot(1).id, false, 1));
+        desk.windows.remove(0);
+        assert!(desk.accept_offer(PC, &slot(1).id, false, 1));
+    }
+    #[test]
+    fn the_extended_display_is_listed_beside_the_single_windows() {
+        let (tx, _commands) = mpsc::channel(1);
+        let handle = Handle {
+            tx,
+            snapshot: Default::default(),
+            catalog: Default::default(),
+            directions: Default::default(),
+            input: Default::default(),
+            surface_generation: Default::default(),
+            surface_gate: Default::default(),
+            wake: Default::default(),
+        };
+        let screen = placeholder(PC, "a".repeat(32), "Trial", WindowDirection::Source);
+        lock(&handle.snapshot).publish(&screen, false);
+        lock(&handle.catalog).publish(&slot(0));
+        assert_eq!(handle.sessions(), [screen, slot(0)]);
+    }
+    #[test]
     fn the_place_of_the_release_is_there_exactly_when_the_window_left_the_hand() {
         let mut app = App::new(slot(0));
         let pointer = || Some(oink_foundation::Point::new(-640., 52.5));
@@ -942,17 +1033,26 @@ mod tests {
     }
     #[test]
     fn stopping_the_mac_host_blocks_every_slot_before_cleanup() {
-        let mut host = slot(0);
+        let given = |i| WindowSession {
+            direction: WindowDirection::Source,
+            ..slot(i)
+        };
+        let mut host = given(0);
         host.id = "0".repeat(32);
         host.source_window.id = u32::MAX;
+        let mut shown = slot(0);
+        shown.id = format!("af{:022x}000001a0", 77);
         let mut c = Catalog::default();
         c.publish(&host);
+        c.publish(&shown);
         for i in 0..4 {
-            c.publish(&slot(i));
+            c.publish(&given(i));
         }
         c.stopping.push(host.id);
         for i in 0..4 {
             assert!(!c.accepts(&slot(i).id));
         }
+        // It comes from the other computer.
+        assert!(c.accepts(&shown.id));
     }
 }

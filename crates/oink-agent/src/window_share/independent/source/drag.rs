@@ -187,8 +187,8 @@ impl Owner {
         if !self.streams.window_carry(peer, true) {
             return Err(UNSUPPORTED);
         }
-        if self.session.is_some() || source.map_or(!self.apps.windows.is_empty(), |s| s.marker.peer != peer) {
-            return Err(BUSY);
+        if let Some(reason) = self.conflict(peer, WindowDirection::Source, false) {
+            return Err(reason);
         }
         if self.apps.recovery.is_some() || source.is_some_and(|s| !lock(&self.handle.catalog).accepts(&s.marker.id)) {
             return Err(request::INTERRUPTED);
@@ -299,7 +299,7 @@ impl Owner {
     async fn dragged_slot(&mut self, peer: DeviceId, vacant: Option<(usize, usize)>) -> ApiResult<Slot> {
         if self.apps.source.is_none() {
             let marker = self.host(peer)?;
-            self.apps.bound = self.streams.resume_peer(peer);
+            self.bind(peer);
             self.publish_app(&marker);
             self.apps.source = Some(Source::new(marker, true));
         }
