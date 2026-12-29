@@ -240,7 +240,7 @@ pub(super) fn stay_windowed(app: &AppHandle, label: &str) {
 
 /// Takes a viewer that left full screen out of the Dock again. Its own tile
 /// does the same, but there is none when macOS minimizes windows into the
-/// application's icon.
+/// application's icon. The icon of an extended display is for its window alone.
 pub(crate) fn bring_back(app: &AppHandle) -> bool {
     let away: Vec<_> = app
         .state::<Viewers>()
@@ -248,7 +248,7 @@ pub(crate) fn bring_back(app: &AppHandle) -> bool {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, entry)| entry.away.is_some())
+        .filter(|(_, entry)| entry.away.is_some() || entry.session.display)
         .map(|(label, _)| label.clone())
         .collect();
     away.iter()

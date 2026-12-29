@@ -12,7 +12,8 @@
     "select_all": "Select All",
     "window": "Window",
     "minimize": "Minimize",
-    "close_window": "Close Window"
+    "close_window": "Close Window",
+    "stop_display": "Stop Extended Display"
   },
   "zh-Hans": {
     "about": "关于 Meldow",
@@ -27,6 +28,7 @@
     "select_all": "全选",
     "window": "窗口",
     "minimize": "最小化",
-    "close_window": "关闭窗口"
+    "close_window": "关闭窗口",
+    "stop_display": "停止扩展屏"
   }
 }

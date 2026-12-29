@@ -476,11 +476,19 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     let Some(session) = crate::viewer::preparing(app, label, generation) else {
         return Ok(());
     };
+    // The backend starts the process of an extended display in the background
+    // unless the person asked for that display on this computer.
+    let own_process = crate::viewer::own_process(app);
+    let activation = if own_process && !std::env::args().any(|arg| arg == "--background") {
+        Activation::User
+    } else {
+        Activation::Background
+    };
     app.state::<Shell>()
         .activation
         .lock()
         .unwrap()
-        .insert(label.to_owned(), Activation::Background);
+        .insert(label.to_owned(), activation);
     #[cfg(target_os = "macos")]
     {
         crate::app_icon::dock(app, true);
@@ -503,6 +511,8 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .visible(false)
         .focused(false)
         .decorations(true)
+        // Two processes must not share one store on disk.
+        .incognito(own_process)
         .initialization_script(crate::app::ERROR_REPORTER)
         .initialization_script(crate::system_locale::initialization_script())
         .initialization_script(format!(
@@ -751,26 +761,29 @@ fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
         native.setIgnoresMouseEvents(false);
         native.setAlphaValue(1.0);
     }
+    let activation = _app
+        .state::<Shell>()
+        .activation
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .copied()
+        .unwrap_or(Activation::Background);
     #[cfg(windows)]
-    {
-        let activation = _app
-            .state::<Shell>()
-            .activation
-            .lock()
-            .unwrap()
-            .get(window.label())
-            .copied()
-            .unwrap_or(Activation::Background);
-        show_windows(window, activation)?;
-    }
+    show_windows(window, activation)?;
     #[cfg(not(windows))]
     window.show()?;
     #[cfg(target_os = "macos")]
     {
         if crate::viewer::registered(_app, window.label()) {
+            // The Dock can miss an icon that is set before it knows the application,
+            // and this window may never get the focus that sets it again.
+            crate::app_icon::dock(_app, true);
             // Remote sharing creates a visible receiver without stealing focus
             // from the user's current local application.
-            return Ok(());
+            if activation == Activation::Background {
+                return Ok(());
+            }
         }
         // AppKit activation and all native preparation stay on its main thread.
         let mtm = objc2::MainThreadMarker::new().expect("normal window on main thread");

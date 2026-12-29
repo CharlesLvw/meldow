@@ -27,7 +27,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) mod smoke;
 #[cfg(target_os = "macos")]
-mod viewer_app;
+pub mod viewer_app;
 static NODE: Mutex<Option<Node>> = Mutex::new(None);
 
 pub(crate) fn attach(node: &Node) {

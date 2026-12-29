@@ -23,9 +23,19 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
 #[derive(Default)]
 pub(crate) struct Viewers {
+    /// The session of an extended display that this process shows, see `viewer_process`.
+    only: Option<String>,
     next: AtomicU64,
     entries: Mutex<HashMap<String, Entry>>,
     retired: Mutex<VecDeque<(oink_foundation::DeviceId, String)>>,
+}
+impl Viewers {
+    pub(crate) fn new(only: Option<String>) -> Self {
+        Self {
+            only,
+            ..Self::default()
+        }
+    }
 }
 
 struct Entry {
@@ -190,6 +200,18 @@ fn api(app: &AppHandle) -> Result<Arc<dyn AgentApi>, ApiError> {
         })
 }
 
+/// Whether this process shows an extended display, and is not the interface.
+pub(crate) fn own_process(app: &AppHandle) -> bool {
+    app.state::<Viewers>().only.is_some()
+}
+
+/// Such a process ends with its window, after the backend has heard of it.
+fn leave(app: &AppHandle) {
+    if own_process(app) {
+        app.exit(0);
+    }
+}
+
 pub(crate) fn registered(app: &AppHandle, label: &str) -> bool {
     app.state::<Viewers>().entries.lock().unwrap().contains_key(label)
 }
@@ -241,8 +263,10 @@ pub(crate) fn creation_failed(app: &AppHandle, label: &str) {
             native.close();
         }
         if let Ok(api) = api(app) {
+            let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = api.window_share_stop(entry.session.id);
+                leave(&app);
             });
         }
     }
@@ -280,8 +304,20 @@ fn awaiting_offer(session: &WindowSession) -> bool {
     session.state == WindowState::Connecting && session.offer_sdp.is_none() && group_id(session).is_none()
 }
 
+/// On a Mac each extended display has a process of its own, and with it an icon
+/// in the Dock. The interface shows everything else.
+fn shown_here(only: Option<&str>, session: &WindowSession) -> bool {
+    match only {
+        Some(id) => session.id == id,
+        None => !(cfg!(target_os = "macos") && session.display),
+    }
+}
+
 pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
-    if value.direction != WindowDirection::Viewer || !oink_foundation::window_share::valid_session_id(&value.id) {
+    if value.direction != WindowDirection::Viewer
+        || !oink_foundation::window_share::valid_session_id(&value.id)
+        || !shown_here(app.state::<Viewers>().only.as_deref(), value)
+    {
         return;
     }
     // The requesting display waits for the source's offer. A connecting
@@ -1582,9 +1618,11 @@ pub(crate) fn window_event(app: &AppHandle, label: &str, event: &tauri::WindowEv
                 retired.pop_front();
             }
             drop(retired);
+            let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _serial = entry.sending.lock().unwrap();
                 let _ = api.window_share_stop(entry.session.id);
+                leave(&app);
             });
         }
         return;
@@ -1710,10 +1748,10 @@ mod full_screen_windows_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn application(id: String) -> WindowSession {
+    pub(crate) fn application(id: String) -> WindowSession {
         use oink_foundation::window_share::{WindowGeometry, WindowInfo};
         let rect = bounds().rect;
         WindowSession {
@@ -1743,6 +1781,25 @@ mod tests {
             held: None,
             icon: None,
         }
+    }
+
+    #[test]
+    fn an_extended_display_on_a_mac_is_shown_by_the_process_started_for_it() {
+        let window = application("a".repeat(32));
+        let display = WindowSession {
+            id: "b".repeat(32),
+            display: true,
+            ..window.clone()
+        };
+        let next = WindowSession {
+            id: "c".repeat(32),
+            ..display.clone()
+        };
+        assert!(shown_here(None, &window));
+        assert_eq!(shown_here(None, &display), cfg!(windows));
+        let only = Some(display.id.as_str());
+        assert!(shown_here(only, &display));
+        assert!(!shown_here(only, &window) && !shown_here(only, &next));
     }
 
     #[test]

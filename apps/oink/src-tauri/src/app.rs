@@ -248,7 +248,20 @@ async fn open_diagnostics_folder(window: tauri::WebviewWindow, state: State<'_, 
 
 pub fn run() {
     oink_agent::logs::init_ui();
-    tracing::info!(pid = std::process::id(), "UI process starting");
+    // On a Mac a second process beside the interface shows an extended display.
+    #[cfg(target_os = "macos")]
+    let viewer = crate::viewer_process::session();
+    #[cfg(windows)]
+    let viewer: Option<String> = None;
+    tracing::info!(
+        pid = std::process::id(),
+        viewer = viewer.as_deref(),
+        "UI process starting"
+    );
+    #[cfg(target_os = "macos")]
+    if viewer.is_none() && crate::viewer_process::opens_meldow_instead() {
+        return;
+    }
     let ui_lock;
     let remote_api;
     let api: Option<Arc<dyn AgentApi>> = {
@@ -260,9 +273,11 @@ pub fn run() {
             tracing::error!(%error);
             return;
         }
-        match oink_agent::instance::acquire_ui(&data_dir) {
+        // The lock stands for the interface, which other processes ask for windows.
+        let lock = viewer.is_none().then(|| oink_agent::instance::acquire_ui(&data_dir));
+        match lock.transpose() {
             Ok(lock) => {
-                ui_lock = Some(lock);
+                ui_lock = lock;
                 #[cfg(windows)]
                 if let Err(error) = crate::foreground_windows::publish() {
                     tracing::error!(%error, "could not publish foreground owner");
@@ -302,7 +317,7 @@ pub fn run() {
         // keyboard Raw Input registrations, avoiding WM_INPUT work at mouse rate.
         .device_event_filter(tauri::DeviceEventFilter::Always)
         .manage(crate::shell::Shell::default())
-        .manage(crate::viewer::Viewers::default())
+        .manage(crate::viewer::Viewers::new(viewer.clone()))
         .manage(crate::app_icon::AppIcon::default())
         .manage(crate::live_views::Demand::default())
         .manage(Backend {
@@ -313,9 +328,12 @@ pub fn run() {
             update_window: Arc::new(crate::update_window::Owner::default()),
             startup: crate::service::Startup::new(cfg!(windows)),
             remote: remote_api,
-            capture: Mutex::new(Some(oink_agent::telemetry::UiCapture::new(
-                oink_foundation::paths::data_dir(),
-            ))),
+            // Its files belong to the interface.
+            capture: Mutex::new(
+                viewer
+                    .is_none()
+                    .then(|| oink_agent::telemetry::UiCapture::new(oink_foundation::paths::data_dir())),
+            ),
             control: Mutex::new(None),
             _ui_lock: ui_lock,
         })
@@ -364,24 +382,18 @@ pub fn run() {
             handler(invoke)
         })
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            if let Some(session) = viewer {
+                crate::viewer_process::setup(app.handle(), session)?;
+                return Ok(());
+            }
             app.manage(crate::sponsor::SponsorList::start());
             #[cfg(target_os = "macos")]
             {
                 crate::native_menu::install(app.handle(), oink_agent::config::UiLanguage::Auto)?;
                 app.on_menu_event(|app, event| {
                     use oink_agent::native_controls::ShellAction;
-                    let focused = || app.webview_windows().into_values().find(|w| w.is_focused().unwrap_or(false));
-                    match event.id().as_ref() {
-                        "shell-close-window" => {
-                            if let Some(window) = focused() { let _ = window.close(); }
-                            return;
-                        }
-                        "shell-minimize" => {
-                            if let Some(window) = focused() { crate::viewer::macos::minimize(app, &window); }
-                            return;
-                        }
-                        _ => {}
-                    }
+                    crate::native_menu::window_command(app, event.id().as_ref());
                     let action = match event.id().as_ref() {
                         "shell-about" => ShellAction::About,
                         "shell-main" => ShellAction::Show,
@@ -529,7 +541,8 @@ pub fn run() {
             event: tauri::WindowEvent::Focused(true),
             ..
         } = &event
-            && crate::shell_policy::View::from_label(label).is_some_and(crate::shell_policy::View::normal)
+            && (crate::shell_policy::View::from_label(label).is_some_and(crate::shell_policy::View::normal)
+                || crate::viewer::own_process(handle))
         {
             // The first Accessory→Regular activation registers the Dock tile
             // asynchronously. Reapply once focus confirms that activation.
@@ -588,6 +601,7 @@ pub fn run() {
             has_visible_windows, ..
         } = event
             && (has_visible_windows || !crate::viewer::macos::bring_back(handle))
+            && !crate::viewer::own_process(handle)
         {
             show_main(handle);
         }

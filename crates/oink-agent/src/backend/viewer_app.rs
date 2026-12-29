@@ -10,6 +10,15 @@ use std::process::{Command, Stdio};
 /// that an entry which the person keeps in the Dock goes on working.
 const FOLDER: &str = "viewers";
 
+/// Whether `executable` is the interface program inside such a copy.
+pub fn is_copy(executable: &Path) -> bool {
+    // viewers/<name>.app/Contents/MacOS/meldow
+    executable
+        .ancestors()
+        .nth(4)
+        .is_some_and(|folder| folder.ends_with(FOLDER))
+}
+
 /// The copy for the screen called `name`. It is made anew for another build of
 /// the interface program, and copies of other builds are deleted.
 pub(super) fn prepare(helper: &Path, data_dir: &Path, name: &str) -> Result<PathBuf> {
@@ -105,6 +114,7 @@ mod tests {
 
         let office = prepare("Office PC");
         assert_eq!(office, root.path().join("viewers/Office PC.app"));
+        assert!(is_copy(&executable(&office)) && !is_copy(&executable(&helper)));
         assert_eq!(std::fs::read(executable(&office)).unwrap(), b"first");
         // Marks inside the copies tell a kept one from one made anew.
         let mark = |app: &Path| app.join("mark");

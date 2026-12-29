@@ -127,7 +127,7 @@ pub(crate) fn dock(app: &AppHandle, force: bool) {
     drop(settings);
     let mut applied = state.applied_dark.lock().unwrap();
     if force || *applied != Some(dark) {
-        match platform::apply(mtm, dark) {
+        match platform::apply(mtm, crate::viewer::own_process(app), dark) {
             Ok(()) => *applied = Some(dark),
             Err(error) => tracing::warn!(%error, "could not update Dock icon"),
         }
@@ -202,12 +202,13 @@ mod platform {
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
 
-    pub(super) fn apply(mtm: MainThreadMarker, dark: bool) -> Result<(), String> {
+    pub(super) fn apply(mtm: MainThreadMarker, display: bool, dark: bool) -> Result<(), String> {
         // Let AppKit pick a resolution instead of rasterizing filters on the main thread.
-        let icon: &[u8] = if dark {
-            include_bytes!("../icons/icon-dark.icns")
-        } else {
-            include_bytes!("../icons/icon.icns")
+        let icon: &[u8] = match (display, dark) {
+            (false, false) => include_bytes!("../icons/icon.icns"),
+            (false, true) => include_bytes!("../icons/icon-dark.icns"),
+            (true, false) => include_bytes!("../icons/display-macos.png"),
+            (true, true) => include_bytes!("../icons/display-macos-dark.png"),
         };
         let data = NSData::with_bytes(icon);
         let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or("could not decode application icon")?;
