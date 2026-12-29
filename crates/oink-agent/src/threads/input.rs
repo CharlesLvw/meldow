@@ -163,6 +163,13 @@ pub enum InputCommand {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     DndAvailable(bool),
+    /// A window hangs on the pointer and may go along. False when the button is up already
+    /// or the pointer has left the edge.
+    CarryWindow {
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Nothing that could go along hangs on the pointer.
+    KeepWindow,
     DndItems {
         incomplete: bool,
         peer: DeviceId,

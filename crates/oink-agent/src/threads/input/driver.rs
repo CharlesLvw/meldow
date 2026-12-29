@@ -204,6 +204,7 @@ impl Driver {
         let mut router = Router::new(config, Arc::new(layout.topology.with_online(online.clone())));
         router.set_local_input_transform(snapshots.local_input_transform.clone());
         router.enable_system_clip_recheck(os == Os::Windows);
+        router.enable_window_drag(crate::streams::window_share::gives_windows());
         router.set_volume_notifications_probe(Arc::new(oink_audio::device_notifications::recent_windows_notifications));
         router.set_settings((*settings).clone());
         let native = inject.backend();
@@ -1274,6 +1275,10 @@ impl Driver {
                 self.adapter.router_mut().on_dnd_event(event);
             }
             InputCommand::DndAvailable(available) => self.adapter.router_mut().set_dnd_available(available),
+            InputCommand::CarryWindow { reply } => {
+                let _ = reply.send(self.adapter.router_mut().carry_window());
+            }
+            InputCommand::KeepWindow => self.adapter.router_mut().keep_window(),
             InputCommand::DndItems {
                 peer,
                 stream,

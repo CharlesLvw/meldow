@@ -18,6 +18,7 @@ use crate::{
 use oink_display::layout::ScreenId;
 use oink_foundation::{DeviceId, display::DisplayInfo, input::MouseButton, session::Boot, window_share::*};
 use oink_network::link::{ModuleEvent, ModulePort};
+use oink_routing::WindowDragEvent;
 #[cfg(target_os = "macos")]
 pub(crate) use request::recording;
 use screen::ExtendedScreen;
@@ -216,6 +217,8 @@ enum Command {
         visible: bool,
         focused: bool,
     },
+    /// The left button drags something on this computer, perhaps a window.
+    WindowDrag(WindowDragEvent),
     RequestDisplay {
         peer: DeviceId,
         reply: Reply<WindowSession>,
@@ -281,6 +284,10 @@ impl Handle {
         }
         drop(apps);
         lock(&self.snapshot).sessions()
+    }
+    /// False when nobody can answer.
+    pub fn window_drag(&self, event: WindowDragEvent) -> bool {
+        self.tx.try_send(Command::WindowDrag(event)).is_ok()
     }
     fn request<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> ApiResult<T> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -988,6 +995,7 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Command::AppVisibility { id, visible, focused } => self.app_visibility(id, visible, focused).await,
+            Command::WindowDrag(event) => self.window_drag(event).await,
             Command::ViewerSize { id, size } if self.apps.active() => self.app_size(id, size).await,
             Command::Answer { id, sdp, reply } if self.apps.active() => {
                 let _ = reply.send(self.answer_app(id, sdp).await);

@@ -56,9 +56,13 @@ impl DisplayPolicy {
             && (source != Os::Windows || agreement.contains(display::WINDOWS_SOURCE_CAPABILITY))
     }
 
+    /// Only a Mac can give single windows away.
+    fn gives_windows(self, source: Os) -> bool {
+        self.test_build && source == Os::Macos
+    }
+
     fn independent(self, source: Os, viewer: Os, agreement: &v1::admission::Agreement) -> bool {
-        self.test_build
-            && source == Os::Macos
+        self.gives_windows(source)
             && self.supports(source, viewer, agreement)
             && agreement.contains(display::INDEPENDENT_CAPABILITY)
             && (viewer != Os::Macos || agreement.contains(display::INDEPENDENT_MAC_VIEWER_CAPABILITY))
@@ -106,6 +110,11 @@ impl DisplayPolicy {
 /// never substitute for negotiation on the current direct connection.
 pub(crate) fn direction_offered(source: Os, viewer: Os) -> bool {
     local_source_offered(source) && policy().offered(source, viewer)
+}
+
+/// Whether single windows of this computer can go to another one.
+pub(crate) fn gives_windows() -> bool {
+    policy().gives_windows(parse_os(std::env::consts::OS))
 }
 
 fn local_source_offered(source: Os) -> bool {
@@ -689,17 +698,21 @@ mod tests {
                         rect,
                     },
                     sdp: (slot == 0).then(|| "v=0".into()),
-                    held: None,
+                    held: (slot == 0).then_some(0.25),
                 };
                 sender.send(peer, &offer(0)).unwrap();
                 let sessions = || viewer.window_share_sessions().unwrap();
                 until("the first slot carries the offer", || {
-                    sessions()
-                        .iter()
-                        .any(|s| s.id == id(0) && s.state == WindowState::Connecting && s.offer_sdp.is_some())
+                    sessions().iter().any(|s| {
+                        s.id == id(0)
+                            && s.state == WindowState::Connecting
+                            && s.offer_sdp.is_some()
+                            && s.held == Some(0.25)
+                    })
                 })
                 .await;
                 viewer.window_share_answer(id(0), "v=0".into()).unwrap();
+                sender.send(peer, &Action::AppReleased { id: id(0) }).unwrap();
                 for slot in 1..4 {
                     sender.send(peer, &offer(slot)).unwrap();
                 }
@@ -712,6 +725,7 @@ mod tests {
                                 && s.direction == WindowDirection::Viewer
                                 && s.state == WindowState::Ready
                                 && s.offer_sdp.is_none()
+                                && s.held.is_none()
                         })
                 })
                 .await;

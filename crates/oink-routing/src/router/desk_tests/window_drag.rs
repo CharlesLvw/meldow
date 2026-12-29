@@ -234,6 +234,31 @@ fn a_window_goes_along_and_every_press_finds_its_release() {
 }
 
 #[test]
+fn the_mouse_of_the_other_computer_brings_a_window_and_its_system_sees_no_button() {
+    let mut desk = Desk::giving(WindowDrag::KeyAtEdge);
+    desk.drag(W, [None, None, Some(COMMAND)]);
+    assert!(desk.routers[M].carry_window());
+    desk.settle();
+    assert_eq!(desk.place(), "windows");
+    // Its button is still down, and now its pointer is on its own screen.
+    let up = InputEvent::Button {
+        button: MouseButton::Left,
+        pressed: false,
+    };
+    assert_eq!(desk.event(W, up), Disposition::Swallow);
+    desk.settle();
+    assert_eq!(desk.released(), 1);
+    desk.key(W, COMMAND, false);
+    assert!(desk.seen[W].is_empty(), "{:?}", desk.seen[W]);
+    // The next click is an ordinary one again.
+    desk.button(W, true);
+    desk.button(W, false);
+    assert_eq!(desk.seen[W].len(), 2);
+    assert_eq!(desk.released(), 1);
+    desk.assert_balanced();
+}
+
+#[test]
 fn a_key_without_a_window_is_given_back() {
     for mouse in [M, W] {
         let mut desk = Desk::giving(WindowDrag::KeyAtEdge);

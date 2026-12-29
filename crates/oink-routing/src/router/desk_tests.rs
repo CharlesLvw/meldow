@@ -178,6 +178,13 @@ impl Desk {
                         Output::Inject(event @ (InjectEvent::Button { .. } | InjectEvent::Key { .. })) => {
                             self.seen[from].push(event)
                         }
+                        Output::Inject(InjectEvent::EarlyRelease { at }) => {
+                            self.cursor[from] = at;
+                            self.seen[from].push(InjectEvent::Button {
+                                button: MouseButton::Left,
+                                pressed: false,
+                            });
+                        }
                         Output::Status(StatusEvent::WindowDrag(event)) => self.dragged.push(event),
                         _ => {}
                     }

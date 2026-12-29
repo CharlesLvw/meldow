@@ -363,6 +363,14 @@ pub enum InjectEvent {
     ReturnedPress {
         button: MouseButton,
     },
+    /// This device's own left button lets go at `at` of what it drags there,
+    /// while the hand still holds it: a dragged window goes on to a peer.
+    /// macOS keeps such a button down at HID, so the release needs its own
+    /// delivery and names its place. Local injection metadata, never a wire
+    /// identity; other platforms inject a move and an UP.
+    EarlyRelease {
+        at: Point,
+    },
 }
 
 /// Existing scroll delivery, retained alongside precision touchpad metadata.

@@ -144,6 +144,9 @@ struct App {
     visibility: Option<(bool, bool)>,
     #[cfg(target_os = "macos")]
     picker_offer: bool,
+    /// It came with a drag and has not shown a picture yet.
+    #[cfg(target_os = "macos")]
+    dragged: bool,
     #[cfg(target_os = "macos")]
     original: Option<WindowRect>,
     #[cfg(target_os = "macos")]
@@ -162,6 +165,8 @@ impl App {
             visibility: None,
             #[cfg(target_os = "macos")]
             picker_offer: false,
+            #[cfg(target_os = "macos")]
+            dragged: false,
             #[cfg(target_os = "macos")]
             original: None,
             #[cfg(target_os = "macos")]
@@ -183,6 +188,9 @@ pub(super) struct Desk {
     windows: Vec<App>,
     #[cfg(target_os = "macos")]
     source: Option<source::Source>,
+    /// The window under the left button when it last began to drag something.
+    #[cfg(target_os = "macos")]
+    grab: Option<source::Grab>,
 }
 
 impl Desk {
@@ -268,6 +276,18 @@ impl Owner {
         false
     }
 
+    /// Only the picker keeps an empty desktop. A drag opens it for its own window, and the
+    /// first send of the picker can be rejected after its IPC request succeeded.
+    #[cfg(target_os = "macos")]
+    fn retire_empty(&self, rejected: bool) {
+        if let Some(source) = &self.apps.source
+            && (rejected || source.opened_by_drag)
+            && self.may_stop_empty(&source.marker.id)
+        {
+            self.update_wake.notify_one();
+        }
+    }
+
     fn publish_app(&self, view: &WindowSession) {
         lock(&self.handle.catalog).publish(view);
         self.node.emit(ApiEvent::WindowShare { session: view.clone() });
@@ -298,16 +318,17 @@ impl Owner {
                 .any(|a| independent_group(&a.session.view.id) == independent_group(&view.id));
             s.remove(view, app.original, last).await;
         }
-        // The first picker send can fail asynchronously, after its IPC
-        // request succeeded. Do not leave an empty desktop after rejection.
         #[cfg(target_os = "macos")]
-        if app.picker_offer
-            && view.state == WindowState::Connecting
-            && let Some(source) = &self.apps.source
-            && self.may_stop_empty(&source.marker.id)
-        {
-            self.update_wake.notify_one();
-        }
+        self.retire_empty(app.picker_offer && view.state == WindowState::Connecting);
+        #[cfg(target_os = "macos")]
+        let reason = match reason {
+            // To the person a drag has failed. No window that they work with was cut off.
+            Some(error) if app.dragged => {
+                self.refuse_drag(&error);
+                None
+            }
+            reason => reason,
+        };
         view.offer_sdp = None;
         view.state = if reason.is_some() {
             WindowState::Failed
@@ -678,6 +699,11 @@ impl Owner {
                 self.close_app(&id, reason, false).await;
             }
             Action::AppReleased { .. } if !sending && v.held.is_some() => {
+                // The window comes to the front now. Windows lets it only with this grant.
+                #[cfg(windows)]
+                if let Err(error) = crate::backend::foreground::allow_interface() {
+                    tracing::info!(%error, "the interface may not come to the front");
+                }
                 let view = &mut self.apps.windows[index].session.view;
                 view.held = None;
                 let view = view.clone();
@@ -731,6 +757,8 @@ impl Owner {
     }
     #[cfg(not(target_os = "macos"))]
     pub(super) async fn poll_apps(&mut self) {}
+    #[cfg(not(target_os = "macos"))]
+    pub(super) async fn window_drag(&mut self, _event: WindowDragEvent) {}
 }
 
 #[cfg(test)]

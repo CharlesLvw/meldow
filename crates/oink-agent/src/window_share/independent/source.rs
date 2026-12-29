@@ -2,6 +2,8 @@
 //! selected window, never enumerate local applications or replace a slot.
 use super::*;
 use oink_video::{WindowSender, capture};
+mod drag;
+pub(super) use drag::Grab;
 
 const UNAVAILABLE: &str = "independent_unavailable: the window is no longer available";
 const LIMIT: &str = "independent_limit: return a window before sending another";
@@ -20,11 +22,18 @@ struct Updates {
 
 pub(super) struct Source {
     pub(super) marker: WindowSession,
-    screen: Arc<Mutex<ExtendedScreen>>,
+    /// None while a drag brings the first window here.
+    screen: Option<Arc<Mutex<ExtendedScreen>>>,
     groups: Vec<MediaGroup>,
     /// The displays of this Mac around whose far corner the unseen screen was placed.
     monitors: Vec<DisplayInfo>,
     watch: Instant,
+    /// A dragged window on its way to the screen.
+    placing: Option<drag::Placing>,
+    /// The window that the person still holds over the viewer.
+    held: Option<String>,
+    /// No picker keeps it open without a window.
+    pub(super) opened_by_drag: bool,
 }
 
 struct MediaGroup {
@@ -33,6 +42,24 @@ struct MediaGroup {
     serial: u32,
     revision: [u64; WINDOW_SLOTS],
     updates: Arc<Mutex<Updates>>,
+}
+
+/// A slot that a window has taken. The group is new when there is an offer for its connection.
+struct Slot {
+    group: usize,
+    index: usize,
+    id: String,
+    revision: u64,
+    sender: Arc<WindowSender>,
+    sdp: Option<String>,
+}
+
+/// The screen for independent windows, just opened.
+struct Unseen {
+    screen: ExtendedScreen,
+    monitors: Vec<DisplayInfo>,
+    rect: WindowRect,
+    pixels: (u32, u32),
 }
 
 impl MediaGroup {
@@ -99,7 +126,40 @@ impl App {
     }
 }
 
+impl Desk {
+    /// One window at a time finds its way to the viewer.
+    fn negotiating(&self) -> bool {
+        self.source.as_ref().is_some_and(|source| source.placing.is_some())
+            || self
+                .windows
+                .iter()
+                .any(|app| app.session.view.state == WindowState::Connecting)
+    }
+}
+
 impl Source {
+    fn new(marker: WindowSession, opened_by_drag: bool) -> Self {
+        Self {
+            marker,
+            screen: None,
+            groups: Vec::new(),
+            monitors: Vec::new(),
+            watch: Instant::now(),
+            placing: None,
+            held: None,
+            opened_by_drag,
+        }
+    }
+
+    /// The unseen screen is ready for windows.
+    fn stand(&mut self, unseen: Unseen) {
+        self.reposition(unseen.rect);
+        (self.marker.geometry.width, self.marker.geometry.height) = unseen.pixels;
+        self.marker.state = WindowState::Ready;
+        self.monitors = unseen.monitors;
+        self.screen = Some(Arc::new(Mutex::new(unseen.screen)));
+    }
+
     fn reposition(&mut self, rect: WindowRect) {
         self.marker.geometry.rect = rect;
         self.marker.source_window.rect = rect;
@@ -130,6 +190,7 @@ impl Source {
     }
 
     pub(super) async fn remove(&mut self, view: &WindowSession, original: Option<WindowRect>, last_in_group: bool) {
+        let original = self.call_back(&view.id).await.or(original);
         let slot = independent_slot(&view.id).expect("independent sender slot");
         let sender = self.sender(&view.id);
         let win = view.source_window.clone();
@@ -155,6 +216,8 @@ impl Source {
             group.sender.close().await;
         }
         let _ = tokio::task::spawn_blocking(move || drop(self.screen)).await;
+        // Nobody asked for the desktop that a drag has opened. Its windows say what went wrong.
+        let error = error.filter(|_| !self.opened_by_drag);
         self.marker.state = if error.is_some() {
             WindowState::Failed
         } else {
@@ -213,6 +276,106 @@ fn monitor_mode(displays: &[DisplayInfo], monitor: Option<&str>, scale: Option<f
     Some(size.display_mode(true))
 }
 
+/// Blocking: the permissions this Mac needs to give a window away.
+fn permitted(node: &Node) -> Result<(), String> {
+    request::verify_local_source(node)?;
+    if crate::agent_api::permission_state(node, crate::api::PermissionKind::Accessibility)
+        != oink_foundation::input::PermissionState::Granted
+    {
+        return Err("accessibility_required".into());
+    }
+    Ok(())
+}
+
+/// Blocking: opens the unseen screen with the resolution of the monitor that will show the
+/// first window, as far as it is known.
+fn open_unseen(
+    node: &Node,
+    peer: DeviceId,
+    monitor: Option<&str>,
+    active: &impl Fn() -> Result<(), String>,
+) -> Result<Unseen, String> {
+    let mode = node
+        .canvas_displays(peer)
+        .and_then(|displays| monitor_mode(&displays, monitor, None))
+        .ok_or(request::INTERRUPTED)?;
+    let (mut screen, _) = ExtendedScreen::open(node, peer, mode.points, true, active)?;
+    active()?;
+    let monitors = monitors_around(node, &screen);
+    let _observation = lock(&node.inner.profiles.native.observation_gate);
+    let (rect, _) = screen.resize(node, mode, DEFAULT_VIDEO_FPS, None, || active().is_ok())?;
+    if !capture::is_extended_display(screen.display_id()) {
+        return Err(screen::IDENTITY_LOST.into());
+    }
+    Ok(Unseen {
+        screen,
+        monitors,
+        rect,
+        pixels: mode.pixels,
+    })
+}
+
+/// Blocking: moves a window onto the unseen screen and starts its picture. Says last where the
+/// window stood. A window that cannot stay there goes back.
+fn place_window(
+    window: &WindowInfo,
+    display: WindowRect,
+    (slot, revision): (usize, u64),
+    sender: &WindowSender,
+    allowed: &impl Fn() -> bool,
+) -> Result<(WindowInfo, WindowGeometry, WindowRect), String> {
+    if !allowed() {
+        return Err(request::INTERRUPTED.into());
+    }
+    // The window may have been closed during the first negotiation.
+    // Recheck just the original process and window.
+    let selected = capture::window_info(window).ok_or(UNAVAILABLE)?;
+    let home = capture::move_window_to_display(&selected, display).map_err(|e| format!("{UNAVAILABLE} ({e})"))?;
+    let placed = (|| {
+        let w = capture::window_info(&selected)
+            .filter(|w| on_screen(w.rect, display))
+            .ok_or(UNAVAILABLE)?;
+        let g = capture::window_geometry(&w, revision).ok_or(UNAVAILABLE)?;
+        if !allowed() {
+            return Err(request::INTERRUPTED);
+        }
+        sender.start_slot(slot, &w, g).map_err(|error| {
+            tracing::warn!(slot,%error,"independent capture refused");
+            UNAVAILABLE
+        })?;
+        Ok((w, g, home))
+    })();
+    if placed.is_err() {
+        capture::restore_window(&selected, home);
+    }
+    placed.map_err(str::to_owned)
+}
+
+/// The session of a window that goes to `peer`. The first one of a connection waits for it.
+fn outgoing(peer: DeviceId, id: String, window: &WindowInfo, geometry: WindowGeometry, first: bool) -> WindowSession {
+    WindowSession {
+        id,
+        peer,
+        source_window: window.clone(),
+        geometry,
+        direction: WindowDirection::Source,
+        state: if first {
+            WindowState::Connecting
+        } else {
+            WindowState::Ready
+        },
+        offer_sdp: None,
+        error: None,
+        display: false,
+        source_display_key: None,
+        place: None,
+        held: None,
+        released: None,
+        icon: None,
+        minimized: false,
+    }
+}
+
 impl Owner {
     pub(in crate::window_share) async fn open_apps(&mut self, peer: DeviceId) -> ApiResult<WindowSession> {
         if !self.streams.independent(peer, true) {
@@ -221,15 +384,10 @@ impl Owner {
         if self.session.is_some() || self.apps.active() {
             return Err(state_error(BUSY));
         }
-        let id = session_id()?;
+        let mut source = Source::new(self.host(peer)?, false);
         let node = self.node.clone();
-        let (screen, monitors, rect, mode) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            request::verify_local_source(&node)?;
-            if crate::agent_api::permission_state(&node, crate::api::PermissionKind::Accessibility)
-                != oink_foundation::input::PermissionState::Granted
-            {
-                return Err("accessibility_required".into());
-            }
+        let unseen = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            permitted(&node)?;
             let active = || {
                 if request::source_paused(&node) {
                     Err(request::PAUSED.into())
@@ -237,50 +395,88 @@ impl Owner {
                     Ok(())
                 }
             };
-            let mode = node
-                .canvas_displays(peer)
-                .and_then(|displays| monitor_mode(&displays, None, None))
-                .ok_or(request::INTERRUPTED)?;
-            let (mut screen, _) = ExtendedScreen::open(&node, peer, mode.points, true, &active)?;
-            active()?;
-            let monitors = monitors_around(&node, &screen);
-            let _observation = lock(&node.inner.profiles.native.observation_gate);
-            let (rect, _) = screen.resize(&node, mode, DEFAULT_VIDEO_FPS, None, || active().is_ok())?;
-            if !capture::is_extended_display(screen.display_id()) {
-                return Err(screen::IDENTITY_LOST.into());
-            }
-            Ok((screen, monitors, rect, mode))
+            open_unseen(&node, peer, None, &active)
         })
         .await
         .map_err(|e| unavailable(e.to_string()))?
         .map_err(unavailable)?;
-        let mut marker = placeholder(
-            peer,
-            id,
-            &self.node.device_name(self.node.id()),
-            WindowDirection::Source,
-        );
-        marker.display = false;
-        marker.source_window.id = u32::MAX;
-        marker.source_window.rect = rect;
-        marker.source_window.title = "Independent windows".into();
-        marker.geometry.rect = rect;
-        (marker.geometry.width, marker.geometry.height) = mode.pixels;
-        marker.state = WindowState::Ready;
+        source.stand(unseen);
+        let marker = source.marker.clone();
         self.apps.bound = self.streams.resume_peer(peer);
-        self.apps.source = Some(Source {
-            marker: marker.clone(),
-            screen: Arc::new(Mutex::new(screen)),
-            groups: Vec::new(),
-            monitors,
-            watch: Instant::now(),
-        });
+        self.apps.source = Some(source);
         if request::source_paused(&self.node) || !self.streams.independent(peer, true) {
             self.close_apps(Some(request::INTERRUPTED.into()), false).await;
             return Err(unavailable(request::INTERRUPTED));
         }
         self.publish_app(&marker);
         Ok(marker)
+    }
+
+    /// The desktop of the independent windows, before its screen is open.
+    fn host(&self, peer: DeviceId) -> ApiResult<WindowSession> {
+        let name = self.node.device_name(self.node.id());
+        let mut marker = placeholder(peer, session_id()?, &name, WindowDirection::Source);
+        marker.display = false;
+        marker.source_window.id = u32::MAX;
+        marker.source_window.title = "Independent windows".into();
+        Ok(marker)
+    }
+
+    /// A free slot of an open media connection, or None when it takes another connection.
+    fn vacant_slot(&self, peer: DeviceId) -> Result<Option<(usize, usize)>, &'static str> {
+        let groups = self
+            .apps
+            .source
+            .as_ref()
+            .map(|s| s.groups.as_slice())
+            .unwrap_or_default();
+        let vacant = groups
+            .iter()
+            .enumerate()
+            .find_map(|(i, group)| group.vacant(&self.apps.windows).map(|slot| (i, slot)));
+        let multi = self.streams.multiple_window_groups(peer);
+        if self.apps.windows.len() >= MAX_INDEPENDENT_WINDOWS
+            || (vacant.is_none() && !groups.is_empty() && !multi)
+            || (vacant.is_none() && groups.len() >= MAX_INDEPENDENT_WINDOWS / WINDOW_SLOTS)
+        {
+            return Err(LIMIT);
+        }
+        Ok(vacant)
+    }
+
+    /// Takes the vacant slot, or the first one of another media connection.
+    async fn take_slot(&mut self, peer: DeviceId, vacant: Option<(usize, usize)>) -> ApiResult<Slot> {
+        let addr = self
+            .node
+            .links()?
+            .links()
+            .by_peer(peer)
+            .and_then(|l| l.remote_address)
+            .ok_or_else(|| unavailable(request::INTERRUPTED))?;
+        let source = self.apps.source.as_mut().unwrap();
+        let (group, index, sdp) = if let Some((group, index)) = vacant {
+            (group, index, None)
+        } else {
+            let (next, sdp) = MediaGroup::connect(addr).await?;
+            source.groups.push(next);
+            (source.groups.len() - 1, 0, Some(sdp))
+        };
+        let media = &mut source.groups[group];
+        let revision = media.next_revision(index);
+        media.serial += 1;
+        {
+            let mut updates = lock(&media.updates);
+            updates.anchor[index] = None;
+            updates.failed[index] = false;
+        }
+        Ok(Slot {
+            group,
+            index,
+            id: format!("{}{:06x}a{index}", media.id, media.serial),
+            revision,
+            sender: Arc::clone(&media.sender),
+            sdp,
+        })
     }
 
     pub(in crate::window_share) async fn send_app(&mut self, peer: DeviceId, id: u32, pid: i32) -> ApiResult<()> {
@@ -300,153 +496,67 @@ impl Owner {
         if self.apps.windows.iter().any(|s| s.session.view.source_window.id == id) {
             return Err(state_error(UNAVAILABLE));
         }
-        if self
-            .apps
-            .windows
-            .iter()
-            .any(|s| s.session.view.state == WindowState::Connecting)
-        {
+        if self.apps.negotiating() {
             return Err(state_error(CONNECTING));
         }
-        let vacant = source
-            .groups
-            .iter()
-            .enumerate()
-            .find_map(|(i, group)| group.vacant(&self.apps.windows).map(|slot| (i, slot)));
-        let multi = self.streams.multiple_window_groups(peer);
-        if self.apps.windows.len() >= MAX_INDEPENDENT_WINDOWS
-            || (vacant.is_none() && !source.groups.is_empty() && !multi)
-            || (vacant.is_none() && source.groups.len() >= MAX_INDEPENDENT_WINDOWS / WINDOW_SLOTS)
-        {
-            return Err(state_error(LIMIT));
-        }
-        let display = source.marker.geometry.rect;
-        let addr = self
-            .node
-            .links()?
-            .links()
-            .by_peer(peer)
-            .and_then(|l| l.remote_address)
-            .ok_or_else(|| unavailable(request::INTERRUPTED))?;
-        let source = self.apps.source.as_mut().unwrap();
-        let (group_index, slot, offer) = if let Some((index, slot)) = vacant {
-            (index, slot, None)
-        } else {
-            let (next, sdp) = MediaGroup::connect(addr).await?;
-            let index = source.groups.len();
-            source.groups.push(next);
-            (index, 0, Some(sdp))
-        };
-        let first = offer.is_some();
-        let group = &mut source.groups[group_index];
-        let sender = Arc::clone(&group.sender);
-        let revision = group.next_revision(slot);
-        group.serial += 1;
-        let session_id = format!("{}{:06x}a{slot}", group.id, group.serial);
-        {
-            let mut updates = lock(&group.updates);
-            updates.anchor[slot] = None;
-            updates.failed[slot] = false;
-        }
-        let node = self.node.clone();
-        let catalog = self.handle.catalog.clone();
+        let screen = source.screen.as_ref().ok_or_else(|| state_error(UNAVAILABLE))?;
+        let (display, display_id) = (source.marker.geometry.rect, lock(screen).display_id());
         let marker = source.marker.id.clone();
-        let display_id = lock(&source.screen).display_id();
-        let opened = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let vacant = self.vacant_slot(peer).map_err(state_error)?;
+        let slot = self.take_slot(peer, vacant).await?;
+        let (node, catalog) = (self.node.clone(), self.handle.catalog.clone());
+        let (sender, place) = (Arc::clone(&slot.sender), (slot.index, slot.revision));
+        let opened = tokio::task::spawn_blocking(move || {
             let allowed = || {
                 !request::source_paused(&node)
                     && lock(&catalog).accepts(&marker)
                     && capture::is_extended_display(display_id)
             };
-            if !allowed() {
-                return Err(request::INTERRUPTED.into());
-            }
-            // The window may have been closed during the first negotiation.
-            // Recheck just the original process and window.
-            let selected = capture::window_info(&WindowInfo {
+            let selected = WindowInfo {
                 id,
                 pid,
                 app_name: String::new(),
                 title: String::new(),
                 rect: display,
-            })
-            .ok_or(UNAVAILABLE)?;
-            let home = capture::move_window_to_display(&selected, display).map_err(|e| e.to_string())?;
-            let placed = (|| {
-                let w = capture::window_info(&selected)
-                    .filter(|w| on_screen(w.rect, display))
-                    .ok_or(UNAVAILABLE)?;
-                let g = capture::window_geometry(&w, revision).ok_or(UNAVAILABLE)?;
-                if !allowed() {
-                    return Err(request::INTERRUPTED);
-                }
-                sender.start_slot(slot, &w, g).map_err(|error| {
-                    tracing::warn!(slot,%error,"independent capture refused");
-                    UNAVAILABLE
-                })?;
-                Ok((w, g, home))
-            })();
-            if placed.is_err() {
-                capture::restore_window(&selected, home);
-            }
-            placed.map_err(str::to_owned)
+            };
+            place_window(&selected, display, place, &sender, &allowed)
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
+        let source = self.apps.source.as_mut().unwrap();
         let (window, geometry, home) = match opened {
             Ok(ok) => ok,
             Err(error) => {
-                if first {
-                    source.groups.remove(group_index).sender.close().await;
+                if slot.sdp.is_some() {
+                    source.groups.remove(slot.group).sender.close().await;
                 }
-                tracing::warn!(slot,reason=%error,"unable to send window");
+                tracing::warn!(slot=slot.index,reason=%error,"unable to send window");
                 return Err(unavailable(UNAVAILABLE));
             }
         };
-        let view = WindowSession {
-            id: session_id.clone(),
-            peer,
-            source_window: window.clone(),
-            geometry,
-            direction: WindowDirection::Source,
-            state: if first {
-                WindowState::Connecting
-            } else {
-                WindowState::Ready
-            },
-            offer_sdp: None,
-            error: None,
-            display: false,
-            source_display_key: None,
-            place: None,
-            held: None,
-            released: None,
-            icon: None,
-            minimized: false,
-        };
+        let view = outgoing(peer, slot.id, &window, geometry, slot.sdp.is_some());
         let mut app = App::new(view.clone());
         app.original = Some(home);
         app.picker_offer = self.apps.windows.is_empty();
         self.apps.windows.push(app);
         let action = Action::AppOffer {
-            id: session_id.clone(),
+            id: view.id.clone(),
             window,
             geometry,
-            sdp: offer,
+            sdp: slot.sdp,
             held: None,
         };
         if request::source_paused(&self.node)
             || !lock(&self.handle.catalog).accepts(&source.marker.id)
             || self.streams.send(peer, &action).is_err()
         {
-            self.close_app(&session_id, Some(request::INTERRUPTED.into()), false)
-                .await;
+            self.close_app(&view.id, Some(request::INTERRUPTED.into()), false).await;
             return Err(unavailable(request::INTERRUPTED));
         }
-        source.groups[group_index].sender.publish_slot(slot);
+        slot.sender.publish_slot(slot.index);
         tracing::info!(
-            slot,
+            slot = slot.index,
             width = geometry.width,
             height = geometry.height,
             "independent window sent"
@@ -623,6 +733,10 @@ impl Owner {
         if request::source_paused(&self.node) || lock(&self.handle.catalog).blocked(&source.marker.id) {
             return;
         }
+        if source.placing.as_ref().is_some_and(|placing| placing.finished()) {
+            self.window_arrived().await;
+            return;
+        }
         let mut close = vec![];
         // A track reports a geometry anchor only once. Drain and retain the
         // entire batch even if the control lane fails during the first send.
@@ -653,6 +767,7 @@ impl Owner {
                     && geometry_newer(v.geometry, g)
                 {
                     v.geometry = g;
+                    app.dragged = false;
                     if !interrupted
                         && self
                             .streams
@@ -682,6 +797,10 @@ impl Owner {
             return;
         }
         let source = self.apps.source.as_mut().unwrap();
+        // Its first window is still on its way.
+        let Some(screen) = &source.screen else {
+            return;
+        };
         let now = Instant::now();
         if now.duration_since(source.watch) >= WATCH {
             source.watch = now;
@@ -691,10 +810,10 @@ impl Owner {
             }
             // Other monitors have another far corner. Where the system puts the screen instead
             // does not count here, or a refused place would be asked for again and again.
-            let monitors = monitors_around(&self.node, &lock(&source.screen));
+            let monitors = monitors_around(&self.node, &lock(screen));
             if monitors != source.monitors && !button_held(&self.node) {
                 source.monitors = monitors;
-                let (node, screen) = (self.node.clone(), Arc::clone(&source.screen));
+                let (node, screen) = (self.node.clone(), Arc::clone(screen));
                 let _ = tokio::task::spawn_blocking(move || {
                     let _observation = lock(&node.inner.profiles.native.observation_gate);
                     lock(&screen).place(&node)
@@ -702,7 +821,7 @@ impl Owner {
                 .await;
             }
             let (dedicated, bounds) = {
-                let screen = lock(&source.screen);
+                let screen = lock(screen);
                 (
                     screen.verify_binding().is_ok() && capture::is_extended_display(screen.display_id()),
                     screen.bounds(),
@@ -721,13 +840,16 @@ impl Owner {
         }
         // Never run every application's AX query back-to-back on the
         // signaling owner. Check one due window per tick; the earliest
-        // deadline also gives each background window a turn.
+        // deadline also gives each background window a turn. A dragged window has
+        // no place here before it arrives.
         let due_index = self
             .apps
             .windows
             .iter()
             .enumerate()
-            .filter(|(_, app)| app.session.view.state == WindowState::Ready && app.probe_at <= now)
+            .filter(|(_, app)| {
+                app.session.view.state == WindowState::Ready && app.original.is_some() && app.probe_at <= now
+            })
             .min_by_key(|(_, app)| app.probe_at)
             .map(|(i, _)| i);
         if let Some(index) = due_index {
@@ -747,6 +869,7 @@ impl Owner {
     async fn requested_points(&mut self, index: usize) -> Option<(f64, f64)> {
         let alone = self.apps.windows.len() == 1;
         let source = self.apps.source.as_mut()?;
+        let screen = source.screen.as_ref()?;
         let app = &mut self.apps.windows[index];
         let v = &app.session.view;
         let size = app.session.viewer?;
@@ -756,7 +879,7 @@ impl Owner {
         let monitor = v.place.as_ref().map(|place| place.monitor.as_str());
         let displays = self.node.canvas_displays(v.peer)?;
         let mode = monitor_mode(&displays, monitor, Some(size.scale))?;
-        let refit = alone && !lock(&source.screen).matches(mode, DEFAULT_VIDEO_FPS);
+        let refit = alone && !lock(screen).matches(mode, DEFAULT_VIDEO_FPS);
         // A window may hang on the pointer. Do not move the screen from under it.
         if refit && button_held(&self.node) {
             return None;
@@ -764,7 +887,7 @@ impl Owner {
         app.resize_after = None;
         if refit {
             let display = source.marker.geometry.rect;
-            let (node, screen, window) = (self.node.clone(), Arc::clone(&source.screen), v.source_window.clone());
+            let (node, screen, window) = (self.node.clone(), Arc::clone(screen), v.source_window.clone());
             let resized = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let stands =
                     |display: WindowRect| capture::observed_window(&window).is_some_and(|w| on_screen(w.rect, display));
@@ -866,7 +989,10 @@ impl Owner {
             tracing::info!(slot, "independent window observation restored");
             if !matches!(app.visibility, Some((false, _)))
                 && !request::source_paused(&self.node)
-                && capture::is_extended_display(lock(&source.screen).display_id())
+                && source
+                    .screen
+                    .as_ref()
+                    .is_some_and(|screen| capture::is_extended_display(lock(screen).display_id()))
                 && request::recording::allowed()
             {
                 let sender = Arc::clone(&group.sender);
