@@ -200,6 +200,10 @@ fn api(app: &AppHandle) -> Result<Arc<dyn AgentApi>, ApiError> {
         })
 }
 
+pub(crate) fn registered(app: &AppHandle, label: &str) -> bool {
+    app.state::<Viewers>().entries.lock().unwrap().contains_key(label)
+}
+
 /// Whether this process shows an extended display, and is not the interface.
 pub(crate) fn own_process(app: &AppHandle) -> bool {
     app.state::<Viewers>().only.is_some()
@@ -210,10 +214,6 @@ fn leave(app: &AppHandle) {
     if own_process(app) {
         app.exit(0);
     }
-}
-
-pub(crate) fn registered(app: &AppHandle, label: &str) -> bool {
-    app.state::<Viewers>().entries.lock().unwrap().contains_key(label)
 }
 
 /// The id of the taskbar button. The windows of one application share it.
