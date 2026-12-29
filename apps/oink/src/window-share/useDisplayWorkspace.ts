@@ -78,7 +78,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   managingPeer.current = windowPeer;
   const [lookup, setLookup] = useState<'checking' | 'unavailable' | 'ready'>('checking');
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
-  const [pending, setPending] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ peer: string; use: 'windows' | DisplayDirection } | null>(null);
   const [driverPrompt, setDriverPrompt] = useState<DisplayDriverPrompt | null>(null);
   const preparing = useRef<AbortController | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
@@ -146,14 +146,17 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   const sessions = all.filter(s => s.display);
   const windows = all.filter(s => !s.display);
   const host = windows.find(s => s.direction === 'source' && s.source_window.id === HOST_WINDOW_ID);
-  // A Mac can also be the receiver. The negotiated list, not the OS or
-  // extended-display support, determines which peers can display single windows.
-  const idleMac = enabled && platform === 'mac' && !pending && !live.size;
+  // A PC whose hardware allows no virtual display can give neither its desktop nor a window.
+  const windowsSource = platform === 'win' && [...status.values()].some(row => row.give.state !== 'not_offered');
+  // The negotiated list, not the OS or extended-display support, determines
+  // which peers can display single windows.
+  const idle = enabled && (platform === 'mac' || windowsSource) && !live.size
+    && (!pending || pending.use === 'windows');
   const localPaused = devices.some(d => d.group === 'self' && d.paused);
   const targets = devices.filter(d => d.group === 'online' && (d.os === 'mac' || d.os === 'win'));
-  const canOpen = host ? [host.peer] : !idleMac || localPaused ? [] : targets
+  const canOpen = host ? [host.peer] : !idle || localPaused ? [] : targets
     .filter(d => !d.paused && independentPeers?.includes(d.id)).map(d => d.id);
-  const explain = testBuild && idleMac && !canOpen.length && targets.length > 0 && independentPeers !== undefined;
+  const explain = testBuild && idle && !canOpen.length && targets.length > 0 && independentPeers !== undefined;
   const independent = {
     peers: canOpen,
     issue: !explain ? undefined : localPaused ? tr('请在右上角的“已暂停”菜单中选择“恢复本机共享”。')
@@ -163,6 +166,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     sent: windows.filter(s => s.direction === 'source' && s.source_window.id !== HOST_WINDOW_ID && s.peer === host?.peer),
     selected: windowPeer && canOpen.includes(windowPeer) ? windowPeer : null,
     select: setWindowPeer,
+    waiting: !!pending,
     busy: windows.length > 0,
   };
   useEffect(() => {
@@ -197,17 +201,13 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
         timer = setTimeout(refresh, delay);
         delay = Math.min(delay * 2, 5000);
       };
-      if (platform === 'mac') {
-        void windowShare.independentPeers().then(compatible => {
-          if (active && current === request) setIndependentPeers(compatible ?? []);
-        }).catch(() => {
-          if (active && current === request) setIndependentPeers([]);
-        });
-      }
-      void windowShare.directions().then(rows => {
+      void windowShare.directions().then(async rows => {
+        // Asked second: Windows names no peers until it has checked its own hardware.
+        const compatible = await windowShare.independentPeers().catch(() => []);
         if (!active || current !== request) return;
         const next = new Map(rows.map(row => [row.peer, row]));
         setStatus(next);
+        setIndependentPeers(compatible ?? []);
         // The device can appear in the group before its new link has agreed
         // capabilities. Re-read that snapshot even if no further event arrives.
         const incomplete = ids.some(id => !next.has(id));
@@ -218,6 +218,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       }).catch(() => {
         if (!active || current !== request) return;
         setStatus(new Map());
+        setIndependentPeers([]);
         setLookup('unavailable');
         retry();
       });
@@ -237,7 +238,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     };
   }, [enabled, peers, localDeviceId, platform, localPaused]);
 
-  const windowsSource = platform === 'win' && [...status.values()].some(row => row.give.state !== 'not_offered');
   useEffect(() => {
     const current = ++revision.current;
     if (!enabled || !memberIds) { setGrants([]); return; }
@@ -267,8 +267,8 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   useEffect(() => {
     const check = preparing.current;
     if (!check || check.signal.aborted || !pending) return;
-    const peer = devices.find(device => device.id === pending && device.group === 'online');
-    const give = status.get(pending)?.give;
+    const peer = devices.find(device => device.id === pending.peer && device.group === 'online');
+    const give = status.get(pending.peer)?.give;
     if (!peer || peer.paused || devices.some(d => d.group === 'self' && d.paused)
       || live.size || lookup === 'unavailable' || (give && give.state !== 'available')) {
       check.abort();
@@ -276,7 +276,8 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     }
   }, [pending, devices, status, live, lookup]);
 
-  const prepareSource = async (peerName: string) => {
+  // `peerName` is where the desktop goes. Single windows leave it out.
+  const prepareSource = async (failed: string, peerName?: string) => {
     const check = new AbortController();
     preparing.current = check;
     try {
@@ -285,7 +286,7 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       if (driver.state === 'installed' && driver.confirmed) return true;
       const operation = driver.state === 'installed' ? 'check' : driverChange(driver);
       if (!operation) {
-        toast.warning({ title: tr('无法开启扩展屏'),
+        toast.warning({ title: failed,
           description: displayDriverDescription(driver) || shareErrorText('display_source_hardware_unsupported') });
         return false;
       }
@@ -321,21 +322,34 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     const give = direction === 'give';
     if (give && needsRecording) { askScreenRecording(); return; }
     starting.current = true;
-    setPending(id);
+    setPending({ peer: id, use: direction });
+    const failed = tr('无法开启扩展屏');
     const open = async () => {
-      if (give && platform === 'win' && !(await prepareSource(peer.name))) return;
+      if (give && platform === 'win' && !(await prepareSource(failed, peer.name))) return;
       await (give ? windowShare.start(id) : windowShare.request(id));
     };
     void open().catch(error => {
       if (give && platform === 'mac' && needsScreenRecording(failure(error))) askScreenRecording();
-      else toast.danger({ title: tr('无法开启扩展屏'), description: describe(error) });
+      else toast.danger({ title: failed, description: describe(error) });
     }).finally(() => { starting.current = false; setPending(null); });
+  };
+  /** Opens the window picker. Windows needs the same driver as for a whole
+   * desktop and asks first, so that no two dialogs lie on each other. */
+  const openWindows = (id: string) => {
+    if (host || platform === 'mac') { setWindowPeer(id); return; }
+    if (starting.current) return;
+    starting.current = true;
+    setPending({ peer: id, use: 'windows' });
+    const failed = tr('无法使用独立窗口');
+    void prepareSource(failed).then(ready => { if (ready) setWindowPeer(id); })
+      .catch(error => toast.danger({ title: failed, description: describe(error) }))
+      .finally(() => { starting.current = false; setPending(null); });
   };
   const stop = (id: string) => {
     void Promise.all(sessions.filter(s => s.peer === id).map(s => windowShare.stop(s.id)))
       .catch(error => toast.danger({ title: tr('无法停止扩展屏'), description: describe(error) }));
   };
   const active = new Set(sessions.map(s => s.peer));
-  return { status, lookup, active, start, stop, grants, saving, setAccess, pending, driverPrompt, independent,
-    live: { localDeviceId, sessions } } as const;
+  return { status, lookup, active, start, stop, grants, saving, setAccess, pending, driverPrompt,
+    independent: { ...independent, open: openWindows }, live: { localDeviceId, sessions } } as const;
 }

@@ -4,12 +4,12 @@ import { DisplayCheckDialog } from './DisplayCheckDialog';
 
 export interface DisplayDriverPrompt {
   operation: DriverChange | 'check';
-  peerName: string;
+  peerName?: string;
   onClose: (confirmed: boolean) => void;
 }
 
-/** This sequence only follows an explicit request to extend this desktop.
- * Installing the driver alone does not authorize the first display. */
+/** This sequence only follows an explicit request to extend this desktop or to
+ * share its windows. Installing the driver alone does not authorize the first display. */
 export function DisplaySourceSetup({ operation, peerName, container, onClose }: DisplayDriverPrompt & {
   container: HTMLElement | null;
 }) {

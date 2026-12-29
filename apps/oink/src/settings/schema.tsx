@@ -169,7 +169,7 @@ export const SECTIONS: SectionMeta[] = [
                     return tr('用连接到本机的鼠标操作 Windows 时，反转滚动方向');
                 }, get keywords() { return tr('滚动 方向 自然滚动 鼠标滚轮反转'); } },
             { id: 'forwardWheelByLines', get label() { return tr('按行转发滚轮事件'); }, get desc() { return tr('开启时，被控机一次滚动的行数与本机一致；关闭时，受被控机自身滚动设置影响。如部分应用滚动出现异常，请关闭此开关。'); }, get keywords() { return tr('滚动 方向 自然滚动'); } },
-            { id: 'windowDrag', only: 'mac', get label() { return tr('把窗口拖到另一台电脑'); }, get desc() { return tr('拖住本机窗口的标题栏，移到靠近另一台电脑的屏幕边缘时，怎样把窗口送过去'); }, get keywords() { return tr('窗口 拖动 拖拽 跨屏 边缘 独立窗口 command ctrl'); } },
+            { id: 'windowDrag', get label() { return tr('把窗口拖到另一台电脑'); }, get desc() { return tr('拖住本机窗口的标题栏，移到靠近另一台电脑的屏幕边缘时，怎样把窗口送过去'); }, get keywords() { return tr('窗口 拖动 拖拽 跨屏 边缘 独立窗口 command ctrl'); } },
             { id: 'touchpadInject', get label() {
                     return tr('注入原生触摸板事件');
                 }, get desc() {
@@ -376,16 +376,18 @@ export function settingsIndex(
     const reports = offers.reports ?? reportChoiceOffered(state.report);
     const fileService = hasFileProvider(state.fileProvider);
     const arrangement = state.layoutProfiles?.devices.find(d => d.device === state.overview?.this_device.id);
+    // A PC whose hardware allows no virtual display can give neither its desktop nor a window.
+    const source = platform === 'mac' || (!!state.displayDriver && state.displayDriver.state !== 'unsupported');
     const shortcuts = [
         ...SHORTCUTS.filter(s => !s.only || s.only === platform),
         ...deviceShortcuts(state.input?.hotkeys ?? [], state.cards?.cards ?? []),
     ];
     const sections = sectionsFor(platform, shortcuts).map(s => ({
         ...s, items: s.items.filter(item => (item.id !== 'perm-network' || networkApplicable)
-            && (item.id !== 'displayDriver' || (state.displayDriver && state.displayDriver.state !== 'unsupported'))
+            && (item.id !== 'displayDriver' || source)
             && (item.id !== 'syncSystemArrangement' || arrangement?.availability !== 'unsupported')
             // The agent gives single windows away in test builds only.
-            && (item.id !== 'windowDrag' || state.boot?.version.endsWith('-test'))
+            && (item.id !== 'windowDrag' || (source && state.boot?.version.endsWith('-test')))
             && (item.id !== 'hideSponsor' || sponsor)
             && (item.id !== 'crashReports' || reports)
             && (item.id !== 'perm-files' || fileService)

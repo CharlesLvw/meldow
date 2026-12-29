@@ -46,6 +46,7 @@ beforeEach(() => {
   vi.spyOn(api, 'installDisplayDriver').mockResolvedValue(driver('installed'));
   vi.spyOn(api, 'confirmDisplayDriver').mockResolvedValue(driver('installed', true));
   vi.spyOn(windowShare, 'directions').mockResolvedValue([{ peer: peer.id, give: available, show: hidden }]);
+  vi.spyOn(windowShare, 'independentPeers').mockResolvedValue([]);
   vi.spyOn(windowShare, 'sessions').mockResolvedValue([]);
   vi.spyOn(windowShare, 'access').mockResolvedValue([]);
   vi.spyOn(windowShare, 'start').mockResolvedValue(session);

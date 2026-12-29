@@ -445,16 +445,24 @@ pub(crate) async fn independent_window_icons(
     if window.label() != "main" || !option_env!("OINK_RELEASE_VERSION").is_some_and(|v| v.ends_with("-test")) {
         return vec![];
     }
-    #[cfg(target_os = "macos")]
-    return tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         picker_icons(windows, |id, pid| {
             oink_video::capture::application_icon_png(id, pid, 64)
         })
     })
     .await
-    .unwrap_or_default();
-    #[cfg(not(target_os = "macos"))]
-    picker_icons(windows, |_, _| None)
+    .unwrap_or_default()
+}
+
+/// Whether the picture of a window also shows its menus and pop-ups.
+#[tauri::command]
+pub(crate) async fn independent_window_menus() -> bool {
+    #[cfg(windows)]
+    {
+        oink_video::capture::captures_menus()
+    }
+    #[cfg(not(windows))]
+    true
 }
 
 #[test]

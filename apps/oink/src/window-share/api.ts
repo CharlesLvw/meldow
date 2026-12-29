@@ -20,6 +20,8 @@ export const windowShare = {
   independentWindows: () => call<SharedWindow[]>('independent_windows'),
   independentWindowIcons: (windows: readonly Pick<SharedWindow, 'id' | 'pid'>[]) =>
     transport.shell<SharedWindowIcon[]>('independent_window_icons', { windows: windows.map(({ id, pid }) => ({ id, pid })) }),
+  /** Whether this computer can also show the menus and pop-ups of a window it sends. */
+  independentWindowMenus: () => transport.shell<boolean>('independent_window_menus'),
   independentSend: (peer: string, { id, pid }: SharedWindow) =>
     call<null>('independent_send', { peer, id, pid }),
   sessions: () => call<WindowSession[]>('window_share_sessions'),

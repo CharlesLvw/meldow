@@ -77,6 +77,7 @@ beforeEach(() => {
   localStorage.clear();
   const s = harness.share;
   s.directions.mockResolvedValue(rows);
+  s.independentPeers.mockResolvedValue([]);
   s.sessions.mockResolvedValue([]);
   s.start.mockResolvedValue(session());
   s.request.mockResolvedValue(session('viewer'));
@@ -264,24 +265,30 @@ it('a Mac peer can offer both directions and a second start cannot race an activ
   expect(harness.share.request).toHaveBeenCalledExactlyOnceWith(third);
 });
 
-it.each(['emergency', 'pause', 'incoming', 'unmount'] as const)('discards a late driver reply after %s', async reason => {
+it.each((['emergency', 'pause', 'incoming', 'unmount'] as const).flatMap(reason => [
+  { reason, use: 'desktop' }, { reason, use: 'windows' },
+]))('discards a late driver reply for $use after $reason', async ({ reason, use }) => {
   let finish!: (status: { state: string; confirmed: boolean }) => void;
   harness.driver.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }]);
+  harness.share.independentPeers.mockResolvedValue([mac]);
   const { result, rerender, unmount } = renderHook(({ paused }) =>
     useDisplayWorkspace(true, 'win', cards(win).map(d => ({ ...d, paused: d.id === mac && paused }))),
     { initialProps: { paused: false } });
-  await waitFor(() => expect(result.current.status.get(mac)?.give).toEqual(available));
-  act(() => { result.current.start(mac, 'give'); result.current.start(mac, 'give'); });
+  await waitFor(() => expect(result.current.independent.peers).toEqual([mac]));
+  const ask = () => use === 'desktop' ? result.current.start(mac, 'give') : result.current.independent.open(mac);
+  act(() => { ask(); ask(); });
   expect(harness.driver).toHaveBeenCalledOnce();
   if (reason === 'emergency') {
     act(() => { for (const listener of harness.listeners) listener({ type: 'emergency_stop' }); });
   } else if (reason === 'pause') rerender({ paused: true });
-  else if (reason === 'incoming') emit(session('viewer'));
+  else if (reason === 'incoming') emit({ ...session(), peer: mac });
   else unmount();
   await act(async () => { finish({ state: 'installed', confirmed: true }); });
   expect(harness.share.start).not.toHaveBeenCalled();
-  if (reason !== 'unmount') expect(result.current.pending).toBeNull();
+  if (reason === 'unmount') return;
+  expect(result.current.pending).toBeNull();
+  expect(result.current.independent.selected).toBeNull();
 });
 
 it('skips Windows setup for unsupported directions, paused devices and old peers', async () => {
