@@ -452,17 +452,6 @@ pub(crate) async fn independent_window_icons(
     .unwrap_or_default()
 }
 
-/// Whether the picture of a window also shows its menus and pop-ups.
-#[tauri::command]
-pub(crate) async fn independent_window_menus() -> bool {
-    #[cfg(windows)]
-    {
-        oink_video::capture::captures_menus()
-    }
-    #[cfg(not(windows))]
-    true
-}
-
 #[test]
 fn application_icons_only_resolve_valid_local_batches_and_skip_lost_windows() {
     let w = |id| IconWindow { id, pid: 7 };

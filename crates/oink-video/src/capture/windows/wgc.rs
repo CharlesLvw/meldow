@@ -1,18 +1,18 @@
 //! Exclude the system pointer at capture time. Desktop Duplication can
 //! deliver pixels that already contain it, even on an indirect display
-//! configured for a hardware cursor. Only the leased monitor and a window that
-//! the person shares are eligible.
+//! configured for a hardware cursor. Only the leased monitor, a window that the
+//! person shares and the monitor on which that window stands are eligible.
 use anyhow::{Result, ensure};
 use std::{
     sync::{
-        Arc, Once,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     time::Duration,
 };
 use windows::{
-    Foundation::{Metadata::ApiInformation, TimeSpan, TypedEventHandler},
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
@@ -30,21 +30,11 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
     },
-    core::{Error, HSTRING, Interface, factory},
+    core::{Error, Interface, factory},
 };
 
 const BUFFERS: i32 = 2;
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-
-/// Whether the picture of a window also shows its menus and drop-down lists,
-/// which are windows of their own. Windows 11 24H2 and later can do that.
-pub fn captures_menus() -> bool {
-    ApiInformation::IsPropertyPresent(
-        &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
-        &HSTRING::from("IncludeSecondaryWindows"),
-    )
-    .unwrap_or(false)
-}
 
 fn interop() -> Result<IGraphicsCaptureItemInterop> {
     ensure!(GraphicsCaptureSession::IsSupported()?, "graphics capture unavailable");
@@ -73,8 +63,9 @@ pub(super) struct Capture {
 impl Capture {
     pub(super) fn open(device: &ID3D11Device, monitor: HMONITOR, width: u32, height: u32) -> Result<Self> {
         let factory = interop()?;
-        // SAFETY: the caller verified the non-primary monitor against the lease.
-        // No picker, nearest monitor or desktop-wide capture is involved.
+        // SAFETY: the caller verified the monitor, against the lease or by the
+        // place of the shared window. No picker, nearest monitor or
+        // desktop-wide capture is involved.
         let item: GraphicsCaptureItem = unsafe { factory.CreateForMonitor(monitor)? };
         let size = SizeInt32 {
             Width: width.try_into()?,
@@ -106,10 +97,6 @@ impl Capture {
         );
         // On newer Windows, let the capture worker pace displays faster than 60 Hz.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
-        if window && let Err(error) = session.SetIncludeSecondaryWindows(true) {
-            static REPORTED: Once = Once::new();
-            REPORTED.call_once(|| tracing::info!(%error, "this system captures a window without its menus"));
-        }
 
         // Coalesce wakes, never queue pictures on a callback thread or block
         // it on the encoder. Neither callback retains its event source.

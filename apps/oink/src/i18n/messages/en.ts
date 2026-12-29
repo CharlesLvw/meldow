@@ -30,7 +30,6 @@ export const en = {
   "可发送的窗口": "Available windows",
   "正在查找窗口…": "Finding windows…",
   "在这台电脑上打开要发送的窗口，然后刷新列表。": "Open a window on this computer, then refresh the list.",
-  "这个 Windows 版本投过去的画面里没有下拉菜单和弹出窗口，Windows 11 24H2 起才有。": "On this version of Windows, menus and pop-ups are missing from the picture. Windows 11 24H2 and later include them.",
   "未命名窗口": "Untitled window",
   "发送「{0}」": "Send {0}",
   "将「{0}」送回本机": "Return {0} to this computer",

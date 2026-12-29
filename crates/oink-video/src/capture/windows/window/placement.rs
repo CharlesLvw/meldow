@@ -1,4 +1,5 @@
-//! Where a shared window stands, in physical pixels of the desktop.
+//! Where a shared window stands and what lies over it, in physical pixels of
+//! the desktop.
 use oink_foundation::window_share::WindowRect;
 
 /// The rectangle `SetWindowPos` needs to give the visible frame its place. It
@@ -57,6 +58,57 @@ pub(super) fn rescaled(frame: WindowRect, from: f64, to: f64) -> (f64, f64) {
 /// of a monitor stands for a maximized window.
 pub(super) fn was_maximized(frame: WindowRect, work: WindowRect) -> bool {
     frame == work
+}
+
+/// Whether the two have an area in common.
+pub(super) fn touch(a: WindowRect, b: WindowRect) -> bool {
+    a.x.max(b.x) < (a.x + a.width).min(b.x + b.width) && a.y.max(b.y) < (a.y + a.height).min(b.y + b.height)
+}
+
+pub(super) fn contains(outer: WindowRect, inner: WindowRect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer.x + outer.width >= inner.x + inner.width
+        && outer.y + outer.height >= inner.y + inner.height
+}
+
+/// A window that stands in front of the shared one and touches its frame.
+pub(super) struct InFront<W> {
+    pub(super) window: W,
+    pub(super) frame: WindowRect,
+    pub(super) kind: Kind,
+}
+
+pub(super) enum Kind {
+    /// An ordinary window, or a menu or a dialog of one.
+    Ordinary,
+    /// Of the shared window's program, or of the system.
+    Own,
+    /// Of another program, like the list of an input method.
+    Foreign,
+}
+
+/// What lies over the shared window.
+#[derive(Debug, PartialEq)]
+pub(in super::super) enum Over<W> {
+    Nothing,
+    /// A menu, a drop-down list, a tooltip, a dialog or the list of an input method.
+    Something,
+    /// Another window or its menu, which must never get into the picture.
+    Another(W),
+}
+
+pub(super) fn over<W>(window: WindowRect, in_front: impl IntoIterator<Item = InFront<W>>) -> Over<W> {
+    let mut over = Over::Nothing;
+    for front in in_front {
+        match front.kind {
+            Kind::Ordinary => return Over::Another(front.window),
+            // A transparent overlay. It lies over everything and has nothing to show.
+            Kind::Foreign if contains(front.frame, window) => {}
+            Kind::Own | Kind::Foreign => over = Over::Something,
+        }
+    }
+    over
 }
 
 #[cfg(test)]
@@ -125,5 +177,41 @@ mod tests {
         assert!(was_maximized(WORK, WORK));
         assert!(!was_maximized(rect(-1920., -200., 1920., 1031.), WORK));
         assert!(!was_maximized(rect(-1920., -200., 1920., 1080.), WORK));
+    }
+
+    #[test]
+    fn windows_side_by_side_do_not_touch() {
+        let window = rect(-800., 232., 800., 600.);
+        assert!(touch(window, rect(-801., 100., 2., 133.)) && touch(WORK, window) && touch(window, WORK));
+        assert!(!touch(window, rect(-900., 232., 100., 600.)) && !touch(window, rect(-800., 832., 800., 48.)));
+        // Some programs keep an empty window in front.
+        assert!(!touch(window, rect(-700., 300., 0., 0.)));
+        assert!(contains(WORK, window) && contains(window, window));
+        assert!(!contains(window, WORK) && !contains(WORK, rect(-801., 232., 802., 600.)));
+    }
+
+    #[test]
+    fn only_menus_dialogs_and_input_lists_lie_over_a_window() {
+        let window = corner((800., 600.), WORK);
+        let look = |in_front: Vec<(&'static str, Kind, WindowRect)>| {
+            let in_front = in_front
+                .into_iter()
+                .map(|(window, kind, frame)| InFront { window, frame, kind });
+            over(window, in_front)
+        };
+        let menu = || ("menu", Kind::Own, rect(-760., 260., 200., 300.));
+        let overlay = || ("overlay", Kind::Foreign, WORK);
+        assert_eq!(look(vec![]), Over::Nothing);
+        assert_eq!(look(vec![menu()]), Over::Something);
+        // Larger than its window.
+        assert_eq!(look(vec![("dialog", Kind::Own, WORK)]), Over::Something);
+        let list = ("input method", Kind::Foreign, rect(-700., 500., 320., 40.));
+        assert_eq!(look(vec![list]), Over::Something);
+
+        assert_eq!(look(vec![overlay()]), Over::Nothing);
+        assert_eq!(look(vec![overlay(), menu(), overlay()]), Over::Something);
+        // Another window in front, no matter what else is there.
+        let browser = ("browser", Kind::Ordinary, rect(-1000., 100., 400., 300.));
+        assert_eq!(look(vec![menu(), browser, overlay()]), Over::Another("browser"));
     }
 }

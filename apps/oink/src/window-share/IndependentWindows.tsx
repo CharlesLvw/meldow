@@ -85,7 +85,6 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
   const [opening, setOpening] = useState(false);
   const [windows, setWindows] = useState<SharedWindow[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
-  const [menus, setMenus] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const running = useRef(false);
@@ -119,8 +118,6 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
     if (host) managedHost.current = true;
     else if (managedHost.current) select(null);
   }, [host?.id, busy, select]);
-
-  useEffect(() => { void windowShare.independentWindowMenus().then(setMenus).catch(() => {}); }, []);
 
   // Enumerate only in this computer's open manager. The receiver sees only sent windows.
   useEffect(() => {
@@ -254,7 +251,6 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
               onClick={() => start(w)}>{tr('发送')}</Button>
           </div>)}</div>}
       </section>}
-      {!menus && <p>{tr('这个 Windows 版本投过去的画面里没有下拉菜单和弹出窗口，Windows 11 24H2 起才有。')}</p>}
     </div>
   </Dialog>;
 }

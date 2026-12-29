@@ -89,10 +89,21 @@ pub(super) struct TestWindow {
 
 impl TestWindow {
     pub(super) fn open(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self::open_as(WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW, (x, y, width, height), None)
+    }
+
+    pub(super) fn open_as(
+        ex: WINDOW_EX_STYLE,
+        style: WINDOW_STYLE,
+        area: (i32, i32, i32, i32),
+        owner: Option<HWND>,
+    ) -> Self {
         let (send, created) = mpsc::channel();
+        // Only the number may go to another thread.
+        let owner = owner.map(|hwnd| hwnd.0 as isize);
         let thread = std::thread::spawn(move || {
             let _dpi = Dpi::enter().expect("physical pixels");
-            let hwnd = show(WINDOW_EX_STYLE(0), WS_OVERLAPPEDWINDOW, (x, y, width, height), None);
+            let hwnd = show(ex, style, area, owner.map(|hwnd| HWND(hwnd as _)));
             send.send(hwnd.0 as isize).expect("the test waits for its window");
             let mut message = MSG::default();
             // SAFETY: a local structure and the messages of this thread, until
