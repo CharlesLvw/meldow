@@ -34,12 +34,12 @@ try {
     }
     if (Test-Path -LiteralPath $ready) {
         $measure = Join-Path (Split-Path $PSScriptRoot -Parent) 'measure-windows.ps1'
-        & powershell.exe -NoProfile -File $measure -Seconds 135 -OutFile (Join-Path $out 'resources.csv')
+        & powershell.exe -NoProfile -File $measure -Seconds 195 -OutFile (Join-Path $out 'resources.csv')
         if ($LASTEXITCODE -ne 0) { throw 'Resource sampling failed.' }
         # The sampler creates a fresh CSV immediately before starting its timer.
         $start = (Get-Item -LiteralPath (Join-Path $out 'resources.csv')).CreationTimeUtc
         $offset = ($start - (Get-Item -LiteralPath $ready).LastWriteTimeUtc).TotalSeconds
-        [ordered]@{sampler_offset_s=$offset;idle_s=6;one_s=60;four_s=60;rest_s=6} |
+        [ordered]@{sampler_offset_s=$offset;idle_s=6;one_s=60;four_s=60;balanced_s=60;rest_s=6} |
             ConvertTo-Json | Out-File -Encoding ascii -NoClobber -FilePath (Join-Path $out 'timing.json')
     }
     & powershell.exe -NoProfile -File $probe -ViewerProcessId $ui.Id -TimeoutSeconds 120 -ReadyFile $ready -OutFile $result

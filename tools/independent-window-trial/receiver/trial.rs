@@ -296,7 +296,7 @@ pub(crate) fn start(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut report = Report::default();
-        let result = tokio::time::timeout(Duration::from_secs(330), serve(&app, &out, tx, rx, &mut report)).await;
+        let result = tokio::time::timeout(Duration::from_secs(450), serve(&app, &out, tx, rx, &mut report)).await;
         let ok = matches!(result, Ok(Ok(())));
         if !ok {
             failure(report.stage, "");
@@ -365,6 +365,7 @@ async fn serve(
     let mut ready = false;
     let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut index = [0_usize; 4];
+    let mut alternate = false;
     loop {
         tokio::select! {
             _ = sample.tick() => snapshot(out, report),
@@ -429,6 +430,8 @@ async fn serve(
                 None => anyhow::bail!("trial control closed"),
             },
             _ = tick.tick(), if report.answered => {
+                alternate = !alternate;
+                let phase = highreso::current();
                 for i in 0..4 {
                     if report.stopped[i] {continue;}
                     if let Some(stats)=sender.counters(i) {
@@ -439,8 +442,16 @@ async fn serve(
                             index[i]=0;
                         }
                     }
-                    if !highreso::send(i) { continue; }
-                    let encoded=EncodedFrame { data:cards[i][index[i]].to_vec(), duration:FRAME, timestamp:Instant::now(), geometry:session(i).geometry };
+                    // Read consecutive H.264 pictures at half cadence. Dropping
+                    // arbitrary delta frames would invalidate the reference chain.
+                    let duration = match phase {
+                        Some("idle" | "rest") => continue,
+                        Some("one") if i != 0 => continue,
+                        Some("balanced") if i != 0 && alternate => continue,
+                        Some("balanced") if i != 0 => FRAME * 2,
+                        _ => FRAME,
+                    };
+                    let encoded=EncodedFrame { data:cards[i][index[i]].to_vec(), duration, timestamp:Instant::now(), geometry:session(i).geometry };
                     if let Err(error)=sender.push_encoded(i,encoded) {
                         if report.stopped.iter().filter(|x|**x).count()<3 {return Err(error);}
                     }
@@ -479,19 +490,17 @@ pub(crate) mod highreso {
             Some("one")
         } else if time < 126.0 {
             Some("four")
-        } else if time < 132.0 {
+        } else if time < 186.0 {
+            Some("balanced")
+        } else if time < 192.0 {
             Some("rest")
         } else {
             None
         }
     }
 
-    pub(crate) fn send(slot: usize) -> bool {
-        match EPOCH.get().and_then(|t| phase(t.elapsed().as_secs_f64())) {
-            Some("idle" | "rest") => false,
-            Some("one") => slot == 0,
-            _ => true,
-        }
+    pub(crate) fn current() -> Option<&'static str> {
+        EPOCH.get().and_then(|t| phase(t.elapsed().as_secs_f64()))
     }
 
     #[derive(Clone, serde::Serialize)]
