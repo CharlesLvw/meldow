@@ -257,10 +257,9 @@ impl Owner {
     pub(super) fn may_stop_empty(&self, id: &str) -> bool {
         #[cfg(target_os = "macos")]
         if let Some(source) = &self.apps.source {
-            // Drops take the catalog lock before the queue lock, too. Block
-            // any later drag before retiring this exact unused destination.
+            // Block any later window before retiring this exact unused destination.
             let mut catalog = lock(&self.handle.catalog);
-            if self.apps.windows.is_empty() && source.marker.id == id && catalog.accepts(id) && !source.pending_drop() {
+            if self.apps.windows.is_empty() && source.marker.id == id && catalog.accepts(id) {
                 catalog.stopping.push(id.to_owned());
                 return true;
             }
@@ -727,13 +726,7 @@ impl Owner {
         Err(unavailable(UNSUPPORTED))
     }
     #[cfg(not(target_os = "macos"))]
-    pub(super) async fn send_app(
-        &mut self,
-        _peer: DeviceId,
-        _id: u32,
-        _pid: i32,
-        _original: Option<WindowRect>,
-    ) -> ApiResult<()> {
+    pub(super) async fn send_app(&mut self, _peer: DeviceId, _id: u32, _pid: i32) -> ApiResult<()> {
         Err(unavailable(UNSUPPORTED))
     }
     #[cfg(not(target_os = "macos"))]

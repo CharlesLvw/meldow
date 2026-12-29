@@ -1061,33 +1061,6 @@ bool oink_vdisplay_is_dedicated(uint32_t displayID) {
     return on_main(2.0, ^{ dedicated = display_dedicated(displayID); }) && dedicated;
 }
 
-// Complete a local drag without leaving the cursor on the unseen screen.
-// Recheck the live display identity, the destination, and the button on the
-// main thread. A delayed dispatch must never warp a subsequent interaction.
-bool oink_window_return_drop_pointer(OinkRect display, double x, double y) {
-    CGRect bounds = CGRectMake(display.x, display.y, display.width, display.height);
-    CGPoint origin = CGPointMake(x, y);
-    if (!valid_rect(bounds) || !isfinite(x) || !isfinite(y) || CGRectContainsPoint(bounds, origin)) return false;
-    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC / 2;
-    __block bool moved = false;
-    return on_main(0.5, ^{
-        CGDirectDisplayID source = window_display(bounds);
-        if (!display_dedicated(source) || !CGRectEqualToRect(bounds, CGDisplayBounds(source))) return;
-        CGDirectDisplayID destination = 0;
-        uint32_t count = 0;
-        if (CGGetDisplaysWithPoint(origin, 1, &destination, &count) != kCGErrorSuccess || count == 0
-            || !CGDisplayIsActive(destination) || destination == source) return;
-        CGEventRef event = CGEventCreate(NULL);
-        if (!event) return;
-        CGPoint current = CGEventGetLocation(event);
-        CFRelease(event);
-        if (!CGRectContainsPoint(bounds, current)
-            || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)
-            || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) > deadline) return;
-        moved = CGWarpMouseCursorPosition(origin) == kCGErrorSuccess;
-    }) && moved;
-}
-
 // A cursor snapshot never includes a position on another display, including
 // during a reconfiguration while the source still holds its previous bounds.
 // -1 means unreadable, 0 means hidden, and 1 means the position was written.

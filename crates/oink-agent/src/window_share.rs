@@ -819,7 +819,7 @@ impl Owner {
                         }
                         Ok(())
                     };
-                    let (screen, rect) = ExtendedScreen::open(&source, peer, DEFAULT_SCREEN_POINTS, &active)?;
+                    let (screen, rect) = ExtendedScreen::open(&source, peer, DEFAULT_SCREEN_POINTS, false, &active)?;
                     active()?;
                     // Capture only ever starts on the display created here.
                     if !oink_video::capture::is_extended_display(screen.display_id()) {
@@ -984,7 +984,7 @@ impl Owner {
                 let _ = reply.send(Ok(stop));
             }
             Command::IndependentSend { peer, id, pid, reply } => {
-                let result = self.send_app(peer, id, pid, None).await;
+                let result = self.send_app(peer, id, pid).await;
                 let _ = reply.send(result);
             }
             Command::AppVisibility { id, visible, focused } => self.app_visibility(id, visible, focused).await,

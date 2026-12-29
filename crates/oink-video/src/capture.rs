@@ -159,7 +159,6 @@ mod platform {
     unsafe extern "C" {
         fn oink_video_windows(error: *mut *mut c_char) -> *mut c_char;
         fn oink_window_left_drag_point(x: *mut f64, y: *mut f64) -> bool;
-        fn oink_window_return_drop_pointer(display: NativeRect, x: f64, y: f64) -> bool;
         fn oink_window_at_point(x: f64, y: f64) -> *mut c_char;
         fn oink_window_info(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_icon_png(window: u32, expected_pid: i32, edge: u32) -> *mut c_char;
@@ -560,18 +559,6 @@ mod platform {
         let (mut x, mut y) = (0.0, 0.0);
         // SAFETY: Native code only reads pointer state and writes the two output values.
         unsafe { oink_window_left_drag_point(&mut x, &mut y) }.then_some((x, y))
-    }
-
-    /// Return the released pointer only if it still lies on our dedicated screen.
-    pub fn return_drop_pointer(display: WindowRect, x: f64, y: f64) -> bool {
-        let bounds = NativeRect {
-            x: display.x,
-            y: display.y,
-            width: display.width,
-            height: display.height,
-        };
-        // SAFETY: The native function validates these plain values against live display bounds.
-        unsafe { oink_window_return_drop_pointer(bounds, x, y) }
     }
 
     fn parse_window(json: Option<String>) -> Option<WindowInfo> {
@@ -1056,9 +1043,9 @@ pub(crate) fn start_sender_display(
 #[cfg(target_os = "macos")]
 pub use platform::{
     CaptureSession, VirtualDisplay, activate_window, application_icon_png, ensure_window_focus, is_extended_display,
-    left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, return_drop_pointer,
-    screenshot, start_display, start_window, window_at_point, window_focused, window_geometry, window_info,
-    window_scale, window_still_exists, windows,
+    left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, screenshot, start_display,
+    start_window, window_at_point, window_focused, window_geometry, window_info, window_scale, window_still_exists,
+    windows,
 };
 
 #[cfg(windows)]

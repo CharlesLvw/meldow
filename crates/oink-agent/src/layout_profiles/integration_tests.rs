@@ -105,6 +105,13 @@ impl DisplayBackend for Displays {
             return Err(DisplayError::Unsupported);
         }
         *state = state.with_origins(origins)?;
+        // A system may stand such a display a pixel away, and its backend reports that.
+        if let Some(own) = state.displays.iter_mut().find(|d| d.key == "own") {
+            own.bounds.y -= 1.0;
+            return Err(DisplayError::Arrangement(
+                oink_display::arrangement::ArrangementError::Changed,
+            ));
+        }
         Ok(state.clone())
     }
 }
@@ -1672,7 +1679,7 @@ fn an_own_virtual_display_follows_an_arrangement_that_does_not_name_it() {
         assert_eq!(operation.status, OperationStatus::Applied);
         assert!(operation.adjustments.is_empty(), "{:?}", operation.adjustments);
         let native = lock(&displays.state).clone();
-        for (key, x, y) in [("second", 0.0, 100.0), ("own", 100.0, 0.0)] {
+        for (key, x, y) in [("second", 0.0, 100.0), ("own", 100.0, -1.0)] {
             let display = native.displays.iter().find(|d| d.key == key).unwrap();
             assert_eq!((display.bounds.x, display.bounds.y), (x, y), "{key}");
         }

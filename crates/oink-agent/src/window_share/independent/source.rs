@@ -1,6 +1,5 @@
 //! Only this Mac can select a window. A peer can control or return a
 //! selected window, never enumerate local applications or replace a slot.
-mod drops;
 use super::*;
 use oink_video::{WindowSender, capture};
 
@@ -23,7 +22,8 @@ pub(super) struct Source {
     pub(super) marker: WindowSession,
     screen: Arc<Mutex<ExtendedScreen>>,
     groups: Vec<MediaGroup>,
-    drops: drops::Drops,
+    /// The displays of this Mac around whose far corner the unseen screen was placed.
+    monitors: Vec<DisplayInfo>,
     watch: Instant,
 }
 
@@ -100,14 +100,9 @@ impl App {
 }
 
 impl Source {
-    pub(super) fn pending_drop(&self) -> bool {
-        self.drops.waiting()
-    }
-
     fn reposition(&mut self, rect: WindowRect) {
         self.marker.geometry.rect = rect;
         self.marker.source_window.rect = rect;
-        self.drops.reposition(rect);
     }
 
     fn group_index(&self, id: &str) -> Option<usize> {
@@ -156,7 +151,6 @@ impl Source {
         }
     }
     pub(super) async fn finish(mut self, error: Option<String>) -> WindowSession {
-        self.drops.finish().await;
         for group in self.groups.drain(..) {
             group.sender.close().await;
         }
@@ -181,11 +175,6 @@ fn contains(r: WindowRect, x: f64, y: f64) -> bool {
 fn on_screen(r: WindowRect, display: WindowRect) -> bool {
     contains(display, r.x + r.width / 2., r.y + r.height / 2.)
 }
-fn drop_inside(from: WindowRect, to: WindowRect, display: WindowRect) -> bool {
-    !on_screen(from, display)
-        && (from.x != to.x || from.y != to.y)
-        && contains(display, to.x + to.width * 0.5, to.y + 16.)
-}
 fn same_window(w: &WindowInfo, other: &WindowInfo) -> bool {
     w.id == other.id && w.pid == other.pid
 }
@@ -196,6 +185,15 @@ fn application_icon(w: &WindowInfo) -> Option<String> {
         .into_iter()
         .filter_map(|edge| capture::application_icon_png(w.id, w.pid, edge))
         .find(|png| valid_icon(png))
+}
+
+/// The displays of this Mac around the unseen screen.
+fn monitors_around(node: &Node, unseen: &ExtendedScreen) -> Vec<DisplayInfo> {
+    let displays = node.link_config().map(|group| group.local_displays());
+    let mut displays = displays.map(|own| own.displays.clone()).unwrap_or_default();
+    let unseen = unseen.source_display_key();
+    displays.retain(|d| Some(&d.key) != unseen.as_ref());
+    displays
 }
 
 /// The mode that gives the unseen screen the resolution of the viewer's monitor: its main one
@@ -225,7 +223,7 @@ impl Owner {
         }
         let id = session_id()?;
         let node = self.node.clone();
-        let (screen, rect, mode) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (screen, monitors, rect, mode) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             request::verify_local_source(&node)?;
             if crate::agent_api::permission_state(&node, crate::api::PermissionKind::Accessibility)
                 != oink_foundation::input::PermissionState::Granted
@@ -243,14 +241,15 @@ impl Owner {
                 .canvas_displays(peer)
                 .and_then(|displays| monitor_mode(&displays, None, None))
                 .ok_or(request::INTERRUPTED)?;
-            let (mut screen, _) = ExtendedScreen::open(&node, peer, mode.points, &active)?;
+            let (mut screen, _) = ExtendedScreen::open(&node, peer, mode.points, true, &active)?;
             active()?;
+            let monitors = monitors_around(&node, &screen);
             let _observation = lock(&node.inner.profiles.native.observation_gate);
             let (rect, _) = screen.resize(&node, mode, DEFAULT_VIDEO_FPS, None, || active().is_ok())?;
             if !capture::is_extended_display(screen.display_id()) {
                 return Err(screen::IDENTITY_LOST.into());
             }
-            Ok((screen, rect, mode))
+            Ok((screen, monitors, rect, mode))
         })
         .await
         .map_err(|e| unavailable(e.to_string()))?
@@ -273,7 +272,7 @@ impl Owner {
             marker: marker.clone(),
             screen: Arc::new(Mutex::new(screen)),
             groups: Vec::new(),
-            drops: drops::Drops::start(self.node.clone(), self.handle.catalog.clone(), marker.clone()),
+            monitors,
             watch: Instant::now(),
         });
         if request::source_paused(&self.node) || !self.streams.independent(peer, true) {
@@ -284,13 +283,7 @@ impl Owner {
         Ok(marker)
     }
 
-    pub(in crate::window_share) async fn send_app(
-        &mut self,
-        peer: DeviceId,
-        id: u32,
-        pid: i32,
-        original: Option<WindowRect>,
-    ) -> ApiResult<()> {
+    pub(in crate::window_share) async fn send_app(&mut self, peer: DeviceId, id: u32, pid: i32) -> ApiResult<()> {
         let source = self
             .apps
             .source
@@ -307,14 +300,11 @@ impl Owner {
         if self.apps.windows.iter().any(|s| s.session.view.source_window.id == id) {
             return Err(state_error(UNAVAILABLE));
         }
-        // A picker request must not race an earlier title-bar drop and
-        // accidentally remember the virtual display as its original position.
-        if (original.is_none() && source.drops.waiting())
-            || self
-                .apps
-                .windows
-                .iter()
-                .any(|s| s.session.view.state == WindowState::Connecting)
+        if self
+            .apps
+            .windows
+            .iter()
+            .any(|s| s.session.view.state == WindowState::Connecting)
         {
             return Err(state_error(CONNECTING));
         }
@@ -371,19 +361,17 @@ impl Owner {
             if !allowed() {
                 return Err(request::INTERRUPTED.into());
             }
-            // A queued drop may have been closed or dragged back during the
-            // first negotiation. Recheck just the original process and window.
+            // The window may have been closed during the first negotiation.
+            // Recheck just the original process and window.
             let selected = capture::window_info(&WindowInfo {
                 id,
                 pid,
                 app_name: String::new(),
                 title: String::new(),
-                rect: original.unwrap_or(display),
+                rect: display,
             })
-            .filter(|window| original.is_none_or(|from| drop_inside(from, window.rect, display)))
             .ok_or(UNAVAILABLE)?;
-            let before = capture::move_window_to_display(&selected, display).map_err(|e| e.to_string())?;
-            let home = original.unwrap_or(before);
+            let home = capture::move_window_to_display(&selected, display).map_err(|e| e.to_string())?;
             let placed = (|| {
                 let w = capture::window_info(&selected)
                     .filter(|w| on_screen(w.rect, display))
@@ -439,7 +427,7 @@ impl Owner {
         };
         let mut app = App::new(view.clone());
         app.original = Some(home);
-        app.picker_offer = self.apps.windows.is_empty() && original.is_none();
+        app.picker_offer = self.apps.windows.is_empty();
         self.apps.windows.push(app);
         let action = Action::AppOffer {
             id: session_id.clone(),
@@ -695,16 +683,24 @@ impl Owner {
         }
         let source = self.apps.source.as_mut().unwrap();
         let now = Instant::now();
-        let pending = source.drops.next(&self.apps.windows);
-        let due = now.duration_since(source.watch) >= WATCH;
-        if due {
+        if now.duration_since(source.watch) >= WATCH {
             source.watch = now;
             let active: usize = source.groups.iter().map(|g| g.sender.active_count()).sum();
             for g in &source.groups {
                 g.sender.set_competing(active > 1);
             }
-        }
-        if due || pending.is_some() {
+            // Other monitors have another far corner. Where the system puts the screen instead
+            // does not count here, or a refused place would be asked for again and again.
+            let monitors = monitors_around(&self.node, &lock(&source.screen));
+            if monitors != source.monitors && !button_held(&self.node) {
+                source.monitors = monitors;
+                let (node, screen) = (self.node.clone(), Arc::clone(&source.screen));
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _observation = lock(&node.inner.profiles.native.observation_gate);
+                    lock(&screen).place(&node)
+                })
+                .await;
+            }
             let (dedicated, bounds) = {
                 let screen = lock(&source.screen);
                 (
@@ -722,25 +718,6 @@ impl Owner {
                 source.reposition(rect);
                 self.publish_app(&self.apps.source.as_ref().unwrap().marker);
             }
-        }
-        if let Some(window) = pending {
-            let source = self.apps.source.as_ref().unwrap();
-            let bounds = source.marker.geometry.rect;
-            let already_sent = self
-                .apps
-                .windows
-                .iter()
-                .any(|a| same_window(&a.session.view.source_window, &window));
-            if !already_sent
-                && drops::still_dropped(&window, bounds)
-                && let Err(error) = self.send_app(peer, window.id, window.pid, Some(window.rect)).await
-            {
-                drops::restore(window, bounds).await;
-                if let Some(s) = &self.apps.source {
-                    drops::rejected(&self.node, &s.marker, error);
-                }
-            }
-            self.apps.source.as_ref().unwrap().drops.pop();
         }
         // Never run every application's AX query back-to-back on the
         // signaling owner. Check one due window per tick; the earliest
@@ -776,13 +753,10 @@ impl Owner {
         if matches!(app.visibility, Some((false, _))) || app.resize_after.is_none_or(|at| at > Instant::now()) {
             return None;
         }
-        let monitor = v.place.as_ref().map(|place| place.monitor.clone());
+        let monitor = v.place.as_ref().map(|place| place.monitor.as_str());
         let displays = self.node.canvas_displays(v.peer)?;
-        let mode = monitor_mode(&displays, monitor.as_deref(), Some(size.scale))?;
-        let refit = alone && {
-            let screen = lock(&source.screen);
-            !screen.matches(mode, DEFAULT_VIDEO_FPS) || screen.monitor() != monitor.as_deref()
-        };
+        let mode = monitor_mode(&displays, monitor, Some(size.scale))?;
+        let refit = alone && !lock(&source.screen).matches(mode, DEFAULT_VIDEO_FPS);
         // A window may hang on the pointer. Do not move the screen from under it.
         if refit && button_held(&self.node) {
             return None;
@@ -798,7 +772,7 @@ impl Owner {
                 let (rect, _) = {
                     let _observation = lock(&node.inner.profiles.native.observation_gate);
                     let active = || !request::source_paused(&node);
-                    lock(&screen).resize(&node, mode, DEFAULT_VIDEO_FPS, monitor, active)?
+                    lock(&screen).resize(&node, mode, DEFAULT_VIDEO_FPS, None, active)?
                 };
                 // A smaller screen can leave the window outside.
                 if stood && !stands(rect) {
@@ -1032,25 +1006,5 @@ mod tests {
             mode((1920, 1080), 2, (3840, 2160))
         );
         assert_eq!(monitor_mode(&[], None, None), None);
-    }
-    #[test]
-    fn dropping_a_title_bar_requires_crossing_to_the_dedicated_display() {
-        let display = WindowRect {
-            x: -1920.,
-            y: -100.,
-            width: 1920.,
-            height: 1080.,
-        };
-        let left = WindowRect {
-            x: -1700.,
-            y: 0.,
-            width: 800.,
-            height: 500.,
-        };
-        let right = WindowRect { x: 360., ..left };
-        assert!(drop_inside(right, left, display));
-        assert!(!drop_inside(left, left, display));
-        assert!(!drop_inside(right, WindowRect { x: -300., ..right }, display));
-        assert!(!drop_inside(right, WindowRect { y: 970., ..left }, display));
     }
 }
