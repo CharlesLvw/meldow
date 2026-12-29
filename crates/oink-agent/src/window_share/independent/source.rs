@@ -21,7 +21,7 @@ struct Updates {
 
 pub(super) struct Source {
     pub(super) marker: WindowSession,
-    screen: ExtendedScreen,
+    screen: Arc<Mutex<ExtendedScreen>>,
     groups: Vec<MediaGroup>,
     drops: drops::Drops,
     watch: Instant,
@@ -90,9 +90,24 @@ impl MediaGroup {
     }
 }
 
+impl App {
+    /// The viewer reports continuously while it is dragged. Act once it has settled.
+    fn settle(&mut self) {
+        let at = Instant::now() + Duration::from_millis(250);
+        self.resize_after = Some(at);
+        self.probe_at = self.probe_at.min(at);
+    }
+}
+
 impl Source {
     pub(super) fn pending_drop(&self) -> bool {
         self.drops.waiting()
+    }
+
+    fn reposition(&mut self, rect: WindowRect) {
+        self.marker.geometry.rect = rect;
+        self.marker.source_window.rect = rect;
+        self.drops.reposition(rect);
     }
 
     fn group_index(&self, id: &str) -> Option<usize> {
@@ -175,6 +190,23 @@ fn same_window(w: &WindowInfo, other: &WindowInfo) -> bool {
     w.id == other.id && w.pid == other.pid
 }
 
+/// The mode that gives the unseen screen the resolution of the viewer's monitor: its main one
+/// until a window has reported its place. A Windows monitor only tells its scale with the size
+/// of a window.
+fn monitor_mode(displays: &[DisplayInfo], monitor: Option<&str>, scale: Option<f64>) -> Option<DisplayMode> {
+    let shown = displays
+        .iter()
+        .find(|d| Some(d.key.as_str()) == monitor)
+        .or_else(|| displays.iter().find(|d| d.is_primary))?;
+    let size = ViewerSize {
+        width: shown.pixel_width,
+        height: shown.pixel_height,
+        scale: scale.unwrap_or_else(|| shown.pixels_per_unit()),
+        refresh_hz: 0,
+    };
+    Some(size.display_mode(true))
+}
+
 impl Owner {
     pub(in crate::window_share) async fn open_apps(&mut self, peer: DeviceId) -> ApiResult<WindowSession> {
         if !self.streams.independent(peer, true) {
@@ -185,7 +217,7 @@ impl Owner {
         }
         let id = session_id()?;
         let node = self.node.clone();
-        let (screen, rect) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (screen, rect, mode) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             request::verify_local_source(&node)?;
             if crate::agent_api::permission_state(&node, crate::api::PermissionKind::Accessibility)
                 != oink_foundation::input::PermissionState::Granted
@@ -199,19 +231,18 @@ impl Owner {
                     Ok(())
                 }
             };
-            let points = (1920, 1080);
-            let (mut screen, _) = ExtendedScreen::open(&node, peer, points, &active)?;
+            let mode = node
+                .canvas_displays(peer)
+                .and_then(|displays| monitor_mode(&displays, None, None))
+                .ok_or(request::INTERRUPTED)?;
+            let (mut screen, _) = ExtendedScreen::open(&node, peer, mode.points, &active)?;
             active()?;
-            let mode = DisplayMode {
-                points,
-                pixels: (3840, 2160),
-                density: 2,
-            };
-            let (rect, _) = screen.resize(&node, mode, 60, None, || active().is_ok())?;
+            let _observation = lock(&node.inner.profiles.native.observation_gate);
+            let (rect, _) = screen.resize(&node, mode, DEFAULT_VIDEO_FPS, None, || active().is_ok())?;
             if !capture::is_extended_display(screen.display_id()) {
                 return Err(screen::IDENTITY_LOST.into());
             }
-            Ok((screen, rect))
+            Ok((screen, rect, mode))
         })
         .await
         .map_err(|e| unavailable(e.to_string()))?
@@ -227,13 +258,12 @@ impl Owner {
         marker.source_window.rect = rect;
         marker.source_window.title = "Independent windows".into();
         marker.geometry.rect = rect;
-        marker.geometry.width = 3840;
-        marker.geometry.height = 2160;
+        (marker.geometry.width, marker.geometry.height) = mode.pixels;
         marker.state = WindowState::Ready;
         self.apps.bound = self.streams.resume_peer(peer);
         self.apps.source = Some(Source {
             marker: marker.clone(),
-            screen,
+            screen: Arc::new(Mutex::new(screen)),
             groups: Vec::new(),
             drops: drops::Drops::start(self.node.clone(), self.handle.catalog.clone(), marker.clone()),
             watch: Instant::now(),
@@ -323,7 +353,7 @@ impl Owner {
         let node = self.node.clone();
         let catalog = self.handle.catalog.clone();
         let marker = source.marker.id.clone();
-        let display_id = source.screen.display_id();
+        let display_id = lock(&source.screen).display_id();
         let opened = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let allowed = || {
                 !request::source_paused(&node)
@@ -445,11 +475,15 @@ impl Owner {
             }
             Action::ViewerSize { size, .. } if app.session.viewer != Some(size) => {
                 app.session.viewer = Some(size);
-                let at = Instant::now() + Duration::from_millis(250);
-                app.resize_after = Some(at);
-                app.probe_at = app.probe_at.min(at);
+                app.settle();
             }
-            Action::ViewerPlace { place, .. } => app.session.view.place = Some(place),
+            Action::ViewerPlace { place, .. } => {
+                let moved = v.place.as_ref().is_none_or(|old| old.monitor != place.monitor);
+                app.session.view.place = Some(place);
+                if moved {
+                    app.settle();
+                }
+            }
             Action::AppVisibility { visible, focused, .. } => {
                 let session_id = v.id.clone();
                 app.visibility = Some((visible, focused));
@@ -643,19 +677,21 @@ impl Owner {
             }
         }
         if due || pending.is_some() {
-            if source.screen.verify_binding().is_err()
-                || !capture::is_extended_display(source.screen.display_id())
-                || !request::recording::allowed()
-            {
+            let (dedicated, bounds) = {
+                let screen = lock(&source.screen);
+                (
+                    screen.verify_binding().is_ok() && capture::is_extended_display(screen.display_id()),
+                    screen.bounds(),
+                )
+            };
+            if !dedicated || !request::recording::allowed() {
                 self.close_apps(Some(screen::IDENTITY_LOST.into()), true).await;
                 return;
             }
-            if let Ok(rect) = source.screen.bounds()
+            if let Ok(rect) = bounds
                 && rect != display
             {
-                source.marker.geometry.rect = rect;
-                source.marker.source_window.rect = rect;
-                source.drops.reposition(rect);
+                source.reposition(rect);
                 self.publish_app(&self.apps.source.as_ref().unwrap().marker);
             }
         }
@@ -700,7 +736,66 @@ impl Owner {
         }
     }
 
+    /// The size in points at which a window fills its viewer, once the viewer has settled. The
+    /// unseen screen first takes the mode of the monitor that shows its only window. With
+    /// several windows it stays as it is, because a new mode moves everything on it.
+    async fn requested_points(&mut self, index: usize) -> Option<(f64, f64)> {
+        let alone = self.apps.windows.len() == 1;
+        let source = self.apps.source.as_mut()?;
+        let app = &mut self.apps.windows[index];
+        let v = &app.session.view;
+        let size = app.session.viewer?;
+        if matches!(app.visibility, Some((false, _))) || app.resize_after.is_none_or(|at| at > Instant::now()) {
+            return None;
+        }
+        let monitor = v.place.as_ref().map(|place| place.monitor.clone());
+        let displays = self.node.canvas_displays(v.peer)?;
+        let mode = monitor_mode(&displays, monitor.as_deref(), Some(size.scale))?;
+        let refit = alone && {
+            let screen = lock(&source.screen);
+            !screen.matches(mode, DEFAULT_VIDEO_FPS) || screen.monitor() != monitor.as_deref()
+        };
+        // A window may hang on the pointer. Do not move the screen from under it.
+        if refit && button_held(&self.node) {
+            return None;
+        }
+        app.resize_after = None;
+        if refit {
+            let display = source.marker.geometry.rect;
+            let (node, screen, window) = (self.node.clone(), Arc::clone(&source.screen), v.source_window.clone());
+            let resized = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let stands =
+                    |display: WindowRect| capture::observed_window(&window).is_some_and(|w| on_screen(w.rect, display));
+                let stood = stands(display);
+                let (rect, _) = {
+                    let _observation = lock(&node.inner.profiles.native.observation_gate);
+                    let active = || !request::source_paused(&node);
+                    lock(&screen).resize(&node, mode, DEFAULT_VIDEO_FPS, monitor, active)?
+                };
+                // A smaller screen can leave the window outside.
+                if stood && !stands(rect) {
+                    let _ = capture::move_window_to_display(&window, rect);
+                }
+                Ok(rect)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match resized {
+                Ok(rect) => {
+                    source.reposition(rect);
+                    (source.marker.geometry.width, source.marker.geometry.height) = mode.pixels;
+                    self.publish_app(&self.apps.source.as_ref().unwrap().marker);
+                }
+                // The screen keeps its previous mode and the windows continue.
+                Err(error) => tracing::warn!(%error, "independent window screen resize failed"),
+            }
+        }
+        let points = |pixels: u32| (f64::from(pixels) / f64::from(mode.density)).round();
+        Some((points(size.width), points(size.height)))
+    }
+
     async fn refresh_window(&mut self, index: usize) -> Result<(), Option<String>> {
+        let requested = self.requested_points(index).await;
         let source = self.apps.source.as_mut().unwrap();
         let app = &mut self.apps.windows[index];
         let s = &mut app.session;
@@ -715,27 +810,16 @@ impl Owner {
             .ok_or_else(|| Some(request::INTERRUPTED.into()))?;
         let group = &mut source.groups[group_index];
         let old = v.source_window.clone();
-        let requested =
-            if !matches!(app.visibility, Some((false, _))) && app.resize_after.is_some_and(|at| at <= Instant::now()) {
-                app.resize_after = None;
-                s.viewer
-            } else {
-                None
-            };
         let (observed, exists) = tokio::task::spawn_blocking(move || {
             let mut observed = capture::observed_window(&old);
-            if let Some(size) = requested
+            if let Some((w, h)) = requested
                 && let Some(current) = observed.as_ref().filter(|w| on_screen(w.rect, display))
+                && w >= 100.
+                && h >= 60.
+                && ((current.rect.width - w).abs() > 1. || (current.rect.height - h).abs() > 1.)
             {
-                let w = (f64::from(size.width) / size.scale).round();
-                let h = (f64::from(size.height) / size.scale).round();
-                if w >= 100.
-                    && h >= 60.
-                    && ((current.rect.width - w).abs() > 1. || (current.rect.height - h).abs() > 1.)
-                {
-                    capture::resize_window(current, w, h);
-                    observed = capture::observed_window(&old);
-                }
+                capture::resize_window(current, w, h);
+                observed = capture::observed_window(&old);
             }
             let exists = observed.is_some() || capture::window_still_exists(&old);
             (observed, exists)
@@ -780,7 +864,7 @@ impl Owner {
             tracing::info!(slot, "independent window observation restored");
             if !matches!(app.visibility, Some((false, _)))
                 && !request::source_paused(&self.node)
-                && capture::is_extended_display(source.screen.display_id())
+                && capture::is_extended_display(lock(&source.screen).display_id())
                 && request::recording::allowed()
             {
                 let sender = Arc::clone(&group.sender);
@@ -875,6 +959,51 @@ mod tests {
         ));
         assert!(observation_expired(start, start + WINDOW_GRACE, true, true));
         assert!(observation_expired(start, start + WINDOW_GRACE, false, false));
+    }
+    #[test]
+    fn the_unseen_screen_has_the_resolution_of_the_monitor_that_shows_its_windows() {
+        let monitor = |key: &str, (w, h): (u32, u32), density: u32| DisplayInfo {
+            key: key.into(),
+            name: key.into(),
+            bounds: oink_foundation::Rect::new(0., 0., f64::from(w / density), f64::from(h / density)),
+            pixel_width: w,
+            pixel_height: h,
+            reference_extent: None,
+            rotation_deg: 0,
+            is_primary: key == "main",
+            is_builtin: false,
+            is_virtual: false,
+        };
+        let mode = |points, density, pixels| {
+            Some(DisplayMode {
+                points,
+                density,
+                pixels,
+            })
+        };
+        let windows = [monitor("upright", (1440, 2560), 1), monitor("main", (3840, 2160), 1)];
+        // The main monitor counts until a window reports another, at 1x until it reports a scale.
+        let whole = mode((3840, 2160), 1, (3840, 2160));
+        assert_eq!(monitor_mode(&windows, None, None), whole);
+        assert_eq!(monitor_mode(&windows, Some("unplugged"), Some(1.25)), whole);
+        assert_eq!(
+            monitor_mode(&windows, Some("main"), Some(1.5)),
+            mode((1920, 1080), 2, (3840, 2160))
+        );
+        assert_eq!(
+            monitor_mode(&windows, Some("upright"), Some(1.)),
+            mode((1440, 2560), 1, (1440, 2560))
+        );
+        // A Mac tells its density at once. A monitor beyond the video limits is fitted into them.
+        assert_eq!(
+            monitor_mode(&[monitor("main", (2940, 1912), 2)], None, None),
+            mode((1470, 956), 2, (2940, 1912))
+        );
+        assert_eq!(
+            monitor_mode(&[monitor("main", (5120, 2880), 2)], None, None),
+            mode((1920, 1080), 2, (3840, 2160))
+        );
+        assert_eq!(monitor_mode(&[], None, None), None);
     }
     #[test]
     fn dropping_a_title_bar_requires_crossing_to_the_dedicated_display() {
