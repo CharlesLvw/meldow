@@ -302,27 +302,57 @@ fn inspect_resume(app: &AppHandle, out: &std::path::Path) -> Result<()> {
         .get_webview_window("viewer-1")
         .ok_or_else(|| anyhow::anyhow!("viewer gone"))?;
     let directory = out.to_owned();
+    mark("resume_probe");
     viewer.eval_with_callback(
         r#"(() => {
           const panel = document.querySelector('.window-viewer__status');
           const button = panel?.querySelector('button');
-          if (!button || button.disabled || button.innerText.trim() !== 'Resume window'
-             || panel.querySelector('p')?.innerText.trim() !== 'Window paused') return null;
+          const result = (reason, x = 0, y = 0) =>
+            [document.visibilityState === 'visible', document.hasFocus(), reason, x, y];
+          if (!panel) return result('panel');
+          if (!button || button.disabled) return result('button');
+          if (button.innerText.trim() !== 'Resume window'
+             || panel.querySelector('p')?.innerText.trim() !== 'Window paused') return result('label');
           const r = button.getBoundingClientRect();
           const x = r.x + r.width / 2, y = r.y + r.height / 2;
-          if (r.width < 40 || r.height < 12 || !button.contains(document.elementFromPoint(x, y))) return null;
-          return [Math.round(x * 10000 / innerWidth), Math.round(y * 10000 / innerHeight)];
+          if (r.width < 40 || r.height < 12) return result('size');
+          if (!button.contains(document.elementFromPoint(x, y))) return result('hit');
+          return result('ok', Math.round(x * 10000 / innerWidth), Math.round(y * 10000 / innerHeight));
         })()"#,
         move |raw| {
-            if let Ok([x, y]) = serde_json::from_str::<[u32; 2]>(&raw)
-                && (4000..=6000).contains(&x)
-                && (3000..=7000).contains(&y)
-            {
-                let tmp = directory.join("resume.tmp");
-                if fs::write(&tmp, format!("{x} {y}")).is_ok() {
-                    let _ = fs::rename(tmp, directory.join("resume.point"));
-                }
+            // Log only fixed categories. A missing callback, a hidden page,
+            // and a rendered button that fails hit testing need different fixes.
+            let Ok((visible, focused, reason, x, y)) =
+                serde_json::from_str::<(bool, bool, String, u32, u32)>(&raw)
+            else {
+                return mark("resume_invalid_reply");
+            };
+            if !visible {
+                mark("resume_page_hidden");
             }
+            if !focused {
+                mark("resume_page_unfocused");
+            }
+            match reason.as_str() {
+                "panel" => return mark("resume_no_panel"),
+                "button" => return mark("resume_button_unavailable"),
+                "label" => return mark("resume_label_mismatch"),
+                "size" => return mark("resume_too_small"),
+                "hit" => return mark("resume_hit_failed"),
+                "ok" => {}
+                _ => return mark("resume_invalid_reply"),
+            }
+            if !(4000..=6000).contains(&x) || !(3000..=7000).contains(&y) {
+                return mark("resume_out_of_range");
+            }
+            let tmp = directory.join("resume.tmp");
+            if fs::write(&tmp, format!("{x} {y}"))
+                .and_then(|()| fs::rename(tmp, directory.join("resume.point")))
+                .is_err()
+            {
+                return mark("resume_write_failed");
+            }
+            mark("resume_point_ready");
         },
     )?;
     Ok(())
