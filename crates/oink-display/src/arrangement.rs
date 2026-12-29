@@ -131,6 +131,23 @@ impl NativeConfiguration {
 /// Closest integer position for a moved rectangle. The whole graph, including
 /// stationary components disconnected by moving a bridge, must remain connected.
 pub fn snap(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point, ArrangementError> {
+    nearest(rectangles, moving, desired, |_| 1.0)
+}
+
+/// Like `snap`, but joined to a neighbour along at least half of the shorter side, so that a
+/// window can be dragged across. Any contact counts where there is no such position.
+pub fn snap_beside(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point, ArrangementError> {
+    nearest(rectangles, moving, desired, |side| (side / 2.0).ceil()).or_else(|_| snap(rectangles, moving, desired))
+}
+
+/// `contact` gives the length of the common edge that one neighbour needs at least, for the
+/// shorter one of the two sides.
+fn nearest(
+    rectangles: &[Rect],
+    moving: usize,
+    desired: Point,
+    contact: impl Fn(f64) -> f64,
+) -> Result<Point, ArrangementError> {
     if moving >= rectangles.len() || rectangles.len() > 256 || rectangles.iter().any(|r| !valid_rect(*r)) {
         return Err(ArrangementError::Invalid);
     }
@@ -145,11 +162,17 @@ pub fn snap(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point,
         if i == moving {
             continue;
         }
-        // Edge equalities plus positive integer-span interval ends. Including
+        // Edge equalities plus the interval ends of the required contact. Including
         // obstacle breakpoints makes the nearest valid point finite to search.
-        xs.extend([r.x - m.w, r.x + r.w, r.x + 1.0 - m.w, r.x + r.w - 1.0]);
-        ys.extend([r.y - m.h, r.y + r.h, r.y + 1.0 - m.h, r.y + r.h - 1.0]);
+        let (w, h) = (contact(r.w.min(m.w)), contact(r.h.min(m.h)));
+        xs.extend([r.x - m.w, r.x + r.w, r.x + w - m.w, r.x + r.w - w]);
+        ys.extend([r.y - m.h, r.y + r.h, r.y + h - m.h, r.y + r.h - h]);
     }
+    let joined = |m: Rect, r: Rect| {
+        let across = (m.x + m.w).min(r.x + r.w) - m.x.max(r.x);
+        let along = (m.y + m.h).min(r.y + r.h) - m.y.max(r.y);
+        (across == 0.0 && along >= contact(r.h.min(m.h))) || (along == 0.0 && across >= contact(r.w.min(m.w)))
+    };
     xs.sort_by(f64::total_cmp);
     ys.sort_by(f64::total_cmp);
     xs.dedup();
@@ -165,7 +188,8 @@ pub fn snap(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point,
             }
             test[moving].x = x;
             test[moving].y = *y;
-            if validate_rectangles(&test).is_ok() {
+            let neighbour = |(i, r): (usize, &Rect)| i != moving && joined(test[moving], *r);
+            if (test.len() == 1 || test.iter().enumerate().any(neighbour)) && validate_rectangles(&test).is_ok() {
                 best = Some((cost, position));
             }
         }
@@ -205,6 +229,26 @@ mod tests {
         assert_eq!(p, Point::new(100.0, 99.0));
         let p = snap(&rs[..2], 1, Point::new(100.0, -100.0)).unwrap();
         assert!(p == Point::new(99.0, -100.0) || p == Point::new(100.0, -99.0));
+    }
+
+    #[test]
+    fn a_display_beside_the_others_joins_along_half_a_side_if_it_can() {
+        let laptop = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        let rs = [laptop, Rect::new(1512.0, 0.0, 2560.0, 1440.0)];
+        // Diagonally above the laptop the nearest contact is one unit long.
+        let above = Point::new(2461.0, -1560.0);
+        assert_eq!(snap(&rs, 1, above), Ok(Point::new(1512.0, -1439.0)));
+        assert_eq!(snap_beside(&rs, 1, above), Ok(Point::new(1512.0, -949.0)));
+        let beside = Point::new(1900.0, -300.0);
+        assert_eq!(snap(&rs, 1, beside), Ok(Point::new(1512.0, -300.0)));
+        assert_eq!(snap_beside(&rs, 1, beside), Ok(Point::new(1512.0, -300.0)));
+        // Only its corners hold these two together.
+        let bridge = [r(0.0, 0.0), r(100.0, 99.0), r(199.0, 199.0)];
+        assert_eq!(
+            snap_beside(&bridge, 1, Point::new(120.0, 80.0)),
+            Ok(Point::new(100.0, 99.0))
+        );
+        assert_eq!(snap(&rs[..1], 0, above), Ok(above));
     }
 
     #[test]

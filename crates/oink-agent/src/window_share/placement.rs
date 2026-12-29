@@ -3,7 +3,7 @@
 //! shows it on the desk. A window dragged towards that monitor then arrives on the display.
 use crate::node::Node;
 use oink_display::{
-    arrangement::{NativeConfiguration, NativeOrigin, snap},
+    arrangement::{NativeConfiguration, NativeOrigin, snap_beside},
     layout::Layout,
 };
 use oink_foundation::{DeviceId, Point, Rect, window_share::WindowRect};
@@ -64,7 +64,7 @@ fn plan(
         (center.x - offset.x) / scale - size.w / 2.,
         (center.y - offset.y) / scale - size.h / 2.,
     );
-    let next = snap(&bounds, moving, desired).ok()?;
+    let next = snap_beside(&bounds, moving, desired).ok()?;
     let origins = native
         .sources()
         .enumerate()
@@ -181,11 +181,12 @@ mod tests {
         // The Mac stands to the left, 100 pixels below the monitor's upper edge.
         layout.place_device(MAC, Point::new(-1470. * MAC_SCALE, 100. * WIN_SCALE), MAC_SCALE, true);
         let desktop = native(&[("main", VIEWER), ("extension", Rect::new(2560., 0., 2940., 1912.))]);
+        // The upper monitor wants it higher, but half of the edge has to stay joined.
         assert_eq!(
             placed(&layout, WIN, &desktop, MAC),
             [
                 Point::new(-2940., -182.),
-                Point::new(-2940., -1617.),
+                Point::new(-2940., -1192.),
                 Point::new(-2940., -182.)
             ]
         );
