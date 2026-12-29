@@ -505,7 +505,19 @@ impl Node {
             // only re-enumerated actual geometry, never the requested origins.
             let observed = backend.displays().map_err(unavailable)?;
             config.initialize_displays(observed).map_err(unavailable)?;
-            result.map_err(|e| fail(ErrorCode::OsApplyFailed, e.to_string()))?;
+            // The system may hang an own virtual display a pixel away from the place it was
+            // given. Only the screens of the canvas have to stand as asked.
+            let canvas = |mut all: NativeConfiguration| {
+                all.displays.retain(|d| !self.own_virtual_display(&d.key));
+                all
+            };
+            if let Err(error) = result
+                && !backend
+                    .native_configuration()
+                    .is_ok_and(|now| canvas(now) == canvas(target))
+            {
+                return Err(fail(ErrorCode::OsApplyFailed, error.to_string()));
+            }
         }
         if !bits.is_empty() {
             lock(&self.inner.config)

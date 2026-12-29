@@ -31,17 +31,27 @@ pub(super) fn arrange(node: &Node, key: &str, current: WindowRect, shown: Option
     let Some(origins) = plan(&layout, node.id(), &native, key, shown) else {
         return;
     };
-    let stays = Point::new(current.x, current.y);
-    if origins.iter().any(|o| o.key == key && o.origin == stays) {
+    let stands = |bounds: Rect| origins.iter().any(|o| o.key == key && at(o.origin, bounds));
+    if stands(current) {
         return;
     }
     // Both backends revalidate the snapshot. On macOS a separate
     // process writes it to avoid blocking the owning Quartz process.
     let seen = shown.is_some();
-    match backend.apply_native_origins(&native, &origins) {
-        Ok(_) => tracing::info!(seen, "placed the virtual display"),
-        Err(error) => tracing::warn!(%error, seen, "could not place the virtual display"),
+    let result = backend.apply_native_origins(&native, &origins);
+    let placed = || {
+        let now = backend.native_configuration();
+        now.is_ok_and(|now| now.sources().any(|d| d.key == key && stands(d.bounds)))
+    };
+    match result {
+        Err(error) if !placed() => tracing::warn!(%error, seen, "could not place the virtual display"),
+        _ => tracing::info!(seen, "placed the virtual display"),
     }
+}
+
+/// macOS turns a contact of one pixel into one at the corner, which serves as well.
+fn at(origin: Point, bounds: Rect) -> bool {
+    (bounds.x - origin.x).abs() <= 1. && (bounds.y - origin.y).abs() <= 1.
 }
 
 fn plan(
@@ -245,6 +255,15 @@ mod tests {
             assert!(real.any(|r| shares_edge(*r, screen)));
             assert!(!real.any(|r| shares_edge(*r, screen)), "{others:?}");
         }
+        // macOS moves it on to the corner itself. It is not moved back from there.
+        let corner = Rect::new(MAIN.w, MAIN.h, 1920., 1200.);
+        let origin = placed(
+            &Layout::default(),
+            MAC,
+            &native(&[("main", MAIN), ("extension", corner)]),
+            None,
+        );
+        assert!(at(origin, corner) && !at(origin, Rect::new(MAIN.w, 0., 1920., 1200.)));
     }
 
     #[test]
