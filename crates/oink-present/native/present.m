@@ -19,9 +19,21 @@ CGRect oink_present_points(OinkRect rect, double parentHeight, double scale) {
                       rect.width / scale, rect.height / scale);
 }
 
+// Both layer frames are relative to the viewport. Letterboxing and the
+// clipped toolbar never belong to the remote pointer.
+CGRect oink_present_pointer_area(CGRect clip, CGRect video, CGRect cursor, bool visible) {
+    CGRect picture = CGRectIntersection((CGRect){CGPointZero, clip.size}, video);
+    if (!visible || CGRectIsEmpty(CGRectIntersection(cursor, picture))) return CGRectZero;
+    return CGRectOffset(picture, clip.origin.x, clip.origin.y);
+}
+
 @class OinkSurface;
 
-@interface OinkPictureView : NSView
+@interface OinkPictureView : NSView {
+    id _localEvents;
+    bool _remoteVisible;
+}
+- (void)remotePointerIn:(CGRect)area;
 @property(nonatomic, weak) OinkSurface *surface;
 @end
 
@@ -34,7 +46,8 @@ CGRect oink_present_points(OinkRect rect, double parentHeight, double scale) {
     AVSampleBufferDisplayLayer *_video;
     OinkLayout _layout;
     double _height, _scale;
-    bool _posted;
+    bool _posted, _pointerPosted;
+    CGRect _pointerArea;
     NSData *_pendingImage;
     size_t _widthPixels, _heightPixels;
 }
@@ -45,6 +58,48 @@ CGRect oink_present_points(OinkRect rect, double parentHeight, double scale) {
 @end
 
 @implementation OinkPictureView
+// AppKit cancels this temporary request on the first movement, even if
+// the input router consumes the event. Never change the hide/unhide count.
+- (void)restorePointer:(NSNotification *)note {
+    if (!_localEvents) return;
+    [NSEvent removeMonitor:_localEvents];
+    _localEvents = nil;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center removeObserver:self name:NSWindowDidResignKeyNotification object:self.window];
+    [center removeObserver:self name:NSWindowDidMoveNotification object:self.window];
+    [NSCursor setHiddenUntilMouseMoves:NO];
+}
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    [self restorePointer:nil];
+    [super viewWillMoveToWindow:window];
+}
+- (void)remotePointerIn:(CGRect)area {
+    BOOL wasVisible = _remoteVisible;
+    _remoteVisible = !CGRectIsEmpty(area);
+    NSWindow *window = self.window;
+    NSPoint point = [self convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+    if (!_remoteVisible || !window.isKeyWindow || !NSApp.isActive ||
+        !NSPointInRect(point, NSIntersectionRect(area, self.visibleRect))) {
+        [self restorePointer:nil];
+        return;
+    }
+    // Only the transition to a visible remote cursor can take ownership.
+    // Resizing and subsequent positions must never hide a moving local one.
+    if (wasVisible || [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0] != window.windowNumber)
+        return;
+    __weak OinkPictureView *weakView = self;
+    NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
+        NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+    _localEvents = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        [weakView restorePointer:nil];
+        return event;
+    }];
+    if (!_localEvents) return;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(restorePointer:) name:NSWindowDidResignKeyNotification object:window];
+    [center addObserver:self selector:@selector(restorePointer:) name:NSWindowDidMoveNotification object:window];
+    [NSCursor setHiddenUntilMouseMoves:YES];
+}
 - (NSView *)hitTest:(NSPoint)point {
     return nil;
 }
@@ -157,6 +212,25 @@ static CGImageRef cursor_image(NSData *pixels, size_t width, size_t height) CF_R
     _cursor.hidden = layout.cursor.width == 0;
     _cursor.frame = oink_present_points(layout.cursor, clip.size.height, scale);
     [CATransaction commit];
+
+    // Keep remote motion off the AppKit queue. A busy main thread only
+    // needs the latest visible area, including a hide or a detached view.
+    CGRect area = oink_present_pointer_area(clip, _video.frame, _cursor.frame,
+                                           !_viewport.hidden && !_cursor.hidden && _cursor.contents);
+    @synchronized (self) {
+        if (CGRectEqualToRect(_pointerArea, area)) return;
+        _pointerArea = area;
+        if (_pointerPosted) return;
+        _pointerPosted = true;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGRect latest;
+        @synchronized (self) {
+            latest = self->_pointerArea;
+            self->_pointerPosted = false;
+        }
+        [self.view remotePointerIn:latest];
+    });
 }
 @end
 
