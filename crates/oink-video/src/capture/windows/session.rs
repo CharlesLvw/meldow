@@ -1,4 +1,4 @@
-//! One worker owns Desktop Duplication, color conversion and the MFTs. Only
+//! One worker owns the screen capture session, color conversion and the MFTs. Only
 //! the most recent raw image is retained. A reference frame is never skipped
 //! after encoding unless the next picture is forced to be an IDR.
 use super::{
@@ -12,7 +12,7 @@ use super::{
 use crate::capture::{
     CaptureCounters, EncodedFrame, ErrorCallback, FrameCallback, WindowGeometry, WindowRect, windows_rate,
 };
-use crate::cursor::CursorSample;
+use crate::cursor::{CursorOwner, CursorSample};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     sync::{
@@ -25,7 +25,7 @@ use std::{
 use windows::Win32::{
     Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
     Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup},
-    System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+    System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 
 const IDLE: Duration = Duration::from_millis(250);
@@ -38,11 +38,12 @@ const STOP: Duration = Duration::from_secs(3);
 struct PictureWait {
     since: Option<Instant>,
     retried: bool,
+    first_frame_timeout: bool,
 }
 
 impl PictureWait {
     /// The deadline spans failed acquisitions and replacements of the
-    /// duplication object. An idle desktop with a cached image needs neither.
+    /// capture session. An idle desktop with a cached image needs neither.
     fn retry(&mut self, now: Instant) -> Result<bool> {
         let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
         ensure!(elapsed < REOPEN, "the extended display did not supply a picture");
@@ -69,12 +70,12 @@ pub(super) struct Media;
 
 impl Media {
     pub(super) fn start() -> Result<Self> {
-        // SAFETY: an owned capture worker initializes COM once and balances
+        // SAFETY: an owned capture worker initializes WinRT and COM once and balances
         // both services after all device and transform handles are released.
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            RoInitialize(RO_INIT_MULTITHREADED)?;
             if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
-                CoUninitialize();
+                RoUninitialize();
                 return Err(error.into());
             }
         }
@@ -87,7 +88,7 @@ impl Drop for Media {
         // SAFETY: balances the successful calls on this same thread.
         unsafe {
             let _ = MFShutdown();
-            CoUninitialize();
+            RoUninitialize();
         }
     }
 }
@@ -265,6 +266,7 @@ struct Worker {
     input: (u32, u32),
     latest: Option<ID3D11Texture2D>,
     sampler: CursorSampler,
+    owner: CursorOwner,
     cursor: Option<CursorSample>,
     try_hardware: bool,
     access: DesktopState,
@@ -347,7 +349,10 @@ impl Worker {
             return Ok(());
         }
         // A resize or cursor switch can overtake a frame in the encoder.
-        if self.shared.stopped.load(Ordering::Acquire) || *lock(&self.shared.settings) != config {
+        if self.shared.stopped.load(Ordering::Acquire)
+            || *lock(&self.shared.settings) != config
+            || (cursor.is_some() && self.owner.withheld())
+        {
             self.shared.keyframe.store(true, Ordering::Release);
             return Ok(());
         }
@@ -393,8 +398,8 @@ impl Worker {
         self.shared.keyframe.store(true, Ordering::Release);
     }
 
-    fn reopen(&mut self) -> Result<()> {
-        let desktop = Desktop::open(self.display)?;
+    fn reopen(&mut self, first_frame_timeout: bool) -> Result<()> {
+        let desktop = Desktop::open(self.display, first_frame_timeout)?;
         self.latest = None;
         self.pipeline = None;
         self.input = desktop.size();
@@ -407,16 +412,14 @@ impl Worker {
     fn update_cursor(&mut self, config: Config) -> bool {
         // Composite at desktop resolution. The colour converter applies the
         // same scaling to the entire picture, including the pointer.
-        let next = if config.embedded {
+        let next = self.owner.embedded(config.embedded, || {
             let physical = WindowGeometry {
                 width: self.input.0,
                 height: self.input.1,
                 ..config.geometry
             };
-            self.sampler.sample(physical).filter(|s| *s != CursorSample::Hidden)
-        } else {
-            None
-        };
+            self.sampler.sample(physical)
+        });
         if self.cursor == next {
             return false;
         }
@@ -476,7 +479,7 @@ impl Worker {
             // Never bind an output by its old display number when recovering.
             let result = (|| {
                 if self.desktop.is_none() {
-                    self.reopen()?;
+                    self.reopen(std::mem::take(&mut waiting.first_frame_timeout))?;
                 }
                 self.desktop
                     .as_mut()
@@ -492,6 +495,11 @@ impl Worker {
                 }
                 Ok(None) if self.latest.is_none() => {
                     if waiting.retry(Instant::now())? {
+                        // A driver may accept StartCapture but never deliver a
+                        // frame. Only this timeout permits the compatibility
+                        // retry. A closed item or a denied request does not.
+                        waiting.first_frame_timeout =
+                            self.desktop.as_ref().is_some_and(Desktop::waiting_for_graphics_capture);
                         self.invalidate_surface();
                     }
                     continue;
@@ -535,7 +543,17 @@ pub fn start_display(
     on_frame: FrameCallback,
     on_error: ErrorCallback,
 ) -> Result<CaptureSession> {
-    start_sender_display(display, geometry, on_frame, on_error, Arc::new(|| {}))
+    start_sender_display(
+        display,
+        geometry,
+        on_frame,
+        on_error,
+        Arc::new(|| {}),
+        CursorOwner {
+            viewer_pointer: Arc::default(),
+            owns_cursor_hide: || false,
+        },
+    )
 }
 
 pub(crate) fn start_sender_display(
@@ -544,6 +562,7 @@ pub(crate) fn start_sender_display(
     on_frame: FrameCallback,
     on_error: ErrorCallback,
     invalidate: Arc<dyn Fn() + Send + Sync>,
+    owner: CursorOwner,
 ) -> Result<CaptureSession> {
     let config = Config {
         geometry,
@@ -574,7 +593,7 @@ pub(crate) fn start_sender_display(
                     duplication::desktop_state() == DesktopState::Unlocked,
                     "no interactive desktop"
                 );
-                let desktop = Desktop::open(display)?;
+                let desktop = Desktop::open(display, false)?;
                 let mut owner = Worker {
                     display,
                     shared: worker.clone(),
@@ -586,6 +605,7 @@ pub(crate) fn start_sender_display(
                     desktop: Some(desktop),
                     latest: None,
                     sampler: CursorSampler::new(display),
+                    owner,
                     cursor: None,
                     try_hardware: true,
                     access: DesktopState::Unlocked,

@@ -6,6 +6,7 @@ mod duplication;
 mod encoder;
 mod session;
 mod timer;
+mod wgc;
 
 pub(crate) use cursor::CursorSampler;
 pub(crate) use session::start_sender_display;
@@ -187,7 +188,7 @@ impl Drop for VirtualDisplay {
 }
 
 // The cursor poller runs more often than capture. Use only the output
-// confirmed by the live duplication object, without re-enumerating devices.
+// confirmed by the live capture session, without re-enumerating devices.
 fn cursor_monitor(display: u32, rect: WindowRect) -> Option<usize> {
     let binding = ACTIVE
         .lock()

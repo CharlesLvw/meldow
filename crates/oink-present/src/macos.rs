@@ -480,11 +480,31 @@ mod tests {
 
     // The C ABI for CGRect on 64-bit macOS is four consecutive doubles.
     #[repr(C)]
-    #[derive(Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     struct Points(f64, f64, f64, f64);
 
     unsafe extern "C" {
         fn oink_present_points(rect: Rect, parent_height: f64, scale: f64) -> Points;
+        fn oink_present_pointer_area(clip: Points, video: Points, cursor: Points, visible: bool) -> Points;
+    }
+
+    #[test]
+    fn remote_pointer_only_owns_the_visible_picture_while_the_cursor_is_in_view() {
+        let clip = Points(20., 125., 640., 340.);
+        let video = Points(0., -40., 640., 360.);
+        let inside = Points(317., 120., 16., 24.);
+        let empty = Points(0., 0., 0., 0.);
+        // SAFETY: the helper only intersects and translates finite rectangles.
+        unsafe {
+            assert_eq!(
+                oink_present_pointer_area(clip, video, inside, true),
+                Points(20., 125., 640., 320.)
+            );
+            assert_eq!(oink_present_pointer_area(clip, video, inside, false), empty);
+            for outside in [empty, Points(30., -30., 16., 24.), Points(20., 320., 8., 8.)] {
+                assert_eq!(oink_present_pointer_area(clip, video, outside, true), empty);
+            }
+        }
     }
 
     #[test]

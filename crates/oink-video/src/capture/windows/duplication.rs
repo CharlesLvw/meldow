@@ -1,7 +1,7 @@
-//! Duplicate exactly one already verified, leased monitor. The duplication
-//! object is tied to that output until DXGI invalidates it. Never fall back
+//! Capture exactly one already verified, leased monitor. Both capture
+//! APIs are tied to the same verified output. Never fall back
 //! to capturing a primary display, the whole desktop, or a different desktop.
-use super::{ACTIVE, Binding, target};
+use super::{ACTIVE, Binding, target, wgc};
 use anyhow::{Context, Result, bail, ensure};
 use oink_vdisplay::topology::Target;
 use std::sync::{
@@ -26,7 +26,7 @@ use windows::{
                 },
                 CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
                 DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
-                IDXGIOutputDuplication, IDXGIResource,
+                IDXGIOutputDuplication,
             },
             Gdi::{GetMonitorInfoW, MONITORINFOEXW},
         },
@@ -237,12 +237,17 @@ fn graphics(adapter: &IDXGIAdapter1, flags: D3D11_CREATE_DEVICE_FLAG) -> Result<
     }
 }
 
+enum Frames {
+    CursorFree(wgc::Capture),
+    Duplication(IDXGIOutputDuplication),
+}
+
 pub(super) struct Desktop {
     // A cached frame must not prolong the lifetime of the display. The
     // watchdog can also revoke the lease independently of its Rust owner.
     binding: Weak<Binding>,
     cancelled: Arc<AtomicBool>,
-    duplication: IDXGIOutputDuplication,
+    frames: Frames,
     output: DXGI_OUTPUT_DESC,
     source: Target,
     picture: ID3D11Texture2D,
@@ -253,7 +258,7 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
-    pub(super) fn open(display: u32) -> Result<Self> {
+    pub(super) fn open(display: u32, first_frame_timeout: bool) -> Result<Self> {
         let _dpi = Dpi::enter()?;
         ensure!(
             desktop_state() == DesktopState::Unlocked,
@@ -281,29 +286,54 @@ impl Desktop {
             Ok(())
         };
         verify()?;
-        // SAFETY: both duplication calls use the device created on this
-        // very output's adapter. The only requested format is 8-bit BGRA.
-        let duplication = unsafe {
-            output
-                .cast::<IDXGIOutput5>()
-                .and_then(|v5| v5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]))
-        }
-        .or_else(|_| -> Result<_> {
-            verify()?;
-            // SAFETY: same device, same revalidated output. The original
-            // DuplicateOutput interface always supplies 8-bit BGRA.
-            Ok(unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)? })
-        })?;
+        let cursor_free = if first_frame_timeout {
+            Err(anyhow::anyhow!("no first frame from graphics capture"))
+        } else {
+            wgc::Capture::open(&device, desc.Monitor, source.width, source.height)
+        };
+        let frames = match cursor_free {
+            Ok(capture) => {
+                tracing::info!("capturing the extended display without the system pointer");
+                Frames::CursorFree(capture)
+            }
+            Err(error) => {
+                // Keep the original path for drivers without graphics capture.
+                // Never retry a permission denial through another capture API.
+                if error
+                    .downcast_ref::<windows::core::Error>()
+                    .is_some_and(|e| e.code() == windows::Win32::Foundation::E_ACCESSDENIED)
+                {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "using desktop duplication; the driver may include the system pointer");
+                verify()?;
+                // SAFETY: both duplication calls use the device created on this
+                // very output's adapter. The only requested format is 8-bit BGRA.
+                let duplication = unsafe {
+                    output
+                        .cast::<IDXGIOutput5>()
+                        .and_then(|v5| v5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]))
+                }
+                .or_else(|_| -> Result<_> {
+                    verify()?;
+                    // SAFETY: same device, same revalidated output. The original
+                    // DuplicateOutput interface always supplies 8-bit BGRA.
+                    Ok(unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)? })
+                })?;
+                verify()?;
+                // SAFETY: read-only description of the newly bound duplication.
+                let mode = unsafe { duplication.GetDesc() };
+                ensure!(
+                    matches!(
+                        mode.Rotation,
+                        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+                    ) && (mode.ModeDesc.Width, mode.ModeDesc.Height) == (source.width, source.height),
+                    "unexpected desktop duplication mode"
+                );
+                Frames::Duplication(duplication)
+            }
+        };
         verify()?;
-        // SAFETY: read-only description of the newly bound duplication.
-        let mode = unsafe { duplication.GetDesc() };
-        ensure!(
-            matches!(
-                mode.Rotation,
-                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
-            ) && (mode.ModeDesc.Width, mode.ModeDesc.Height) == (source.width, source.height),
-            "unexpected desktop duplication mode"
-        );
         let texture = D3D11_TEXTURE2D_DESC {
             Width: source.width,
             Height: source.height,
@@ -322,7 +352,7 @@ impl Desktop {
         Ok(Self {
             binding,
             cancelled,
-            duplication,
+            frames,
             output: desc,
             source,
             picture: picture.context("missing capture texture")?,
@@ -331,6 +361,10 @@ impl Desktop {
             have_picture: false,
             separate_pointer: false,
         })
+    }
+
+    pub(super) fn waiting_for_graphics_capture(&self) -> bool {
+        !self.have_picture && matches!(&self.frames, Frames::CursorFree(capture) if !capture.closed())
     }
 
     pub(super) fn device(&self) -> &ID3D11Device {
@@ -347,6 +381,7 @@ impl Desktop {
                 .upgrade()
                 .is_some_and(|b| !b.closed.load(Ordering::Acquire))
                 && !self.cancelled.load(Ordering::Acquire)
+                && !matches!(&self.frames, Frames::CursorFree(capture) if capture.closed())
                 && receiving_input()?
                 && matches_monitor(&self.output, &self.source),
             "the extended display is no longer available"
@@ -376,14 +411,26 @@ impl Desktop {
     pub(super) fn next(&mut self, timeout_ms: u32) -> Result<Option<(ID3D11Texture2D, u32)>> {
         let _dpi = Dpi::enter()?;
         self.check_surface()?;
+        let duplication = match &self.frames {
+            Frames::CursorFree(capture) => {
+                let picture = match capture.next(timeout_ms)? {
+                    Some((frame, count)) => Some((self.copy_picture(frame.texture()?)?, count)),
+                    None => {
+                        self.check_surface()?;
+                        None
+                    }
+                };
+                self.have_picture |= picture.is_some();
+                self.publish_pointer(self.have_picture);
+                return Ok(picture);
+            }
+            Frames::Duplication(duplication) => duplication,
+        };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         // SAFETY: both outputs are valid. Acquisition uses a finite timeout
         // and the worker never holds a previous frame across this call.
-        let acquired = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms.min(100), &mut info, &mut resource)
-        };
+        let acquired = unsafe { duplication.AcquireNextFrame(timeout_ms.min(100), &mut info, &mut resource) };
         if let Err(error) = acquired {
             if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 // A keyframe request may still reuse the previous image.
@@ -396,12 +443,16 @@ impl Desktop {
         let copy = if self.have_picture && info.LastPresentTime == 0 {
             self.check_surface().map(|_| None)
         } else {
-            self.copy_picture(resource)
+            resource
+                .context("missing desktop image")
+                .and_then(|r| Ok(r.cast::<ID3D11Texture2D>()?))
+                .and_then(|image| self.copy_picture(image))
+                .map(Some)
         };
         // SAFETY: exactly one release per successful acquisition, even if
         // the image or its monitor failed validation. No borrowed texture
         // is used after this point.
-        unsafe { self.duplication.ReleaseFrame()? };
+        unsafe { duplication.ReleaseFrame()? };
         if copy.as_ref().is_ok_and(Option::is_some) {
             self.have_picture = true;
         }
@@ -415,8 +466,7 @@ impl Desktop {
         Ok(copy?.map(|texture| (texture, info.AccumulatedFrames.max(1))))
     }
 
-    fn copy_picture(&self, resource: Option<IDXGIResource>) -> Result<Option<ID3D11Texture2D>> {
-        let image = resource.context("missing desktop image")?.cast::<ID3D11Texture2D>()?;
+    fn copy_picture(&self, image: ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: the resource belongs to the frame still held by next().
         unsafe { image.GetDesc(&mut desc) };
@@ -430,9 +480,9 @@ impl Desktop {
         );
         self.check_surface()?;
         // SAFETY: both textures are single-sample, same format, dimensions
-        // and device. The copy is submitted before ReleaseFrame.
+        // and device. The copy is submitted before releasing the frame.
         unsafe { self.context.CopyResource(&self.picture, &image) };
-        Ok(Some(self.picture.clone()))
+        Ok(self.picture.clone())
     }
 }
 

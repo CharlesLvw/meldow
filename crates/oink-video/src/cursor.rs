@@ -31,6 +31,31 @@ pub enum CursorSample {
     Visible { x: u16, y: u16, bitmap: Arc<CursorBitmap> },
 }
 
+/// The viewer already draws its native pointer when driving the display.
+/// A KVM handoff can also leave a hidden pointer parked on the source.
+/// Both the data channel and the video compositor must obey the same owner.
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Clone)]
+pub(crate) struct CursorOwner {
+    pub viewer_pointer: Arc<std::sync::atomic::AtomicBool>,
+    pub owns_cursor_hide: fn() -> bool,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl CursorOwner {
+    pub fn withheld(&self) -> bool {
+        self.viewer_pointer.load(std::sync::atomic::Ordering::Acquire) || (self.owns_cursor_hide)()
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn embedded(&self, enabled: bool, sample: impl FnOnce() -> Option<CursorSample>) -> Option<CursorSample> {
+        if !enabled || self.withheld() {
+            return None;
+        }
+        sample().filter(|s| *s != CursorSample::Hidden && !self.withheld())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CursorMessage {
     /// The receiver can draw an independent cursor.

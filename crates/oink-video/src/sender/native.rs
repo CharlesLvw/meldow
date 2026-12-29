@@ -1,5 +1,5 @@
 use crate::capture::{self, CaptureSession, EncodedFrame};
-use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorSample};
+use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorOwner, CursorSample};
 use crate::receiver::CURSOR_SDP_HINT;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oink_foundation::window_share::{MAX_SDP_BYTES, WindowGeometry};
@@ -212,9 +212,12 @@ impl Sender {
         tracing::info!(%peer_address, requested_bind = %bind, "window video route selected");
         let (cursor_geometry, cursor_rect) = watch::channel(geometry);
         let mut sampler = capture::CursorSampler::new(display);
-        let cursor = CursorSource {
+        let owner = CursorOwner {
             owns_cursor_hide,
             viewer_pointer,
+        };
+        let cursor = CursorSource {
+            owner: owner.clone(),
             rect: cursor_rect,
             sample: Some(Box::new(move |geometry| sampler.sample(geometry))),
             #[cfg(feature = "test-support")]
@@ -240,6 +243,8 @@ impl Sender {
                 }),
                 Arc::new(move |error| capture_state.fail(error)),
                 Arc::new(move || pending.recover()),
+                #[cfg(windows)]
+                owner,
             )
         })
         .await
@@ -582,8 +587,10 @@ impl Sender {
             on_geometry,
             on_error,
             Some(CursorSource {
-                owns_cursor_hide: || false,
-                viewer_pointer: Arc::default(),
+                owner: CursorOwner {
+                    owns_cursor_hide: || false,
+                    viewer_pointer: Arc::default(),
+                },
                 rect,
                 sample: Some(Box::new(sample)),
                 fixture: true,
@@ -798,11 +805,7 @@ impl Interceptor for WireObserver {
 type SampleCursor = Box<dyn FnMut(WindowGeometry) -> Option<CursorSample> + Send>;
 
 struct CursorSource {
-    /// Whether a KVM handoff keeps this Mac's cursor hidden. The pointer is on
-    /// another computer then, and the Mac cursor rests where it was left.
-    owns_cursor_hide: fn() -> bool,
-    /// Set while the viewer's own pointer leads the motion on this display.
-    viewer_pointer: Arc<AtomicBool>,
+    owner: CursorOwner,
     rect: watch::Receiver<WindowGeometry>,
     sample: Option<SampleCursor>,
     #[cfg(feature = "test-support")]
@@ -810,16 +813,8 @@ struct CursorSource {
 }
 
 impl CursorSource {
-    /// Whether this Mac's cursor is kept out of the viewer. The viewer shows it
-    /// only while something on the Mac side moves it. The viewer's computer
-    /// draws its own pointer, and a cursor that a handoff left behind would be
-    /// a second, stale one.
-    fn withheld(&self) -> bool {
-        self.viewer_pointer.load(Ordering::Acquire) || (self.owns_cursor_hide)()
-    }
-
     async fn sample(&mut self, geometry: WindowGeometry) -> Option<CursorSample> {
-        if self.withheld() {
+        if self.owner.withheld() {
             return Some(CursorSample::Hidden);
         }
         let mut sampler = self.sample.take()?;
@@ -830,8 +825,8 @@ impl CursorSource {
         .await
         .ok()?;
         self.sample = Some(sampler);
-        // Ownership may have changed while AppKit was loading a bitmap.
-        if self.withheld() {
+        // Ownership may have changed while the system was loading a bitmap.
+        if self.owner.withheld() {
             Some(CursorSample::Hidden)
         } else {
             sample
@@ -2163,9 +2158,11 @@ mod tests {
         let geometry = cursor_geometry();
         let (_, rect) = watch::channel(geometry);
         let mut source = CursorSource {
-            owns_cursor_hide: || HANDED_OFF.load(Ordering::Acquire),
+            owner: CursorOwner {
+                owns_cursor_hide: || HANDED_OFF.load(Ordering::Acquire),
+                viewer_pointer: Arc::default(),
+            },
             rect,
-            viewer_pointer: Arc::default(),
             sample: Some(Box::new(|_| {
                 assert!(
                     !HANDED_OFF.load(Ordering::Acquire),
@@ -2188,6 +2185,29 @@ mod tests {
         assert_eq!(source.sample(geometry).await, Some(CursorSample::Hidden));
     }
 
+    #[test]
+    fn video_fallback_removes_the_cursor_when_the_viewer_takes_over() {
+        let owner = CursorOwner {
+            owns_cursor_hide: || false,
+            viewer_pointer: Arc::default(),
+        };
+        let sample = || Some(visible_cursor());
+        assert_eq!(owner.embedded(true, sample), sample());
+        assert_eq!(owner.embedded(false, || panic!("independent cursor")), None);
+        // Ownership can change while reading the system bitmap.
+        assert_eq!(
+            owner.embedded(true, || {
+                owner.viewer_pointer.store(true, Ordering::Release);
+                sample()
+            }),
+            None
+        );
+        assert_eq!(owner.embedded(true, || panic!("viewer owns cursor")), None);
+        owner.viewer_pointer.store(false, Ordering::Release);
+        assert_eq!(owner.embedded(true, sample), sample());
+        assert_eq!(owner.embedded(true, || Some(CursorSample::Hidden)), None);
+    }
+
     #[tokio::test]
     async fn viewer_pointer_suppresses_echo_until_the_mac_moves_again() {
         let geometry = cursor_geometry();
@@ -2195,9 +2215,11 @@ mod tests {
         let owner = Arc::new(AtomicBool::new(true));
         let sampler_owner = Arc::clone(&owner);
         let mut source = CursorSource {
-            owns_cursor_hide: || false,
+            owner: CursorOwner {
+                owns_cursor_hide: || false,
+                viewer_pointer: Arc::clone(&owner),
+            },
             rect,
-            viewer_pointer: Arc::clone(&owner),
             sample: Some(Box::new(move |_| {
                 if sampler_owner.swap(false, Ordering::AcqRel) {
                     panic!("an echoed cursor should not be sampled");
