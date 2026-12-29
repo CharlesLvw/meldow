@@ -162,6 +162,7 @@ mod platform {
         fn oink_window_info(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_icon_png(window: u32, expected_pid: i32, edge: u32) -> *mut c_char;
         fn oink_window_observed(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_shown(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_still_exists(window: u32, expected_pid: i32) -> bool;
         fn oink_window_ensure_focus(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
         fn oink_window_focus(window: u32, expected_pid: i32, activate: bool) -> bool;
@@ -603,6 +604,16 @@ mod platform {
             .filter(|info| info.id == window.id && info.pid == window.pid)
     }
 
+    /// Where the window stands on the screen. Cheap enough to ask during a drag.
+    pub fn shown_window(window: &WindowInfo) -> Option<WindowInfo> {
+        if !window.valid() {
+            return None;
+        }
+        // SAFETY: The native lookup checks both IDs and transfers one owned string.
+        parse_window(unsafe { take_string(oink_window_shown(window.id, window.pid)) })
+            .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
     /// Probe identity without assuming that Accessibility can currently respond.
     pub fn window_still_exists(window: &WindowInfo) -> bool {
         // SAFETY: Only plain IDs are passed to a read-only WindowServer query.
@@ -1037,8 +1048,9 @@ pub(crate) fn start_sender_display(
 #[cfg(target_os = "macos")]
 pub use platform::{
     CaptureSession, VirtualDisplay, activate_window, application_icon_png, ensure_window_focus, is_extended_display,
-    left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, screenshot, start_display,
-    start_window, window_at_point, window_focused, window_geometry, window_info, window_still_exists, windows,
+    left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, screenshot, shown_window,
+    start_display, start_window, window_at_point, window_focused, window_geometry, window_info, window_still_exists,
+    windows,
 };
 
 #[cfg(windows)]

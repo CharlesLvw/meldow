@@ -70,6 +70,8 @@ fn state_key(command: &InputCommand) -> Option<StateKey<'_>> {
         | Inbound { .. }
         | InboundGone { .. }
         | DndEvent(_)
+        | CarryWindow { .. }
+        | KeepWindow
         | DndItems { .. }
         | DndRefused { .. }
         | PeerMessage { .. }

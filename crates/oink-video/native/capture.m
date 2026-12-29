@@ -482,6 +482,13 @@ char *oink_window_observed(uint32_t windowID, int32_t expectedPID) {
     }
 }
 
+// Where the window stands on the screen, without asking its application.
+char *oink_window_shown(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        return window_json(owned_window_record(windowID, expectedPID), OinkServerFrame);
+    }
+}
+
 // A transparent status overlay can cover the whole display in the Quartz
 // list even though it ignores clicks. Ask accessibility for the actual hit.
 // A menu, popup or another process must never select the window behind it.

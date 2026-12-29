@@ -46,10 +46,15 @@ impl Owner {
         lock(&self.handle.catalog).suspended = true;
         let mut pending = HashSet::new();
         let mut opening = Vec::new();
+        let mut dropped = Vec::new();
         for app in &mut self.apps.windows {
             let s = &mut app.session;
             s.drag.finish(now);
             s.input_active = false;
+            // Viewer only. The release can get lost now, and a window must not hang on the pointer for ever.
+            if s.view.held.take().is_some() {
+                dropped.push(s.view.clone());
+            }
             let id = s.view.id.clone();
             if let Some(input) = self.handle.input.upgrade() {
                 input.send(InputCommand::WindowShareRelease { session_id: id.clone() });
@@ -68,6 +73,9 @@ impl Owner {
             } else {
                 opening.push(id);
             }
+        }
+        for view in &dropped {
+            self.publish_app(view);
         }
         tracing::warn!(
             windows = pending.len(),

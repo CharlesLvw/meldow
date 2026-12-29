@@ -768,6 +768,23 @@ impl Node {
             }
         }
     }
+
+    /// Says why a window that was dragged against the edge does not go along. The person sees it
+    /// where the pointer is, also when that is the other computer already.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn window_drag_refused(&self, error: &str) {
+        let (title, description) = drag_refusal(self.interface_language(), error);
+        let request = Notification {
+            level: NotificationLevel::Notice,
+            title: title.into(),
+            description: description.into(),
+            screen: None,
+            persistent: false,
+        };
+        if let Err(error) = self.raise_notification(request, None, 0) {
+            tracing::warn!(?error, "could not show why a window stays here");
+        }
+    }
 }
 
 fn level_number(level: NotificationLevel) -> u8 {
@@ -827,6 +844,77 @@ fn copy(language: crate::config::UiLanguage, kind: u8) -> &'static str {
         ][index],
     }
 }
+
+/// Title and description for a dragged window that stays. A detail after the code of the error
+/// is for the log only.
+#[cfg(target_os = "macos")]
+fn drag_refusal(language: crate::config::UiLanguage, error: &str) -> (&'static str, &'static str) {
+    use crate::config::UiLanguage::*;
+    let [zh, en] = match error.split(':').next().unwrap_or_default() {
+        "independent_busy" => [
+            "请先停止正在使用的扩展屏或独立窗口。",
+            "Stop the extended display or separate windows in use first.",
+        ],
+        "independent_unsupported" => [
+            "两台电脑都要装支持这个功能的 Meldow，并且直接连接。",
+            "Both computers need a version of Meldow that supports this, and a direct connection.",
+        ],
+        "independent_limit" => [
+            "同时共享的窗口已达上限，请先送回一个。",
+            "The window limit has been reached. Return a window first.",
+        ],
+        "independent_connecting" => [
+            "上一个窗口还在连接，请稍等再拖。",
+            "The previous window is still connecting. Try again in a moment.",
+        ],
+        "independent_unavailable" => [
+            "这个窗口不能移动，或者已经关闭。",
+            "This window cannot be moved, or it has been closed.",
+        ],
+        "display_source_paused" => [
+            "共享已暂停，恢复后再拖一次。",
+            "Sharing is paused. Resume it, then drag the window again.",
+        ],
+        "display_request_interrupted" => [
+            "和另一台电脑的连接断开了。",
+            "The connection to the other computer was lost.",
+        ],
+        "display_request_timeout" => [
+            "另一台电脑没有及时响应，请再试一次。",
+            "The other computer did not respond in time. Try again.",
+        ],
+        "accessibility_required" => [
+            "请先在 Meldow 里允许键鼠控制。",
+            "Allow keyboard and mouse control in Meldow first.",
+        ],
+        "screen_recording_permission_required" => [
+            "请先在 Meldow 里允许屏幕录制。",
+            "Allow Screen Recording in Meldow first.",
+        ],
+        "stale_extended_display" => [
+            "上一次的虚拟屏幕没有正常关闭，请重启窗口所在的电脑。",
+            "An earlier virtual display was not closed properly. Restart the computer that has the window.",
+        ],
+        "extended_display_busy" => [
+            "系统暂时没有响应，请稍后再拖。",
+            "The system is not responding right now. Try again in a moment.",
+        ],
+        "extended_display_in_use_by_other_app" => [
+            "窗口所在的电脑上有其他应用正在使用扩展屏，请先在那里停止。",
+            "Another app on the computer that has the window is using an extended display. Stop it there first.",
+        ],
+        "virtual_display_unavailable" => [
+            "窗口所在电脑的系统版本不支持。",
+            "The system version of the computer that has the window does not support it.",
+        ],
+        _ => ["请再拖一次。", "Drag the window again."],
+    };
+    match language {
+        SimplifiedChinese => ("没能把窗口送过去", zh),
+        _ => ("The window was not moved over", en),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn system_language() -> String {
     objc2_foundation::NSLocale::preferredLanguages()
@@ -1411,6 +1499,28 @@ mod tests {
             assert_eq!(release.destination, node.id());
             assert!(release.action.is_none());
             assert!(release.expires.is_some());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_that_stays_says_why_in_all_languages() {
+        use crate::config::UiLanguage::*;
+        for (error, zh, en) in [
+            (
+                "independent_limit: return a window before sending another",
+                "同时共享的窗口已达上限，请先送回一个。",
+                "The window limit has been reached. Return a window first.",
+            ),
+            (
+                "accessibility_required",
+                "请先在 Meldow 里允许键鼠控制。",
+                "Allow keyboard and mouse control in Meldow first.",
+            ),
+            ("Window negotiation failed", "请再拖一次。", "Drag the window again."),
+        ] {
+            assert_eq!(drag_refusal(SimplifiedChinese, error), ("没能把窗口送过去", zh));
+            assert_eq!(drag_refusal(English, error), ("The window was not moved over", en));
         }
     }
 

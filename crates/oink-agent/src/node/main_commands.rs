@@ -459,10 +459,15 @@ impl Node {
     fn routing_status(&self, status: StatusEvent) {
         self.notification_status(&status);
         match status {
-            StatusEvent::FocusLock { .. }
-            | StatusEvent::LocalGameMode(_)
-            | StatusEvent::LocalPointerLock(_)
-            | StatusEvent::WindowDrag(_) => {}
+            StatusEvent::FocusLock { .. } | StatusEvent::LocalGameMode(_) | StatusEvent::LocalPointerLock(_) => {}
+            StatusEvent::WindowDrag(event) => {
+                let share = self.inner.window_share.get();
+                if share.is_none_or(|share| !share.window_drag(event))
+                    && let Ok(input) = self.input_thread()
+                {
+                    input.send(InputCommand::KeepWindow);
+                }
+            }
             StatusEvent::TouchpadContacts {
                 mode,
                 frames,
