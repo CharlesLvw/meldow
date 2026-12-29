@@ -1,0 +1,79 @@
+name: Independent window desktop trial
+on:
+  push:
+    branches: [meldow-test-independent-windows]
+    paths:
+      - .github/workflows/independent-window-trial.yml
+      - tools/independent-window-trial/**
+      - apps/oink/src-tauri/src/viewer.rs
+      - apps/oink/src-tauri/src/native_viewer*
+      - apps/oink/src-tauri/src/native_viewer/**
+      - apps/oink/src/window-share/ViewerApp*
+      - crates/oink-video/src/receiver/**
+      - crates/oink-present/**
+permissions:
+  contents: read
+concurrency:
+  group: independent-window-trial
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '4'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      PYTHONUTF8: '1'
+      OINK_RELEASE_VERSION: '0.4.12-test'
+      OINK_RELEASE_BUILD: '10'
+      MELDOW_HOME: ${{ github.workspace }}/target/home
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: '1.99.0'
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: window-viewer
+          save-if: ${{ always() }}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24.14.1'
+          cache: npm
+      - name: Prepare the isolated desktop and build the interface
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_ARCH -ne 'X64') { throw 'Runner' }
+          powershell -NoProfile -File tools/independent-window-trial/verify-viewers.ps1 -SelfTest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm install --global npm@11.11.0
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run -w apps/oink build
+      - name: Build four native viewers on the real media path with an isolated signaling peer
+        shell: pwsh
+        run: |
+          python tools/independent-window-trial/receiver/install.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked -p oink-ui --bin meldow --features custom-protocol,oink-video/test-support
+      - name: Check all four pictures, move the windows and return them
+        shell: pwsh
+        run: |
+          powershell -NoProfile -File tools/independent-window-trial/receiver/run.ps1 -Binary target/release/meldow.exe -Output receiver-results
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: independent-window-desktop
+          path: |
+            receiver-results/*.json
+            receiver-results/resources.csv
+          if-no-files-found: warn
+          retention-days: 5

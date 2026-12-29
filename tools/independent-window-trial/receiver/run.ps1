@@ -1,0 +1,71 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$Binary,
+    [Parameter(Mandatory=$true)][string]$Output
+)
+$ErrorActionPreference = 'Stop'
+$exe = (Resolve-Path -LiteralPath $Binary).Path
+if ((Split-Path $exe -Leaf) -ne 'meldow.exe') { throw 'Expected the instrumented viewer executable.' }
+if (Test-Path -LiteralPath $Output) { throw 'A new results directory is required.' }
+$out = (New-Item -ItemType Directory -Path $Output).FullName
+$homePath = Join-Path ([IO.Path]::GetTempPath()) ('viewer-fixture-' + [guid]::NewGuid().ToString('N'))
+$work = (New-Item -ItemType Directory -Path $homePath).FullName
+$probe = Join-Path (Split-Path $PSScriptRoot -Parent) 'verify-viewers.ps1'
+$ui = $null
+$oldHome = $env:MELDOW_HOME
+$oldOut = $env:MELDOW_TRIAL_OUT
+$oldNative = $env:MELDOW_VIEWER_NATIVE
+try {
+    $env:MELDOW_HOME = Join-Path $work 'home'
+    $env:MELDOW_TRIAL_OUT = $work
+    $env:MELDOW_VIEWER_NATIVE = '1'
+    & powershell.exe -NoProfile -File $probe -SelfTest
+    if ($LASTEXITCODE -ne 0) { throw 'Viewer probe self-test failed.' }
+    $bin = (New-Item -ItemType Directory -Path (Join-Path $work 'Meldow Test')).FullName
+    Copy-Item -LiteralPath $exe -Destination $bin
+    $exe = Join-Path $bin 'meldow.exe'
+    $ui = Start-Process -PassThru -FilePath $exe -WorkingDirectory $work
+    $ready = Join-Path $work 'receiver-trial.ready'
+    $result = Join-Path $out 'viewer-check.json'
+    $until = [DateTime]::UtcNow.AddSeconds(40)
+    while (!(Test-Path -LiteralPath $ready) -and [DateTime]::UtcNow -lt $until -and !$ui.HasExited) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (Test-Path -LiteralPath $ready) {
+        $measure = Join-Path (Split-Path $PSScriptRoot -Parent) 'measure-windows.ps1'
+        & powershell.exe -NoProfile -File $measure -Seconds 15 -OutFile (Join-Path $out 'resources.csv')
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Resource counters unavailable' }
+    }
+    & powershell.exe -NoProfile -File $probe -ViewerProcessId $ui.Id -TimeoutSeconds 120 -ReadyFile $ready -OutFile $result
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result }
+        throw 'Viewer acceptance failed.'
+    }
+    if (!$ui.WaitForExit(16000) -or $ui.ExitCode -ne 0) { throw 'The sender did not retire all viewer sessions.' }
+    $state = Get-Content -LiteralPath (Join-Path $work 'receiver-summary.json') -Raw | ConvertFrom-Json
+    if ($state.stage -ne 'complete' -or !$state.answered -or $state.transport_failures -ne 0) { throw 'Media control failed.' }
+    foreach ($index in 0..3) {
+        if (!$state.anchored[$index] -or !$state.ready[$index] -or !$state.stopped[$index] -or
+            $state.sent[$index] -lt 1 -or $state.keyframes[$index] -lt 1 -or
+            $state.rates[$index].presented -lt 1 -or $state.rates[$index].decoded -lt 1) {
+            throw "No native presentation or incomplete retirement for slot $index."
+        }
+    }
+    Write-Output 'Four independent tracks used a single connection and presented video through native viewers.'
+} finally {
+    if ($ui -and !$ui.HasExited) {
+        if (!$ui.WaitForExit(3000)) {
+            if (!$ui.HasExited -and $ui.Path -eq $exe) { $ui.Kill(); [void]$ui.WaitForExit(5000) }
+        }
+    }
+    $env:MELDOW_HOME = $oldHome
+    $env:MELDOW_TRIAL_OUT = $oldOut
+    $env:MELDOW_VIEWER_NATIVE = $oldNative
+    $summary = Join-Path $work 'receiver-summary.json'
+    if (Test-Path -LiteralPath $summary) {
+        Copy-Item -LiteralPath $summary -Destination $out
+        Get-Content -LiteralPath $summary -Raw | Write-Output
+    }
+    Remove-Item -LiteralPath $work -Recurse -ErrorAction SilentlyContinue
+}

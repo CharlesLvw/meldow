@@ -1,0 +1,307 @@
+//! Test-only signaling peer for an isolated desktop. The app's native rendering,
+//! session attach, status events and window lifecycle are the production paths.
+use anyhow::{Result, ensure};
+use oink_agent::api::{ApiError, PermissionKind};
+use oink_agent::config::UiLanguage;
+use oink_foundation::DeviceId;
+use oink_foundation::window_share::{
+    ViewerSize, WindowDirection, WindowGeometry, WindowInfo, WindowRect, WindowSession, WindowState, WindowSurface,
+    independent_slot,
+};
+use oink_video::{WindowSender, capture::EncodedFrame};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+const FRAME: Duration = Duration::from_micros(16_667);
+
+#[derive(Default, Clone, Copy, serde::Serialize)]
+pub(crate) struct Rate {
+    pub samples: u64,
+    pub presented: u64,
+    pub decoded: u64,
+    pub dropped: u64,
+    pub scaled: u64,
+    pub intervals_over_33ms: u64,
+    pub worst_interval_p95_ms: f64,
+}
+
+static RATES: Mutex<[Rate; 4]> = Mutex::new(
+    [Rate {
+        samples: 0,
+        presented: 0,
+        decoded: 0,
+        dropped: 0,
+        scaled: 0,
+        intervals_over_33ms: 0,
+        worst_interval_p95_ms: 0.0,
+    }; 4],
+);
+
+pub(crate) fn sample(label: &str, value: Rate) {
+    let Some(index) = label
+        .strip_prefix("viewer-")
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    if let Some(totals) = RATES.lock().unwrap().get_mut(index) {
+        totals.samples += 1;
+        totals.presented += value.presented;
+        totals.decoded += value.decoded;
+        totals.dropped += value.dropped;
+        totals.scaled += value.scaled;
+        totals.intervals_over_33ms += value.intervals_over_33ms;
+        totals.worst_interval_p95_ms = totals.worst_interval_p95_ms.max(value.worst_interval_p95_ms);
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+struct Report {
+    answered: bool,
+    ready: [bool; 4],
+    focused: [bool; 4],
+    stopped: [bool; 4],
+    anchored: [bool; 4],
+    sent: [u64; 4],
+    keyframes: [u64; 4],
+    keyframe_requests: [u64; 4],
+    rates: [Rate; 4],
+    transport_failures: u32,
+    stage: &'static str,
+}
+
+enum Control {
+    Answer(String),
+    Stop(usize),
+    Surface(WindowSurface),
+    Geometry(usize, WindowGeometry),
+    Failure,
+}
+
+pub(crate) struct Api(UnboundedSender<Control>);
+pub(crate) struct Preferences {
+    pub(crate) ui_language: UiLanguage,
+}
+
+fn invalid() -> ApiError {
+    ApiError::InvalidState {
+        message: "invalid trial control".into(),
+    }
+}
+
+impl Api {
+    fn post(&self, control: Control) -> Result<(), ApiError> {
+        self.0.send(control).map_err(|_| invalid())
+    }
+    pub(crate) fn ui_preferences(&self) -> Result<Preferences, ApiError> {
+        Ok(Preferences {
+            ui_language: UiLanguage::English,
+        })
+    }
+    pub(crate) fn open_permission_settings(&self, _: PermissionKind) -> Result<(), ApiError> {
+        Err(invalid())
+    }
+    pub(crate) fn window_share_answer(&self, id: String, answer: String) -> Result<(), ApiError> {
+        if id != session(0).id {
+            return Err(invalid());
+        }
+        self.post(Control::Answer(answer))
+    }
+    pub(crate) fn window_share_viewer_size(&self, id: String, _: ViewerSize) -> Result<(), ApiError> {
+        // The prerecorded source is fixed. The renderer follows the actual client area.
+        independent_slot(&id).map(|_| ()).ok_or_else(invalid)
+    }
+    pub(crate) fn window_share_surface(&self, surface: WindowSurface) -> Result<(), ApiError> {
+        if !surface.valid() {
+            return Err(invalid());
+        }
+        self.post(Control::Surface(surface))
+    }
+    pub(crate) fn window_share_stop(&self, id: String) -> Result<(), ApiError> {
+        self.post(Control::Stop(independent_slot(&id).ok_or_else(invalid)?))
+    }
+}
+
+fn session(i: usize) -> WindowSession {
+    let rect = WindowRect {
+        x: 0.,
+        y: 0.,
+        width: 640.,
+        height: 360.,
+    };
+    WindowSession {
+        id: format!("af{:022x}{:06x}a{i}", 1_u32, i + 1),
+        peer: DeviceId([7; 32]),
+        source_window: WindowInfo {
+            id: 1 + i as u32,
+            pid: 10 + i as i32,
+            app_name: format!("MTW-0{}", i + 1),
+            title: format!("Card {}", i + 1),
+            rect,
+        },
+        geometry: WindowGeometry {
+            rect,
+            width: 640,
+            height: 360,
+            revision: 1,
+            rtp_timestamp: None,
+        },
+        direction: WindowDirection::Viewer,
+        state: WindowState::Ready,
+        offer_sdp: None,
+        error: None,
+        display: false,
+        source_display_key: None,
+    }
+}
+
+fn pictures(data: &'static [u8]) -> Vec<&'static [u8]> {
+    let mut starts: Vec<usize> = data
+        .windows(5)
+        .enumerate()
+        .filter_map(|(i, chunk)| (chunk == [0, 0, 0, 1, 9]).then_some(i))
+        .collect();
+    starts.push(data.len());
+    starts.windows(2).map(|pair| &data[pair[0] + 6..pair[1]]).collect()
+}
+
+pub(crate) fn start(app: &AppHandle) {
+    let out = PathBuf::from(std::env::var_os("MELDOW_TRIAL_OUT").expect("test results directory"));
+    let (tx, rx) = unbounded_channel();
+    app.manage(Arc::new(Api(tx.clone())));
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut report = Report::default();
+        let result = tokio::time::timeout(Duration::from_secs(130), serve(&app, &out, tx, rx, &mut report)).await;
+        let ok = matches!(result, Ok(Ok(())));
+        report.rates = *RATES.lock().unwrap();
+        let _ = fs::write(
+            out.join("receiver-summary.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        );
+        // Let the caller check the last close while this process still exists.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        app.exit(if ok { 0 } else { 1 });
+    });
+}
+
+async fn serve(
+    app: &AppHandle,
+    out: &std::path::Path,
+    tx: UnboundedSender<Control>,
+    mut rx: UnboundedReceiver<Control>,
+    report: &mut Report,
+) -> Result<()> {
+    report.stage = "open";
+    let cards: [Vec<&[u8]>; 4] = [
+        pictures(include_bytes!("card-0.h264")),
+        pictures(include_bytes!("card-1.h264")),
+        pictures(include_bytes!("card-2.h264")),
+        pictures(include_bytes!("card-3.h264")),
+    ];
+    ensure!(cards.iter().all(|v| v.len() == 60));
+    let fail = tx.clone();
+    let sender = WindowSender::from_encoded(
+        Arc::new(move |slot, geometry| {
+            let _ = tx.send(Control::Geometry(slot, geometry));
+        }),
+        Arc::new(move |_, _| {
+            let _ = fail.send(Control::Failure);
+        }),
+    )
+    .await?;
+    let mut sessions: [_; 4] = std::array::from_fn(session);
+    report.stage = "offer";
+    sessions[0].state = WindowState::Connecting;
+    sessions[0].offer_sdp = Some(sender.offer().await?);
+    crate::viewer::update(app, &sessions[0]);
+    report.stage = "waiting_for_answer";
+    let mut tick = tokio::time::interval(FRAME);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ready = false;
+    let mut index = [0_usize; 4];
+    loop {
+        tokio::select! {
+            control = rx.recv() => match control {
+                Some(Control::Answer(sdp)) => {
+                    ensure!(!report.answered);
+                    report.stage="answer";
+                    sender.answer(sdp).await?;
+                    report.answered=true;
+                    sessions[0].offer_sdp = None;
+                    sessions[0].state = WindowState::Ready;
+                    for session in &sessions {
+                        crate::viewer::update(app, session);
+                    }
+                    report.stage="waiting_for_presentation";
+                }
+                Some(Control::Geometry(i, geometry)) => {
+                    if !report.stopped[i] {
+                        report.anchored[i]=geometry.rtp_timestamp.is_some();
+                        sessions[i].geometry=geometry;
+                        crate::viewer::update(app, &sessions[i]);
+                    }
+                }
+                Some(Control::Surface(surface)) => {
+                    if let Some(i)=independent_slot(&surface.session_id) {
+                        report.ready[i] |= surface.media_ready && surface.visible;
+                        if surface.focused && surface.media_ready {
+                            sender.focus(i);
+                            report.focused[i]=true;
+                        }
+                    }
+                    if !ready && report.ready.iter().all(|value| *value) {
+                        report.stage="desktop";
+                        ready=true;
+                        fs::write(out.join("receiver-trial.ready"),b"ready")?;
+                    }
+                }
+                Some(Control::Stop(i)) => {
+                    if !report.stopped[i] {
+                        report.stopped[i]=true;
+                        sender.stop_slot(i);
+                    }
+                    if report.stopped.iter().all(|x|*x){ break; }
+                }
+                Some(Control::Failure) => {
+                    // Closing the last viewer may retire its peer connection
+                    // just before its queued stop reaches the control loop.
+                    if report.stopped.iter().filter(|x|**x).count()<3 {
+                        report.transport_failures+=1;
+                        anyhow::bail!("trial media error");
+                    }
+                }
+                None => anyhow::bail!("trial control closed"),
+            },
+            _ = tick.tick(), if report.answered => {
+                for i in 0..4 {
+                    if report.stopped[i] {continue;}
+                    if let Some(stats)=sender.counters(i) {
+                        report.sent[i]=stats.sent;
+                        report.keyframes[i]=stats.sent_keyframes;
+                        if stats.keyframe_requests > report.keyframe_requests[i] {
+                            report.keyframe_requests[i]=stats.keyframe_requests;
+                            index[i]=0;
+                        }
+                    }
+                    let encoded=EncodedFrame { data:cards[i][index[i]].to_vec(), duration:FRAME, timestamp:Instant::now(), geometry:session(i).geometry };
+                    if let Err(error)=sender.push_encoded(i,encoded) {
+                        if report.stopped.iter().filter(|x|**x).count()<3 {return Err(error);}
+                    }
+                    index[i]=(index[i]+1)%cards[i].len();
+                }
+            }
+        }
+    }
+    sender.close().await;
+    ensure!(ready && report.anchored.iter().all(|v| *v));
+    report.stage = "complete";
+    Ok(())
+}
