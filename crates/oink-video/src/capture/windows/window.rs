@@ -743,6 +743,17 @@ mod tests {
         assert!(restore_window(&window, home));
         assert_eq!(window_info(&window).unwrap().rect, home);
 
+        // The frame alone tells a maximized window, and it returns as one.
+        // SAFETY: a request for the test's own window.
+        let _ = unsafe { ShowWindowAsync(test.hwnd(), SW_MAXIMIZE) };
+        assert!(wait(MOVE, || window_info(&window).is_some_and(|w| w.rect == screen.work)));
+        assert_eq!(move_window_to_display(&window, screen.bounds).unwrap(), screen.work);
+        assert!(!is_maximized(test.hwnd()));
+        assert!(restore_window(&window, screen.work));
+        assert!(wait(MOVE, || is_maximized(test.hwnd())));
+        assert!(restore_window(&window, home));
+        assert_eq!(window_info(&window).unwrap().rect, home);
+
         let become_absent = |state, why: Absence| {
             // SAFETY: a request for the test's own window, which stays inactive.
             let _ = unsafe { ShowWindowAsync(test.hwnd(), state) };

@@ -907,6 +907,22 @@ fn drag_refusal(language: crate::config::UiLanguage, error: &str) -> (&'static s
             "窗口所在电脑的系统版本不支持。",
             "The system version of the computer that has the window does not support it.",
         ],
+        "display_first_use_unconfirmed" => [
+            "请先在窗口所在的电脑上打开 Meldow 的“设置 › 布局”，按“提供扩展屏”旁的提示操作。",
+            "On the computer that has the window, first open Meldow Settings › Layout and follow the prompt next to Extended display source.",
+        ],
+        "display_driver_failed" => [
+            "虚拟显示器没有启动。请在窗口所在的电脑上打开 Meldow 的“设置 › 布局”，查看“提供扩展屏”。",
+            "The virtual display did not start. On the computer that has the window, open Meldow Settings › Layout and check Extended display source.",
+        ],
+        "display_driver_busy" => [
+            "正在处理虚拟显示器驱动，请稍后再拖。",
+            "The virtual display driver is being set up. Try again in a moment.",
+        ],
+        "display_source_hardware_unsupported" => [
+            "受硬件限制，窗口所在的电脑不能送出窗口。",
+            "The hardware of the computer that has the window does not support this.",
+        ],
         _ => ["请再拖一次。", "Drag the window again."],
     };
     match language {
@@ -1505,7 +1521,10 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_window_that_stays_says_why_in_all_languages() {
-        use crate::config::UiLanguage::*;
+        use crate::{
+            config::UiLanguage::*,
+            display_driver::{FAILED, UNCONFIRMED, UNSUPPORTED},
+        };
         for (error, zh, en) in [
             (
                 "independent_limit: return a window before sending another",
@@ -1521,6 +1540,10 @@ mod tests {
         ] {
             assert_eq!(drag_refusal(SimplifiedChinese, error), ("没能把窗口送过去", zh));
             assert_eq!(drag_refusal(English, error), ("The window was not moved over", en));
+        }
+        // What stands in the way of the virtual display of a Windows computer has its own words.
+        for error in [FAILED, UNCONFIRMED, UNSUPPORTED] {
+            assert_ne!(drag_refusal(English, error), drag_refusal(English, ""), "{error}");
         }
     }
 

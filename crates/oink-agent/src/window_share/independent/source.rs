@@ -418,13 +418,18 @@ fn monitor_mode(displays: &[DisplayInfo], monitor: Option<&str>, scale: Option<f
     Some(size.display_mode(true))
 }
 
-/// Blocking: the permissions this computer needs to give a window away. Windows has none, and
-/// its display driver is asked when the unseen screen opens.
-fn permitted(_node: &Node) -> Result<(), String> {
+/// Blocking: what the person has to allow before this computer can give a window away. On Windows
+/// that is the virtual display. Whether it still works takes seconds to find out, and shows when
+/// the unseen screen opens.
+fn permitted(node: &Node) -> Result<(), String> {
+    #[cfg(windows)]
+    if node.settings().display_confirmation.is_none() {
+        return Err(crate::display_driver::UNCONFIRMED.into());
+    }
     #[cfg(target_os = "macos")]
     {
-        request::verify_local_source(_node)?;
-        if crate::agent_api::permission_state(_node, crate::api::PermissionKind::Accessibility)
+        request::verify_local_source(node)?;
+        if crate::agent_api::permission_state(node, crate::api::PermissionKind::Accessibility)
             != oink_foundation::input::PermissionState::Granted
         {
             return Err("accessibility_required".into());

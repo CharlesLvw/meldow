@@ -204,8 +204,6 @@ impl Driver {
         let mut router = Router::new(config, Arc::new(layout.topology.with_online(online.clone())));
         router.set_local_input_transform(snapshots.local_input_transform.clone());
         router.enable_system_clip_recheck(os == Os::Windows);
-        // Windows cannot tell yet which window hangs on the pointer.
-        router.enable_window_drag(cfg!(target_os = "macos") && crate::streams::window_share::gives_windows());
         router.set_volume_notifications_probe(Arc::new(oink_audio::device_notifications::recent_windows_notifications));
         router.set_settings((*settings).clone());
         let native = inject.backend();
@@ -298,6 +296,10 @@ impl Driver {
         self.adapter
             .router_mut()
             .set_touchpad_contacts(self.inject.backend().touchpad_contacts());
+        // Windows only knows some time after the start whether its hardware allows this.
+        self.adapter
+            .router_mut()
+            .enable_window_drag(crate::streams::window_share::gives_windows());
         let layout = self.snapshots.layout.load();
         if !Arc::ptr_eq(&layout, &self.layout) {
             let focus = self.adapter.router().focus().holder;
