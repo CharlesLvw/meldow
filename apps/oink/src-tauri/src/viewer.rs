@@ -70,6 +70,17 @@ struct Entry {
     covers: (bool, bool),
     /// Dropping the sender stops edge detection on exit or window destruction.
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(target_os = "macos")]
+    away: Option<Away>,
+}
+
+/// Where a Mac's viewer is between minimizing in full screen and full screen.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Away {
+    /// On its way to the Dock, or there.
+    Leaving,
+    Returning,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -178,6 +189,7 @@ pub(crate) fn allows_command(command: &str) -> bool {
             | "viewer_bounds"
             | "viewer_stop"
             | "viewer_fullscreen"
+            | "viewer_minimize"
             | "viewer_stats"
             | "viewer_network_settings"
             | "shell_ready"
@@ -344,6 +356,8 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     input_ready: false,
                     covers: (false, false),
                     toolbar_watch: None,
+                    #[cfg(target_os = "macos")]
+                    away: None,
                 },
             );
             (label, true, None, false)
@@ -914,6 +928,28 @@ pub(crate) async fn viewer_fullscreen(
     result.await.map_err(|_| invalid("the viewer window closed"))?
 }
 
+/// Puts the window away. The session and the source's display stay as they are.
+#[tauri::command]
+pub(crate) async fn viewer_minimize(app: AppHandle, window: WebviewWindow, generation: u32) -> Result<(), ApiError> {
+    session(&app, &window, generation)?;
+    crate::app::on_main(&app, move |app| {
+        #[cfg(target_os = "macos")]
+        macos::minimize(app, &window);
+        #[cfg(windows)]
+        if let Some(parent) = native_parent(&window) {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+            // Tao hides a window that it believes hidden, see
+            // `record_native_visibility`. What Windows has minimized itself
+            // comes back as it was, in full screen as well.
+            // SAFETY: the live window belongs to this thread.
+            let _ = unsafe { ShowWindow(HWND(parent as _), SW_MINIMIZE) };
+            refresh_surface(app, window.label());
+        }
+    });
+    Ok(())
+}
+
 /// The video HWND sits above WebView2 and the remote desktop can own input.
 /// Sample only in full screen and notify the page only on edge transitions.
 #[cfg(windows)]
@@ -1281,6 +1317,10 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     });
     let fullscreen = window.is_fullscreen().unwrap_or(false);
     #[cfg(target_os = "macos")]
+    if !fullscreen {
+        macos::stay_windowed(app, label);
+    }
+    #[cfg(target_os = "macos")]
     let on_active_space = macos::on_active_space(&window);
     #[cfg(target_os = "macos")]
     let in_front = macos::in_front(&window);
@@ -1392,9 +1432,14 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         }
         #[cfg(windows)]
         let in_front = entry.in_front;
+        #[cfg(target_os = "macos")]
+        let away = entry.away.is_some();
+        // A minimized window has no size here, and a restored one its old size.
+        #[cfg(windows)]
+        let away = false;
         // Tao calls a window full screen as soon as it was asked for. The
         // toolbar is watched once the window is there.
-        let fullscreen = fullscreen && entry.toolbar_watch.is_some();
+        let fullscreen = fullscreen && entry.toolbar_watch.is_some() && !away;
         // The source lets its pointer onto the picture while this holds. The
         // toolbar and a change of size leave it alone.
         let covers = fullscreen
@@ -1413,7 +1458,10 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
         entry.surface_sequence = entry.surface_sequence.wrapping_add(1);
         let resize = requested_size(bounds, scale, pixels, entry.refresh_hz)
             .filter(|size| {
-                !entry.closing
+                // The source would move the windows on its display to fit a
+                // size that the viewer only passes through.
+                !away
+                    && !entry.closing
                     && (entry.group.is_none() || visible)
                     && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
                     && entry.sent_size != Some(*size)
@@ -1555,7 +1603,8 @@ mod full_screen_windows_tests {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongW, IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow, WS_VISIBLE,
+            GWL_STYLE, GetWindowLongW, IsWindowVisible, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
+            WS_VISIBLE,
         },
     };
 
@@ -1604,6 +1653,16 @@ mod full_screen_windows_tests {
         assert!(shown(&viewer));
         viewer.set_fullscreen(Some(Fullscreen::Borderless(None)));
         assert!(shown(&viewer), "the viewer must stay visible in full screen");
+        let full = viewer.inner_size();
+        // What `viewer_minimize` does, and what a click in the taskbar undoes.
+        // SAFETY: both calls are for the live window of this thread.
+        unsafe {
+            let _ = ShowWindow(hwnd(&viewer), SW_MINIMIZE);
+            assert!(viewer.is_minimized());
+            let _ = ShowWindow(hwnd(&viewer), SW_RESTORE);
+        }
+        assert!(shown(&viewer) && !viewer.is_minimized());
+        assert_eq!(viewer.inner_size(), full, "a minimized viewer returns to full screen");
         viewer.set_fullscreen(None);
         assert!(shown(&viewer), "the viewer must stay visible after leaving full screen");
     }
@@ -2152,6 +2211,7 @@ mod tests {
         assert!(allows_command("viewer_answer"));
         assert!(allows_command("viewer_bounds"));
         assert!(allows_command("viewer_fullscreen"));
+        assert!(allows_command("viewer_minimize"));
         assert!(allows_command("viewer_stats"));
         assert!(allows_command("viewer_network_settings"));
         assert!(!allows_command("api_call"));

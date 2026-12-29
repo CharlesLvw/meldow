@@ -1,6 +1,6 @@
 //! AppKit delivers screen and full-screen changes even when the WebView
 //! keeps the same dimensions. Native objects never leave the main thread.
-use super::{Viewers, monitor_hz, refresh_surface};
+use super::{Away, Viewers, monitor_hz, refresh_surface};
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
@@ -136,6 +136,66 @@ pub(super) fn display_hz(window: &WebviewWindow) -> Option<u32> {
     Some(monitor_hz(screen.maximumFramesPerSecond().try_into().ok()?))
 }
 
+/// A window in full screen cannot be minimized. A viewer leaves full screen
+/// first, and `watch_displays` takes it from there to the Dock and back.
+pub(crate) fn minimize(app: &AppHandle, window: &WebviewWindow) {
+    let leaves = window.is_fullscreen().unwrap_or(false)
+        && app
+            .state::<Viewers>()
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(window.label())
+            .is_some_and(|entry| {
+                entry.away = Some(Away::Leaving);
+                true
+            });
+    let _ = if leaves {
+        window.set_fullscreen(false)
+    } else {
+        window.minimize()
+    };
+    refresh_surface(app, window.label());
+}
+
+/// AppKit may refuse full screen in the middle of another animation. The
+/// viewer then stays in its window, and the page shows its controls again.
+pub(super) fn stay_windowed(app: &AppHandle, label: &str) {
+    let refused = app
+        .state::<Viewers>()
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(label)
+        .is_some_and(|entry| entry.away.take_if(|away| *away == Away::Returning).is_some());
+    if refused {
+        tell_page(app, label, false);
+    }
+}
+
+/// Takes a viewer that left full screen out of the Dock again. Its own tile
+/// does the same, but there is none when macOS minimizes windows into the
+/// application's icon.
+pub(crate) fn bring_back(app: &AppHandle) -> bool {
+    let away: Vec<_> = app
+        .state::<Viewers>()
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, entry)| entry.away.is_some())
+        .map(|(label, _)| label.clone())
+        .collect();
+    away.iter()
+        .filter_map(|label| app.get_webview_window(label))
+        .find(|window| window.is_minimized().unwrap_or(false))
+        .is_some_and(|window| window.unminimize().is_ok())
+}
+
+fn tell_page(app: &AppHandle, label: &str, fullscreen: bool) {
+    let _ = app.emit_to(EventTarget::webview_window(label), "viewer-fullscreen", fullscreen);
+}
+
 pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let center = NSNotificationCenter::defaultCenter();
     [
@@ -168,16 +228,45 @@ pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn
                 {
                     continue;
                 }
+                if name == "NSWindowDidDeminiaturizeNotification" {
+                    let returns = app
+                        .state::<Viewers>()
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get_mut(&label)
+                        .is_some_and(|entry| {
+                            entry.away = entry.away.map(|_| Away::Returning);
+                            entry.away.is_some()
+                        });
+                    if returns {
+                        let _ = window.set_fullscreen(true);
+                    }
+                }
                 if let Some(fullscreen) = fullscreen {
                     let watch = fullscreen.then(|| watch_toolbar(&window));
+                    let mut leaves = false;
                     if let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(&label) {
                         entry.toolbar_watch = watch;
+                        if !fullscreen {
+                            leaves = entry.away == Some(Away::Leaving);
+                        } else if entry.away == Some(Away::Returning) {
+                            entry.away = None;
+                        }
                     }
-                    let _ = app.emit_to(
-                        EventTarget::webview_window(label.clone()),
-                        "viewer-fullscreen",
-                        fullscreen,
-                    );
+                    if leaves {
+                        // The page keeps its full-screen layout, and with it the
+                        // size that it asks for when the window is back. Tao
+                        // restores the window's style after this notification.
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::app::on_main(&app, move |_| {
+                                let _ = window.minimize();
+                            });
+                        });
+                    } else {
+                        tell_page(&app, &label, fullscreen);
+                    }
                 }
                 refresh_surface(&app, &label);
             }

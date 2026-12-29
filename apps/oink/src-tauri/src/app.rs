@@ -337,6 +337,7 @@ pub fn run() {
             crate::viewer::viewer_bounds,
             crate::viewer::viewer_stop,
             crate::viewer::viewer_fullscreen,
+            crate::viewer::viewer_minimize,
             crate::viewer::viewer_stats,
             crate::viewer::viewer_network_settings,
             crate::sponsor::shell_sponsor_list,
@@ -376,7 +377,7 @@ pub fn run() {
                             return;
                         }
                         "shell-minimize" => {
-                            if let Some(window) = focused() { let _ = window.minimize(); }
+                            if let Some(window) = focused() { crate::viewer::macos::minimize(app, &window); }
                             return;
                         }
                         _ => {}
@@ -583,7 +584,9 @@ pub fn run() {
             oink_agent::logs::flush();
         }
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = event {
+        if let tauri::RunEvent::Reopen { .. } = event
+            && !crate::viewer::macos::bring_back(handle)
+        {
             show_main(handle);
         }
         let _ = (handle, event);

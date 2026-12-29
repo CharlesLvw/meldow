@@ -336,6 +336,10 @@ export function ViewerApp() {
         {display && <Segmented<ViewerTransport> size="sm" aria-label={tr('传输分辨率')} value={transport} disabled={ended}
           onChange={setTransport}
           options={[{ value: 'follow', label: tr('跟随窗口') }, { value: 'fixed_1080p', label: tr('固定 1080p') }]} />}
+        {/* A window outside full screen has the system's own button. */}
+        {fullscreen && !ended && <Button size="sm" onClick={() => { void viewer.minimize().then(() => setControls(false)).catch(() => {}); }}>
+          {tr('最小化')}
+        </Button>}
         {(!ended || fullscreen) && <Button size="sm" onClick={() => changeFullscreen(!fullscreen)}>
           {fullscreen ? tr('退出全屏') : tr('全屏')}
         </Button>}

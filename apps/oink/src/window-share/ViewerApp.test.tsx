@@ -7,7 +7,7 @@ import type { NativeStatus, WindowSession } from './types';
 
 const native = vi.hoisted(() => ({
   attach: vi.fn(), answer: vi.fn(), bounds: vi.fn(), stop: vi.fn(), fullscreen: vi.fn(), stats: vi.fn(),
-  networkSettings: vi.fn(),
+  minimize: vi.fn(), networkSettings: vi.fn(),
   ready: vi.fn(), close: vi.fn(), unlisten: vi.fn(),
   session: null as null | ((event: { payload: WindowSession }) => void),
   picture: null as null | ((event: { payload: NativeStatus }) => void),
@@ -82,6 +82,7 @@ beforeEach(() => {
   native.bounds.mockResolvedValue(undefined);
   native.stop.mockResolvedValue(undefined);
   native.fullscreen.mockResolvedValue(undefined);
+  native.minimize.mockResolvedValue(undefined);
   native.stats.mockResolvedValue(undefined);
   native.networkSettings.mockResolvedValue(undefined);
   vi.stubGlobal('RTCPeerConnection', Peer);
@@ -225,6 +226,24 @@ it('toggles native full screen from the toolbar', async () => {
   fireEvent(window, new MouseEvent('pointermove', { clientY: window.innerHeight - 2 }));
   await act(async () => { fireEvent.click(view.getByText('Exit full screen')); });
   expect(native.fullscreen).toHaveBeenLastCalledWith(false);
+});
+
+it('minimizes from full screen and keeps that layout for the way back', async () => {
+  const view = await openViewer();
+  const button = () => view.queryByRole('button', { name: 'Minimize' });
+  expect(button()).toBeNull();
+  act(() => native.screen?.({ payload: true }));
+  act(() => native.toolbar?.({ payload: true }));
+  await act(async () => { fireEvent.click(button()!); });
+  expect(native.minimize).toHaveBeenCalledOnce();
+  expect(button()).toBeNull();
+  expect(view.container.querySelector('main')?.dataset.fullscreen).toBe('true');
+  expect(native.fullscreen).not.toHaveBeenCalled();
+  expect(native.stop).not.toHaveBeenCalled();
+  // The controls of an ended session stay in view, without this one.
+  await publishSession({ ...session(), state: 'closed', offer_sdp: null });
+  expect(view.getByRole('button', { name: 'Close' })).toBeTruthy();
+  expect(button()).toBeNull();
 });
 
 it('reveals controls above native video without resizing the stream or forwarding control clicks', async () => {
