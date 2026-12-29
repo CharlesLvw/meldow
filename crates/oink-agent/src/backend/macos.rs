@@ -98,7 +98,8 @@ pub(super) fn running_application(app: &std::path::Path) -> Option<Retained<NSRu
     let identity = |path: &std::path::Path| std::fs::metadata(path).ok().map(|file| (file.dev(), file.ino()));
     let expected = identity(app)?;
     objc2::rc::autoreleasepool(|_| {
-        NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_identifier(app).ok()?)
+        let identifier = bundle_identifier(app).ok()?;
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&identifier)
             .iter()
             .find(|running| {
                 let path = running.bundleURL().and_then(|url| url.path());
