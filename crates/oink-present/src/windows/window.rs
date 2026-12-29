@@ -7,13 +7,16 @@
 //! then blocks the title bar, the toolbar and all other input of the viewer.
 
 use super::cursor::{CursorWindow, UPDATE_CURSOR};
+use super::software::Bitmap;
 use crate::{CursorOverlay, Rect};
 use anyhow::{Context, Result, bail};
-use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HBRUSH, SetWindowRgn, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, SetWindowRgn, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
@@ -33,6 +36,7 @@ struct Shared {
     alive: AtomicBool,
     clip: AtomicI32,
     cursor: Option<CursorWindow>,
+    bitmap: Mutex<Option<Arc<Bitmap>>>,
 }
 
 pub(crate) struct PictureWindow {
@@ -97,6 +101,7 @@ impl PictureWindow {
         };
         let shared = Arc::new(Shared {
             alive: AtomicBool::new(true),
+            bitmap: Mutex::default(),
             clip: AtomicI32::new(UNCLIPPED),
             cursor,
         });
@@ -145,6 +150,16 @@ impl PictureWindow {
         if let Some((window, overlay)) = self.hwnd().zip(self.shared.cursor.as_ref()) {
             overlay.set_cursor(window, cursor);
         }
+    }
+
+    // The last CPU picture survives an uncover, a resize or a move even if
+    // the window is static and no new video samples arrive.
+    pub(super) fn publish(&self, bitmap: Bitmap) -> Result<()> {
+        let hwnd = self.hwnd().context("the picture window is gone")?;
+        *super::lock(&self.shared.bitmap) = Some(Arc::new(bitmap));
+        // SAFETY: hwnd is this window's own live handle. No pointer crosses threads.
+        unsafe { InvalidateRect(Some(hwnd), None, false) }.ok()?;
+        Ok(())
     }
 
     pub fn picture_size(&self, size: (u32, u32)) {
@@ -236,8 +251,23 @@ extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
     match message {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            // SAFETY: the system passes this window's own live handle.
-            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            let bitmap = shared_for_message(hwnd).and_then(|s| super::lock(&s.bitmap).clone());
+            if let Some(bitmap) = bitmap
+                && let Some(client) = client_size(hwnd.0 as isize)
+            {
+                let mut paint = PAINTSTRUCT::default();
+                // SAFETY: this window is servicing WM_PAINT on its own thread.
+                unsafe {
+                    let dc = BeginPaint(hwnd, &mut paint);
+                    if !dc.is_invalid() {
+                        bitmap.paint(dc, client);
+                    }
+                    let _ = EndPaint(hwnd, &paint);
+                }
+            } else {
+                // SAFETY: the system passes this window's own live handle.
+                let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            }
             LRESULT(0)
         }
         UPDATE_CLIP => {

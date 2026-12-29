@@ -243,6 +243,25 @@ impl Presenter {
         anyhow::bail!("native presentation is available on macOS and Windows only")
     }
 
+    /// An independent window shares a native connection with its siblings.
+    /// Windows can keep that connection on a machine without a DXVA device.
+    pub fn start_independent(window: Window, on_event: EventCallback) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        return Ok(Self {
+            inner: platform::Presenter::start_with_fallback(window.inner, on_event, true)?,
+        });
+        #[cfg(not(windows))]
+        Self::start(window, on_event)
+    }
+
+    /// True only when the Windows presenter actually selected a software decoder.
+    pub fn software(&self) -> bool {
+        #[cfg(windows)]
+        return self.inner.software;
+        #[cfg(not(windows))]
+        false
+    }
+
     /// Queues a frame for decoding. Never blocks.
     pub fn submit(&self, frame: Frame) {
         #[cfg(any(windows, target_os = "macos"))]

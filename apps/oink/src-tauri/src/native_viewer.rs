@@ -25,9 +25,9 @@ static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// Whether a new session may try native presentation.
 /// `MELDOW_VIEWER_NATIVE=0` keeps every session on the page's receiver.
-pub(crate) fn allowed() -> bool {
+pub(crate) fn allowed(independent: bool) -> bool {
     cfg!(any(target_os = "macos", windows))
-        && !UNAVAILABLE.load(Ordering::Relaxed)
+        && (independent || !UNAVAILABLE.load(Ordering::Relaxed))
         && std::env::var_os("MELDOW_VIEWER_NATIVE").is_none_or(|value| value != "0")
 }
 
@@ -306,7 +306,12 @@ impl NativeViewer {
         });
         let events = Arc::clone(&shared);
         let started = tauri::async_runtime::spawn_blocking(move || {
-            Presenter::start(
+            let start = if independent {
+                Presenter::start_independent
+            } else {
+                Presenter::start
+            };
+            start(
                 window,
                 Arc::new(move |event| match event {
                     Event::Presented {

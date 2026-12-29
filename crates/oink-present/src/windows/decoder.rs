@@ -1,6 +1,7 @@
-//! The system's H.264 decoder on the GPU, in low-latency mode: each access
-//! unit goes in whole and its picture comes out as a Direct3D texture.
+//! The system H.264 decoder in low-latency mode. Independent windows can
+//! also decode to a system-memory NV12 sample when D3D11 is unavailable.
 
+use super::software::Layout;
 use crate::SampleClock;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
@@ -18,42 +19,63 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::Interface;
 
-/// A decoded picture: one slice of a decoder texture, kept alive by its sample.
+/// The sample keeps its decoder texture or CPU buffer alive.
 pub(super) struct Picture<M> {
-    pub texture: ID3D11Texture2D,
-    pub slice: u32,
     pub meta: M,
-    _sample: IMFSample,
+    pub pixels: Pixels,
+}
+pub(super) enum Pixels {
+    Texture {
+        texture: ID3D11Texture2D,
+        slice: u32,
+        _sample: IMFSample,
+    },
+    Memory {
+        sample: IMFSample,
+        layout: Layout,
+    },
 }
 
 /// `M` travels with each access unit and comes back with its picture.
 pub(super) struct Decoder<M> {
     transform: IMFTransform,
+    software: Option<Layout>,
     clock: SampleClock,
     /// Access units given to the decoder whose pictures have not come out.
     held: VecDeque<(i64, M)>,
 }
 
 impl<M> Decoder<M> {
-    /// Creates a decoder that outputs textures of the device behind
-    /// `manager`. `size` is the stream's picture size when it is known.
     pub fn new(manager: &IMFDXGIDeviceManager, size: Option<(u32, u32)>) -> Result<Self> {
+        Self::create(Some(manager), size)
+    }
+
+    /// Without a D3D device manager, decode to system memory.
+    pub fn software(size: (u32, u32)) -> Result<Self> {
+        Self::create(None, Some(size))
+    }
+
+    fn create(manager: Option<&IMFDXGIDeviceManager>, size: Option<(u32, u32)>) -> Result<Self> {
         // SAFETY: Media Foundation and COM are initialized on this thread; every
         // pointer passed below refers to a live local for the duration of its call.
         unsafe {
             let transform: IMFTransform = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
                 .context("the system H.264 decoder is not installed")?;
             let attributes = transform.GetAttributes().context("H.264 decoder has no attributes")?;
-            ensure!(
-                attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
-                "the system H.264 decoder cannot use Direct3D 11"
-            );
-            attributes.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, 1)?;
+            if manager.is_some() {
+                ensure!(
+                    attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
+                    "the system H.264 decoder cannot use Direct3D 11"
+                );
+            }
+            attributes.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, u32::from(manager.is_some()))?;
             // Output each picture as soon as it is decoded.
             attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
-            transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-                .context("the H.264 decoder refused the graphics device")?;
+            if let Some(manager) = manager {
+                transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                    .context("the H.264 decoder refused the graphics device")?;
+            }
 
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -66,15 +88,21 @@ impl<M> Decoder<M> {
                 .SetInputType(0, &input, 0)
                 .context("the H.264 decoder refused the stream type")?;
             select_output(&transform)?;
-            let info = transform.GetOutputStreamInfo(0)?;
-            ensure!(
-                info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0,
-                "the H.264 decoder does not decode to GPU textures on this machine"
-            );
+            let software = if manager.is_none() {
+                Some(Layout::current(&transform)?)
+            } else {
+                let info = transform.GetOutputStreamInfo(0)?;
+                ensure!(
+                    info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0,
+                    "the H.264 decoder does not decode to GPU textures on this machine"
+                );
+                None
+            };
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 transform,
+                software,
                 clock: SampleClock::default(),
                 held: VecDeque::new(),
             })
@@ -133,8 +161,11 @@ impl<M> Decoder<M> {
     fn drain(&mut self, pictures: &mut Vec<Picture<M>>) -> Result<()> {
         loop {
             let mut output = [MFT_OUTPUT_DATA_BUFFER::default()];
+            if let Some(layout) = self.software {
+                output[0].pSample = ManuallyDrop::new(layout.sample()?);
+            }
             let mut status = 0;
-            // SAFETY: one zeroed output slot for stream 0; the decoder allocates the sample.
+            // SAFETY: stream 0 has one slot, supplying a buffer only when requested.
             let result = unsafe { self.transform.ProcessOutput(0, &mut output, &mut status) };
             // SAFETY: both fields were written by the decoder or are still `None`;
             // each is taken exactly once.
@@ -151,24 +182,33 @@ impl<M> Decoder<M> {
                     // The stream's real format is known now: pick the output again.
                     // SAFETY: the transform is live and configured.
                     unsafe { select_output(&self.transform)? };
+                    if self.software.is_some() {
+                        self.software = Some(Layout::current(&self.transform)?);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error).context("the H.264 decoder failed"),
             }
             let sample = sample.context("the H.264 decoder returned no picture")?;
             // SAFETY: `sample` is the decoder's live output sample.
-            let (texture, slice, time) = unsafe {
-                let buffer = sample.GetBufferByIndex(0)?;
-                let buffer: IMFDXGIBuffer = buffer
-                    .cast()
-                    .context("the H.264 decoder returned a picture outside the GPU")?;
-                let mut texture: Option<ID3D11Texture2D> = None;
-                buffer.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut _)?;
-                (
-                    texture.context("decoded picture has no texture")?,
-                    buffer.GetSubresourceIndex()?,
-                    sample.GetSampleTime()?,
-                )
+            let time = unsafe { sample.GetSampleTime()? };
+            let pixels = if let Some(layout) = self.software {
+                Pixels::Memory { sample, layout }
+            } else {
+                // SAFETY: the live decoder supplied a D3D-capable output sample.
+                unsafe {
+                    let buffer = sample.GetBufferByIndex(0)?;
+                    let buffer: IMFDXGIBuffer = buffer
+                        .cast()
+                        .context("the H.264 decoder returned a picture outside the GPU")?;
+                    let mut texture: Option<ID3D11Texture2D> = None;
+                    buffer.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut _)?;
+                    Pixels::Texture {
+                        texture: texture.context("decoded picture has no texture")?,
+                        slice: buffer.GetSubresourceIndex()?,
+                        _sample: sample,
+                    }
+                }
             };
             // Anything older than this picture will never come out.
             while self.held.front().is_some_and(|(held, _)| *held < time) {
@@ -178,12 +218,7 @@ impl<M> Decoder<M> {
                 bail!("the H.264 decoder returned a picture nobody asked for");
             };
             ensure!(held == time, "the H.264 decoder returned pictures out of order");
-            pictures.push(Picture {
-                texture,
-                slice,
-                meta,
-                _sample: sample,
-            });
+            pictures.push(Picture { pixels, meta });
         }
     }
 }
@@ -194,13 +229,10 @@ impl<M> Decoder<M> {
 /// `transform` must be a live decoder whose input type is set, on a thread
 /// where Media Foundation is initialized.
 unsafe fn select_output(transform: &IMFTransform) -> Result<()> {
-    for index in 0.. {
+    for index in 0..32 {
         // SAFETY: upheld by the caller.
-        let Ok(candidate): windows::core::Result<IMFMediaType> =
-            (unsafe { transform.GetOutputAvailableType(0, index) })
-        else {
-            break;
-        };
+        let candidate: IMFMediaType =
+            unsafe { transform.GetOutputAvailableType(0, index) }.context("the H.264 decoder offers no NV12 output")?;
         // SAFETY: `candidate` is a live media type.
         if unsafe { candidate.GetGUID(&MF_MT_SUBTYPE) }.is_ok_and(|subtype| subtype == MFVideoFormat_NV12) {
             // SAFETY: the type came from this transform's own list.

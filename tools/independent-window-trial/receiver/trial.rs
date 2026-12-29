@@ -23,6 +23,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 #[derive(Clone, Default, serde::Serialize)]
 struct Diagnostics {
     steps: Vec<&'static str>,
+    presenters: [Option<&'static str>; 4],
+    gdi_blits: u64,
+    gdi_zero_or_error: u64,
     failed_at: Option<&'static str>,
     reason: Option<&'static str>,
     hresult: Option<String>,
@@ -30,11 +33,19 @@ struct Diagnostics {
 
 static DIAG: Mutex<Diagnostics> = Mutex::new(Diagnostics {
     steps: Vec::new(),
+    presenters: [None; 4],
+    gdi_blits: 0,
+    gdi_zero_or_error: 0,
     failed_at: None,
     reason: None,
     hresult: None,
 });
 static FAILED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn route(label: &str, software: bool) {
+    let Some(index) = slot_from_label(label) else { return };
+    DIAG.lock().unwrap().presenters[index] = Some(if software { "mf_software_gdi" } else { "mf_d3d11" });
+}
 
 pub(crate) fn mark(step: &'static str) {
     let mut diag = DIAG.lock().unwrap();
@@ -70,6 +81,33 @@ pub(crate) fn failure(step: &'static str, error: &str) {
         ("H.264 decoder refused the graphics device", "h264_gpu_binding"),
         ("H.264 decoder refused the stream type", "h264_type"),
         ("H.264 decoder refused its NV12", "h264_nv12"),
+        ("decoder offers no NV12", "mf_no_nv12"),
+        ("decoder has no output type", "mf_output_type"),
+        ("decoder has no output size", "mf_output_size"),
+        ("output requirements unavailable", "mf_output_requirements"),
+        ("invalid NV12 output dimensions", "nv12_dimensions"),
+        ("invalid NV12 output allocation", "nv12_allocation"),
+        ("truncated or inconsistent NV12", "nv12_truncated"),
+        ("returned an empty surface", "nv12_empty"),
+        ("could not release the decoded surface", "nv12_unlock"),
+        ("qa-nv12-lock", "nv12_lock"),
+        ("qa-nv12-buffer", "nv12_contiguous"),
+        ("qa-bitmap", "nv12_conversion"),
+        ("qa-publish", "paint_invalidate"),
+        ("qa-mf-acceleration", "mf_acceleration"),
+        ("qa-mf-latency", "mf_low_latency"),
+        ("qa-mf-start", "mf_stream_start"),
+        ("qa-mf-begin", "mf_stream_begin"),
+        ("qa-mf-timestamp", "mf_sample_time"),
+        ("qa-mf-sample", "mf_output_sample"),
+        ("decoder rejected a frame", "mf_process_input"),
+        ("decoder failed", "mf_process_output"),
+        ("returned no picture", "mf_missing_picture"),
+        ("returned pictures out of order", "mf_picture_order"),
+        ("returned a picture nobody asked for", "mf_picture_timestamp"),
+        ("does not match the presenter", "wrong_picture_format"),
+        ("software H.264 decoder startup failed", "software_decoder_start"),
+        ("software H.264 presenter startup failed", "software_presenter_start"),
         ("H.264 decoder", "h264_decode"),
         ("swap chain", "swap_chain"),
         ("could not be drawn", "video_processor"),
@@ -116,14 +154,13 @@ static RATES: Mutex<[Rate; 4]> = Mutex::new(
     }; 4],
 );
 
+fn slot_from_label(label: &str) -> Option<usize> {
+    let index = label.strip_prefix("viewer-")?.parse::<usize>().ok()?.checked_sub(1)?;
+    (index < 4).then_some(index)
+}
+
 pub(crate) fn sample(label: &str, value: Rate) {
-    let Some(index) = label
-        .strip_prefix("viewer-")
-        .and_then(|s| s.parse::<usize>().ok())
-        .and_then(|n| n.checked_sub(1))
-    else {
-        return;
-    };
+    let Some(index) = slot_from_label(label) else { return };
     if let Some(totals) = RATES.lock().unwrap().get_mut(index) {
         totals.samples += 1;
         totals.presented += value.presented;
@@ -259,6 +296,12 @@ pub(crate) fn start(app: &AppHandle) {
             failure(report.stage, "");
         }
         report.diagnostics = DIAG.lock().unwrap().clone();
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            report.diagnostics.gdi_blits = oink_present::TRIAL_BLITS.load(Relaxed);
+            report.diagnostics.gdi_zero_or_error = oink_present::TRIAL_EMPTY_BLITS.load(Relaxed);
+        }
         report.rates = *RATES.lock().unwrap();
         let _ = fs::write(
             out.join("receiver-summary.json"),

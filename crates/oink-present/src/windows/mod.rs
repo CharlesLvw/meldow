@@ -3,12 +3,13 @@
 
 mod cursor;
 mod decoder;
+mod software;
 mod surface;
 mod window;
 
 use crate::{CursorOverlay, Event, EventCallback, Frame, Rect, Stats};
 use anyhow::{Context, Result, anyhow, bail};
-use decoder::{Decoder, Picture};
+use decoder::{Decoder, Picture, Pixels};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,10 +58,15 @@ pub(crate) struct Presenter {
     window: Arc<PictureWindow>,
     commands: mpsc::Sender<Command>,
     stats: Arc<Mutex<Stats>>,
+    pub(super) software: bool,
 }
 
 impl Presenter {
     pub fn start(window: PictureWindow, on_event: EventCallback) -> Result<Self> {
+        Self::start_with_fallback(window, on_event, false)
+    }
+
+    pub fn start_with_fallback(window: PictureWindow, on_event: EventCallback, allow_software: bool) -> Result<Self> {
         // SAFETY: reading the calling thread's identifier has no preconditions.
         if window.thread() == Some(unsafe { GetCurrentThreadId() }) {
             bail!("the presentation pipeline must not start on the picture window's own thread");
@@ -76,11 +82,12 @@ impl Presenter {
             .spawn({
                 let window = Arc::clone(&window);
                 let stats = Arc::clone(&stats);
-                move || run(&window, &receiver, &on_event, &stats, &ready)
+                move || run(&window, &receiver, &on_event, &stats, &ready, allow_software)
             })
             .context("the presentation thread could not start")?;
         match started.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(software)) => Ok(Self {
+                software,
                 window,
                 commands,
                 stats,
@@ -157,8 +164,7 @@ struct Pipeline<'a> {
     // Declared before the device so they are released first.
     last: Option<Shown>,
     decoder: Option<(Decoder<Meta>, (u32, u32))>,
-    output: Output,
-    gpu: Gpu,
+    hardware: Option<(Output, Gpu)>,
     awaiting_keyframe: bool,
     failures: u32,
     /// Consecutive batches that exceeded the backlog limit.
@@ -170,7 +176,8 @@ fn run(
     commands: &mpsc::Receiver<Command>,
     on_event: &EventCallback,
     stats: &Mutex<Stats>,
-    ready: &mpsc::SyncSender<Result<()>>,
+    ready: &mpsc::SyncSender<Result<bool>>,
+    allow_software: bool,
 ) {
     // SAFETY: this thread initializes COM and Media Foundation for itself and
     // balances both below, after every object created here is released.
@@ -188,9 +195,9 @@ fn run(
     }
     // SAFETY: adjusting this thread's own priority.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    match Pipeline::new(window, on_event, stats) {
+    match Pipeline::new(window, on_event, stats, allow_software) {
         Ok(mut pipeline) => {
-            let _ = ready.send(Ok(()));
+            let _ = ready.send(Ok(pipeline.hardware.is_none()));
             if let Err(error) = pipeline.serve(commands)
                 // A failure while the window disappears is the viewer closing.
                 && !error.is::<WindowGone>()
@@ -212,20 +219,37 @@ fn run(
 }
 
 impl<'a> Pipeline<'a> {
-    fn new(window: &'a PictureWindow, on_event: &'a EventCallback, stats: &'a Mutex<Stats>) -> Result<Self> {
-        let gpu = Gpu::new()?;
-        // Fail now, while the stream can still be shown another way.
-        drop(Decoder::<Meta>::new(&gpu.manager, None)?);
+    fn new(
+        window: &'a PictureWindow,
+        on_event: &'a EventCallback,
+        stats: &'a Mutex<Stats>,
+        allow_software: bool,
+    ) -> Result<Self> {
         let size = window.client_size().ok_or(WindowGone)?;
-        let output = Output::new(&gpu, window.handle(), size)?;
+        let hardware = (|| -> Result<_> {
+            let gpu = Gpu::new()?;
+            drop(Decoder::<Meta>::new(&gpu.manager, None)?);
+            let output = Output::new(&gpu, window.handle(), size)?;
+            Ok((output, gpu))
+        })();
+        let hardware = match hardware {
+            Ok(gpu) => Some(gpu),
+            Err(error) if allow_software => {
+                // The independent windows share an answer and have no separate
+                // page receiver. Reuse the native surface, timing and input path.
+                drop(Decoder::<Meta>::software((640, 360)).context("software H.264 presenter startup failed")?);
+                tracing::warn!(%error, "using the software H.264 window presenter");
+                None
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             window,
             on_event,
             stats,
             last: None,
             decoder: None,
-            output,
-            gpu,
+            hardware,
             awaiting_keyframe: true,
             failures: 0,
             behind: 0,
@@ -295,7 +319,11 @@ impl<'a> Pipeline<'a> {
                 // shown belongs to the old one.
                 self.last = None;
                 self.decoder = None;
-                self.decoder = Some((Decoder::new(&self.gpu.manager, Some(size))?, size));
+                let decoder = match &self.hardware {
+                    Some((_, gpu)) => Decoder::new(&gpu.manager, Some(size))?,
+                    None => Decoder::software(size).context("software H.264 decoder startup failed")?,
+                };
+                self.decoder = Some((decoder, size));
             }
             let Some((decoder, _)) = self.decoder.as_mut() else {
                 bail!("a frame arrived without a decoder");
@@ -356,20 +384,30 @@ impl<'a> Pipeline<'a> {
         (self.on_event)(Event::KeyframeNeeded);
     }
 
+    fn present(
+        hardware: &mut Option<(Output, Gpu)>,
+        window: &PictureWindow,
+        picture: &Picture<Meta>,
+        size: (u32, u32),
+    ) -> Result<()> {
+        match (hardware, &picture.pixels) {
+            (Some((output, gpu)), Pixels::Texture { texture, slice, .. }) => {
+                output.present(gpu, texture, *slice, picture.meta.size, size, window.refresh_hz())
+            }
+            (None, Pixels::Memory { sample, layout }) => {
+                window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size)?)
+            }
+            _ => bail!("decoded picture does not match the presenter"),
+        }
+    }
+
     fn show(&mut self, picture: Picture<Meta>) -> Result<()> {
         let window = self.window.client_size().ok_or(WindowGone)?;
         let decoded = Instant::now();
         // A collapsed window is drawn into once it has a size again.
         let drawn = drawable(window);
         if drawn {
-            self.output.present(
-                &self.gpu,
-                &picture.texture,
-                picture.slice,
-                picture.meta.size,
-                window,
-                self.window.refresh_hz(),
-            )?;
+            Self::present(&mut self.hardware, self.window, &picture, window)?;
             let presented = Instant::now();
             let mut stats = lock(self.stats);
             stats.record_picture(picture.meta.size, window);
@@ -405,14 +443,7 @@ impl<'a> Pipeline<'a> {
             && shown.window != window
             && drawable(window)
         {
-            self.output.present(
-                &self.gpu,
-                &shown.picture.texture,
-                shown.picture.slice,
-                shown.picture.meta.size,
-                window,
-                self.window.refresh_hz(),
-            )?;
+            Self::present(&mut self.hardware, self.window, &shown.picture, window)?;
             shown.window = window;
             self.window.picture_size(shown.picture.meta.size);
         }

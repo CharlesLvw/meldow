@@ -507,7 +507,7 @@ async fn attach_native(app: &AppHandle, window: &WebviewWindow) -> Option<native
             }
             if !entry.native_starting {
                 if entry.closing
-                    || !native_viewer::allowed()
+                    || !native_viewer::allowed(entry.group.is_some())
                     || matches!(entry.session.state, WindowState::Closed | WindowState::Failed)
                 {
                     return None;

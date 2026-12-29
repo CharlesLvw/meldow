@@ -82,7 +82,7 @@ def main():
     native = once(native, 'Event::Failed(error) => {',
                   'Event::Failed(error) => { crate::trial::failure("decoder_runtime",&error);')
     native = once(native, 'Ok(presenter) => Arc::new(presenter),',
-                  'Ok(presenter) => {crate::trial::mark("presenter_ready"); Arc::new(presenter)},')
+                  'Ok(presenter) => {crate::trial::route(label, presenter.software()); crate::trial::mark("presenter_ready"); Arc::new(presenter)},')
     native = once(native, 'return Err(error.context("this machine cannot present natively"));',
                   'crate::trial::failure("presenter_start",&format!("{error:#}")); return Err(error.context("this machine cannot present natively"));')
     native = once(native, 'let (track, answer) = group.attach(slot, &shared, offer, on_frame).await?;',
@@ -92,7 +92,41 @@ def main():
     for expr, phase in [('Gpu::new()', 'gpu'), ('Decoder::<Meta>::new(&gpu.manager, None)', 'decoder'),
                         ('Output::new(&gpu, window.handle(), size)', 'output')]:
         pipeline = once(pipeline, expr + '?', expr + '.map_err(|e| e.context("qa-' + phase + '"))?')
+    pipeline = pipeline.replace("software::Bitmap::from_sample(sample, *layout, picture.meta.size)?",
+                                'software::Bitmap::from_sample(sample, *layout, picture.meta.size).context("qa-bitmap")?')
+    pipeline = pipeline.replace('window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size).context("qa-bitmap")?)',
+                                'window.publish(software::Bitmap::from_sample(sample, *layout, picture.meta.size).context("qa-bitmap")?).context("qa-publish")')
     presenter.write_text(pipeline, encoding="utf-8")
+    # Keep diagnostics confined to this disposable checkout. Only numeric
+    # totals leave the paint callback; the screen probe verifies each colour.
+    present_lib = presenter.parent.parent / "lib.rs"
+    with present_lib.open("a", encoding="utf-8") as lib_file:
+        for key in ("TRIAL_BLITS", "TRIAL_EMPTY_BLITS"):
+            lib_file.write(f"\n#[cfg(windows)] pub static {key}: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);\n")
+    decoder = presenter.parent / "decoder.rs"
+    decode = decoder.read_text(encoding="utf-8")
+    for expr, phase in [
+        ("attributes.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, u32::from(manager.is_some()))", "acceleration"),
+        ("attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)", "latency"),
+        ("transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)", "begin"),
+        ("transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)", "start"),
+        ("sample.GetSampleTime()", "timestamp"),
+        ("layout.sample()", "sample"),
+    ]:
+        decode = decode.replace(expr + "?", expr + '.context("qa-mf-' + phase + '")?')
+    decoder.write_text(decode, encoding="utf-8")
+    software = presenter.parent / "software.rs"
+    paint = software.read_text(encoding="utf-8")
+    paint = paint.replace('sample.ConvertToContiguousBuffer()?', 'sample.ConvertToContiguousBuffer().context("qa-nv12-buffer")?')
+    paint = paint.replace('buffer.Lock(&mut data, None, Some(&mut length))?', 'buffer.Lock(&mut data, None, Some(&mut length)).context("qa-nv12-lock")?')
+    paint = once(paint, '            StretchDIBits(', '            let rows_painted = StretchDIBits(')
+    end = '                SRCCOPY,\n            );'
+    paint = once(paint, end, end + """
+            crate::TRIAL_BLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if rows_painted == 0 || rows_painted == -1 {
+                crate::TRIAL_EMPTY_BLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }""")
+    software.write_text(paint, encoding="utf-8")
     for name, text in [
         ("shell.rs", shell),
         ("app.rs", app), ("viewer.rs", viewer), ("native_viewer.rs", native),
