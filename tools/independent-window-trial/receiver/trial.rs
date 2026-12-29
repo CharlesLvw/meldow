@@ -214,6 +214,9 @@ struct Retention {
     decoded_before_resume: Option<u64>,
     #[serde(skip)]
     hidden: bool,
+    #[serde(skip)]
+    siblings_before: [u64; 3],
+    sibling_presentations: [u64; 3],
     held_sent: Option<u64>,
     held_extra_frames: u64,
     hidden_count: u8,
@@ -234,6 +237,8 @@ impl Retention {
         } else if self.hold.is_some() {
             if self.held_sent.is_none() && self.previous_sent == Some(sent) && sent > 0 {
                 self.held_sent = Some(sent);
+                let rates = RATES.lock().unwrap();
+                self.siblings_before = std::array::from_fn(|i| rates[i + 1].presented);
                 fs::write(out.join("video.frozen"), b"stable")?;
             }
             self.previous_sent = Some(sent);
@@ -264,6 +269,13 @@ impl Retention {
                 ensure!(
                     self.paused_after_ms >= 60_000 && !surface.media_ready,
                     "premature pause"
+                );
+                let rates = RATES.lock().unwrap();
+                self.sibling_presentations =
+                    std::array::from_fn(|i| rates[i + 1].presented.saturating_sub(self.siblings_before[i]));
+                ensure!(
+                    self.sibling_presentations.iter().all(|v| *v > 0),
+                    "a sibling stopped during the hold"
                 );
                 fs::write(out.join("video.paused"), b"paused")?;
             } else {
