@@ -50,6 +50,7 @@ export interface Prefs {
     scrollInvertMac: boolean;
     scrollInvertWin: boolean;
     forwardWheelByLines: boolean;
+    windowDrag: import('../api/types').WindowDrag;
     pointerGain: number;
     keepAwake: boolean;
     touchpadInject: boolean;
@@ -88,6 +89,7 @@ export const DEFAULT_PREFS: Prefs = {
     scrollInvertMac: false,
     scrollInvertWin: false,
     forwardWheelByLines: true,
+    windowDrag: 'key_at_edge',
     pointerGain: 1,
     keepAwake: true,
     touchpadInject: true,

@@ -299,6 +299,18 @@ it.each(['macos','windows'])('defaults source wheel lines on and persists only i
   expect(reloaded.result.current.prefs.forwardWheelByLines).toBe(false);
 });
 
+it('asks for a key at the edge by default and saves another way to drag a window by itself', async()=>{
+  const {result,unmount}=renderHook(usePreferences);
+  expect(result.current.prefs.windowDrag).toBe('key_at_edge');
+  expect(result.current.canEdit('windowDrag')).toBe(true);
+  await act(async()=>result.current.set('windowDrag','push'));
+  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({window_drag:'push'});
+  unmount();
+  mocks.state={...mocks.state,input:{...(mocks.state.input as object),window_drag:'key_held'}};
+  const reloaded=renderHook(usePreferences);
+  expect(reloaded.result.current.prefs.windowDrag).toBe('key_held');
+});
+
 it('persists source encoding quality independently from the diagnostic chart', async()=>{
   const {result}=renderHook(usePreferences);
   expect(result.current.prefs.audioEncodingQuality).toBe('quality');

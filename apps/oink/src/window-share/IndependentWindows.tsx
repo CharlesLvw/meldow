@@ -5,11 +5,11 @@ import { ApiFailure, api } from '../api/client';
 import { agent } from '../api/store';
 import type { PermissionItem } from '../api/types';
 import type { Device } from '../devices/types';
-import { currentLanguage, problemText, tr } from '../i18n';
+import { problemText, tr } from '../i18n';
 import { deviceLabel } from '../workspace/labels';
 import { windowShare } from './api';
 import { shareErrorText } from './errors';
-import type { SharedWindow, WindowRect } from './types';
+import type { SharedWindow } from './types';
 import type { useDisplayWorkspace } from './useDisplayWorkspace';
 import './independent-windows.css';
 
@@ -48,21 +48,6 @@ export function IndependentAction({ control, devices }: { control: Control; devi
   return <Tooltip interactive={false} content={tr('在「{0}」上使用独立窗口', deviceLabel(devices, peers[0]))}>
     {button}
   </Tooltip>;
-}
-
-// Quartz coordinates have their origin at the main display's top-left.
-// Avoid guessing the edge in arrangements where neither axis crosses the origin.
-function position(rect: WindowRect) {
-  const { x, y, width, height } = rect;
-  if (y <= 0 && y + height > 0) {
-    if (x + width <= 0) return tr('虚拟屏在 Mac 主屏左侧。');
-    if (x > 0) return tr('虚拟屏在 Mac 主屏右侧。');
-  }
-  if (x <= 0 && x + width > 0) {
-    if (y + height <= 0) return tr('虚拟屏在 Mac 主屏上方。');
-    if (y > 0) return tr('虚拟屏在 Mac 主屏下方。');
-  }
-  return '';
 }
 
 const windowKey = (win: SharedWindow) => win.pid + ':' + win.id;
@@ -196,11 +181,11 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
       running.current = false;
     }
   };
-  // Only an explicit Send or Enable drag and drop creates a display.
-  // The backend atomically checks its identity and any concurrent drops before cleanup.
-  const start = (win?: SharedWindow) => void run(win ? windowKey(win) : 'drag', async () => {
+  // Only an explicit Send creates a display. The backend atomically checks its
+  // identity and any window dragged across meanwhile before cleanup.
+  const start = (win: SharedWindow) => void run(windowKey(win), async () => {
     if (host) {
-      if (win) await windowShare.independentSend(peer, win);
+      await windowShare.independentSend(peer, win);
       return;
     }
     const request = new AbortController();
@@ -220,7 +205,6 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
         await release();
         return;
       }
-      if (!win) return;
       try {
         await windowShare.independentSend(peer, win);
       } catch (reason) {
@@ -238,13 +222,10 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
       await agent.query('permissions', api.permissions);
     });
   };
-  const hint = !opening && connected && host
-    ? [position(host.geometry.rect), tr('拖住窗口标题栏，移到新增的虚拟屏上松开，或从下方选择窗口。')]
-      .filter(Boolean).join(currentLanguage() === 'en' ? ' ' : '')
-    : tr('选择要发送的窗口。对方可以用键鼠操作这些窗口。');
   return <Dialog {...({ contained: true } as Partial<DialogProps>)} open container={container}
     size={490} align="start" dismissible={!busy || opening} onOpenChange={open => { if (!open && (!running.current || opening)) close(); }}
-    title={tr('在「{0}」上使用独立窗口', deviceLabel(devices, peer))} description={hint}
+    title={tr('在「{0}」上使用独立窗口', deviceLabel(devices, peer))}
+    description={tr('选择要发送的窗口，或按“设置 › 键鼠”里的方式直接拖过去。对方可以用键鼠操作这些窗口。')}
     actions={<>
       {!opening && host && <Button disabled={!!busy} loading={busy === 'stop'} onClick={() => void run('stop', async () => {
         await windowShare.stop(host.id);
@@ -272,7 +253,6 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
       {!missing && <section>
         <div className="iw-list-heading">
           <h3>{tr('可发送的窗口')}</h3>
-          {!host && <Button size="sm" variant="ghost" disabled={!!busy} loading={busy === 'drag'} onClick={() => start()}>{tr('启用拖放')}</Button>}
           <Button size="sm" variant="ghost" disabled={listing || !!busy} onClick={() => setRevision(r => r + 1)}>{tr('刷新')}</Button>
         </div>
         {listError ? <p role="alert">{tr('无法更新窗口列表')} · {listError}</p>

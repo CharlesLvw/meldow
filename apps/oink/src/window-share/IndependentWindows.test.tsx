@@ -279,12 +279,12 @@ it('keeps browsing, focusing and closing the picker free of display creation', a
   expect(windowShare.independentStopEmpty).not.toHaveBeenCalled();
 });
 
-it.each(['cancel', 'unmount', 'drag'] as const)('retires a late empty display on %s and never sends after cancellation', async mode => {
+it.each(['cancel', 'unmount'] as const)('retires a late empty display on %s and never sends after cancellation', async mode => {
   let finish!: (value: WindowSession) => void;
   vi.mocked(windowShare.independentStart).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   const view = render(<Workspace/>);
   await click('Separate windows');
-  await click(mode === 'drag' ? 'Enable drag and drop' : 'Send Notes 1');
+  await click('Send Notes 1');
   expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(pc.id);
   expect(windowShare.independentSend).not.toHaveBeenCalled();
   if (mode === 'unmount') view.unmount();
@@ -310,26 +310,25 @@ it('starts only once when two windows are clicked before the display is ready', 
   expect(windowShare.independentStopEmpty).not.toHaveBeenCalled();
 });
 
-it('enables dragging explicitly and stops the empty host without sending a window', async () => {
+it('says where to find the other way and stops an empty host without sending a window', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([host]);
   render(<Workspace/>);
-  await click('Separate windows');
-  await click('Enable drag and drop');
-  expect(windowShare.independentStart).toHaveBeenCalledExactlyOnceWith(pc.id);
-  await screen.findByText(/to the right of the main Mac display/);
+  await click('Manage windows');
+  await screen.findByText(/drag it across as set in Settings › Input/);
   await click('Stop sharing windows');
   expect(windowShare.stop).toHaveBeenCalledExactlyOnceWith(host.id);
   expect(windowShare.independentSend).not.toHaveBeenCalled();
   expect(screen.queryByRole('dialog')).toBeNull();
 });
 
-it('does not restart a stopped or interrupted host even if the peer stays online', async () => {
+it('does not restart an interrupted host even if the peer stays online', async () => {
+  vi.mocked(windowShare.sessions).mockResolvedValue([host]);
   render(<Workspace/>);
-  await click('Separate windows');
-  await click('Enable drag and drop');
+  await click('Manage windows');
   await screen.findByRole('button', { name: 'Stop sharing windows' });
   act(() => publish({ ...host, state: 'closed' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  expect(windowShare.independentStart).toHaveBeenCalledTimes(1);
+  expect(windowShare.independentStart).not.toHaveBeenCalled();
   expect(windowShare.independentSend).not.toHaveBeenCalled();
 });
 

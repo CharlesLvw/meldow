@@ -20,7 +20,7 @@ beforeAll(() => {
   HTMLElement.prototype.scrollTo = () => {};
   HTMLElement.prototype.scrollIntoView = () => {};
 });
-afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('audio',null); });
+afterEach(() => { toast.dismiss(); cleanup(); vi.restoreAllMocks(); agent.adopt('boot', null); agent.adopt('overview', null); agent.adopt('receivedFiles',null); agent.adopt('audio',null); });
 const prefs = { prefs: DEFAULT_PREFS, set() {}, canEdit: () => true } as unknown as PrefsApi;
 const perms: Record<PermissionId, PermState> = { accessibility: 'granted', network: 'not_required', files: 'granted', audio: 'granted', screen: 'granted' };
 const view = (platform: 'mac' | 'win' = 'mac', settings = prefs) => <OinkProvider defaultMotion="reduced"><SettingsPage open platform={platform} api={settings} capsIme={false} query="" jump={null} onActive={() => {}} version="test" upgrade={{available:false,next:''}} perms={perms} onGrant={() => {}} onLog={() => {}} onAbout={() => {}} onBlocklist={() => {}}/><Toaster/></OinkProvider>;
@@ -338,6 +338,23 @@ it.each([
   const row=container.querySelector<HTMLElement>('[data-item="forwardWheelByLines"]')!;
   expect(within(row).getByRole('switch',{name:label})).toBeTruthy();
   expect(row.querySelector('.ok-row__desc')?.textContent).not.toContain('开启时');
+});
+
+it.each([
+  ['zh-Hans','把窗口拖到另一台电脑',['拖到屏幕边缘，再按 ⌘ 或 Ctrl','先按住右侧 ⌘ 或 Ctrl 再拖','不按键，顶住屏幕边缘半秒']],
+  ['en','Drag windows to another computer',['At the edge, press ⌘ or Ctrl','Hold right ⌘ or Ctrl, then drag','No key, push for half a second']],
+] as const)('offers three ways to drag a window to another computer in %s', async (language,label,ways) => {
+  setLanguage(language);
+  agent.adopt('boot',{platform:'macos',version:'1.0.0-test',build:null,backend:'agent'});
+  const set=vi.fn();
+  const {container}=render(view('mac',{...prefs,set}));
+  const row=container.querySelector<HTMLElement>('[data-item="windowDrag"]')!;
+  const select=within(row).getByRole('combobox',{name:label});
+  expect(select.textContent).toContain(ways[0]);
+  fireEvent.click(select);
+  for(const way of ways) expect(await within(document.body).findByRole('option',{name:way})).toBeTruthy();
+  fireEvent.click(within(document.body).getByRole('option',{name:ways[2]}));
+  expect(set).toHaveBeenCalledExactlyOnceWith('windowDrag','push');
 });
 
 

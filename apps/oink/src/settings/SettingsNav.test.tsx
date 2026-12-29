@@ -20,6 +20,7 @@ beforeAll(() => {
 beforeEach(() => { vi.mocked(sponsorList).mockResolvedValue(null); });
 afterEach(() => {
   cleanup();
+  agent.adopt('boot', null);
   agent.adopt('input', null);
   agent.adopt('cards', null);
   agent.adopt('permissions', []);
@@ -39,6 +40,7 @@ it.each(['zh-Hans', 'en'])('keeps all applicable categories and their original c
   setLanguage(language);
   agent.adopt('displayDriver', { state: 'not_installed', confirmed: false });
   agent.adopt('fileProvider', { state: 'available', needed: false, opening: false, detail: null });
+  agent.adopt('boot', { platform: 'macos', version: '1.0.0-test', build: null, backend: 'agent' });
   for (const platform of ['mac', 'win'] as const) {
     const { unmount } = render(<Rail platform={platform} jump={vi.fn()}/>);
     const buttons = within(screen.getByRole('navigation')).getAllByRole('button');
@@ -69,6 +71,18 @@ it('lists the file service permission and the uninstall only in a build that shi
   const about = (state: 'unsupported' | 'error') => entries(state, 'uninstall').find(section => section.id === 'about')!.matched;
   expect(about('unsupported')).toBe(false);
   expect(about('error')).toBe(true);
+});
+
+it.each([
+  ['mac', '1.0.0-test', true],
+  ['mac', '1.0.0', false],
+  ['win', '1.0.0-test', false],
+] as const)('lists dragging windows across only where they can be given away: %s, version %s', (platform, version, listed) => {
+  setLanguage('en');
+  const { entries } = settingsIndex(platform, '', {
+    ...agent.get(), boot: { platform: platform === 'mac' ? 'macos' : 'windows', version, build: null, backend: 'agent' },
+  }, true);
+  expect(entries.flatMap(section => section.groups.flatMap(group => group.items.map(item => item.id))).includes('windowDrag')).toBe(listed);
 });
 
 it('offers to hide the sponsor button only in a build that shows one', async () => {
