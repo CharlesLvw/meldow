@@ -25,6 +25,13 @@ pub(crate) enum Action {
         geometry: WindowGeometry,
         sdp: Option<String>,
     },
+    /// Reconfirm a specific live window after its control lane was replaced.
+    /// This message never opens, selects or authorizes a new window.
+    AppResume {
+        id: String,
+        ticket: String,
+        reply: bool,
+    },
     AppVisibility {
         id: String,
         visible: bool,
@@ -58,6 +65,7 @@ impl Action {
         match self {
             Self::RequestDisplay { id }
             | Self::AppOffer { id, .. }
+            | Self::AppResume { id, .. }
             | Self::AppVisibility { id, .. }
             | Self::Offer { id, .. }
             | Self::Answer { id, .. }
@@ -84,6 +92,7 @@ impl Action {
                         && geometry.rect == window.rect
                         && sdp.as_deref().is_none_or(valid_sdp)
                 }
+                Self::AppResume { id, ticket, .. } => independent_slot(id).is_some() && valid_session_id(ticket),
                 Self::AppVisibility { id, .. } => independent_slot(id).is_some(),
                 Self::Offer {
                     window, geometry, sdp, ..

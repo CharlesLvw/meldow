@@ -1,6 +1,7 @@
 //! One paired peer can receive multiple groups of independent application
 //! windows. The extended desktop retains its original owner and protocol.
 use super::*;
+mod recovery;
 #[cfg(target_os = "macos")]
 mod source;
 
@@ -14,6 +15,7 @@ pub(super) struct Catalog {
     views: Vec<WindowSession>,
     stopping: Vec<String>,
     focused: Option<WindowSurface>,
+    suspended: bool,
 }
 
 impl Catalog {
@@ -83,6 +85,12 @@ impl Handle {
         }
         self.request(|reply| Command::IndependentStart { peer, reply })
     }
+    pub fn independent_stop_empty(&self, id: String) -> ApiResult<bool> {
+        if !valid_session_id(&id) {
+            return Err(invalid("Invalid session"));
+        }
+        self.request(|reply| Command::IndependentStopEmpty { id, reply })
+    }
     pub fn independent_send(&self, peer: DeviceId, id: u32, pid: i32) -> ApiResult<()> {
         if id == 0 || id == u32::MAX || pid <= 0 {
             return Err(invalid("Invalid application window"));
@@ -112,6 +120,7 @@ impl Handle {
             return Err(state_error("Window is closing"));
         }
         if state.focus(&surface)
+            && !state.suspended
             && let Some(input) = self.input.upgrade()
         {
             input.send(InputCommand::WindowShareSurface {
@@ -134,6 +143,8 @@ struct App {
     session: Session,
     visibility: Option<(bool, bool)>,
     #[cfg(target_os = "macos")]
+    picker_offer: bool,
+    #[cfg(target_os = "macos")]
     original: Option<WindowRect>,
     #[cfg(target_os = "macos")]
     point: Option<(f64, f64)>,
@@ -150,6 +161,8 @@ impl App {
             session: Session::new(view, false),
             visibility: None,
             #[cfg(target_os = "macos")]
+            picker_offer: false,
+            #[cfg(target_os = "macos")]
             original: None,
             #[cfg(target_os = "macos")]
             point: None,
@@ -165,6 +178,8 @@ impl App {
 
 #[derive(Default)]
 pub(super) struct Desk {
+    bound: Option<Boot>,
+    recovery: Option<recovery::Recovery>,
     windows: Vec<App>,
     #[cfg(target_os = "macos")]
     source: Option<source::Source>,
@@ -193,6 +208,10 @@ impl Desk {
     }
     fn index(&self, id: &str) -> Option<usize> {
         self.windows.iter().position(|s| s.session.view.id == id)
+    }
+    pub(super) fn new_input(&self, input: &WindowInput) -> bool {
+        self.index(&input.session_id)
+            .is_some_and(|i| input.sequence > self.windows[i].session.last_input)
     }
     fn accept_offer(&self, peer: DeviceId, id: &str, first: bool, multiple: bool) -> bool {
         let Some(slot) = independent_slot(id) else {
@@ -231,6 +250,21 @@ impl Desk {
 }
 
 impl Owner {
+    pub(super) fn may_stop_empty(&self, id: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(source) = &self.apps.source {
+            // Drops take the catalog lock before the queue lock, too. Block
+            // any later drag before retiring this exact unused destination.
+            let mut catalog = lock(&self.handle.catalog);
+            if self.apps.windows.is_empty() && source.marker.id == id && catalog.accepts(id) && !source.pending_drop() {
+                catalog.stopping.push(id.to_owned());
+                return true;
+            }
+        }
+        let _ = id;
+        false
+    }
+
     fn publish_app(&self, view: &WindowSession) {
         lock(&self.handle.catalog).publish(view);
         self.node.emit(ApiEvent::WindowShare { session: view.clone() });
@@ -261,6 +295,16 @@ impl Owner {
                 .any(|a| independent_group(&a.session.view.id) == independent_group(&view.id));
             s.remove(view, app.original, last).await;
         }
+        // The first picker send can fail asynchronously, after its IPC
+        // request succeeded. Do not leave an empty desktop after rejection.
+        #[cfg(target_os = "macos")]
+        if app.picker_offer
+            && view.state == WindowState::Connecting
+            && let Some(source) = &self.apps.source
+            && self.may_stop_empty(&source.marker.id)
+        {
+            self.update_wake.notify_one();
+        }
         view.offer_sdp = None;
         view.state = if reason.is_some() {
             WindowState::Failed
@@ -269,6 +313,12 @@ impl Owner {
         };
         view.error = reason;
         self.publish_app(view);
+        if let Some(recovery) = self.apps.recovery.as_mut() {
+            recovery.pending.remove(id);
+        }
+        if !self.apps.active() {
+            self.end_recovery();
+        }
         self.retired.push_back(view.id.clone());
         if self.retired.len() > 64 {
             self.retired.pop_front();
@@ -293,6 +343,7 @@ impl Owner {
             lock(&self.handle.snapshot).publish(&marker, false);
             self.publish_app(&marker);
         }
+        self.end_recovery();
     }
 
     pub(super) async fn check_apps(&mut self) {
@@ -300,21 +351,8 @@ impl Owner {
             return;
         };
         let sending = self.apps.source_active();
-        let reason = if !self.streams.independent(peer, sending) {
-            Some(request::INTERRUPTED)
-        } else if (sending && request::source_paused(&self.node))
-            || (!sending && request::peer_paused(&self.node, peer))
-        {
-            Some(request::PAUSED)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            tracing::warn!(
-                paused = reason == request::PAUSED,
-                "independent link or sharing state changed"
-            );
-            self.close_apps(Some(reason.into()), true).await;
+        if (sending && request::source_paused(&self.node)) || (!sending && request::peer_paused(&self.node, peer)) {
+            self.close_apps(Some(request::PAUSED.into()), true).await;
             return;
         }
         let stopping = lock(&self.handle.catalog).stopping.clone();
@@ -328,6 +366,24 @@ impl Owner {
                     break;
                 }
             }
+        }
+        if !self.apps.active() {
+            return;
+        }
+        if self.apps.bound.is_some()
+            && self
+                .streams
+                .resume_peer(peer)
+                .is_some_and(|boot| Some(boot) != self.apps.bound)
+        {
+            self.close_apps(Some(request::INTERRUPTED.into()), false).await;
+            return;
+        }
+        if !self.streams.independent(peer, sending) {
+            self.interrupted_control().await;
+        }
+        if self.apps.recovery.is_some() {
+            self.poll_recovery(peer).await;
         }
         if let Some(app) = self.apps.windows.iter().find(|app| {
             app.session.view.state == WindowState::Connecting && app.session.opened.elapsed() > Duration::from_secs(25)
@@ -364,39 +420,55 @@ impl Owner {
         Ok(())
     }
 
-    pub(super) fn app_visibility(&mut self, id: String, visible: bool, focused: bool) {
+    pub(super) async fn app_visibility(&mut self, id: String, visible: bool, focused: bool) {
         let Some(index) = self.apps.index(&id) else {
             return;
         };
         let app = &mut self.apps.windows[index];
-        let v = &app.session.view;
-        if v.direction == WindowDirection::Viewer
-            && v.state == WindowState::Ready
-            && app.visibility != Some((visible, focused))
+        let view = &app.session.view;
+        if view.direction != WindowDirection::Viewer
+            || view.state != WindowState::Ready
+            || app.visibility == Some((visible, focused))
+        {
+            return;
+        }
+        // Store intent before posting. Recovery must replay the latest
+        // visibility (in particular a restore), not the last successful send.
+        app.visibility = Some((visible, focused));
+        if self.apps.recovery.is_none()
             && self
                 .streams
-                .send(v.peer, &Action::AppVisibility { id, visible, focused })
-                .is_ok()
+                .send(view.peer, &Action::AppVisibility { id, visible, focused })
+                .is_err()
         {
-            app.visibility = Some((visible, focused));
+            self.interrupted_control().await;
         }
     }
-    pub(super) fn app_size(&mut self, id: String, size: ViewerSize) {
+    pub(super) async fn app_size(&mut self, id: String, size: ViewerSize) {
         let Some(index) = self.apps.index(&id) else {
             return;
         };
-        let s = &mut self.apps.windows[index].session;
-        if s.view.direction == WindowDirection::Viewer
-            && s.viewer != Some(size)
-            && self.streams.send(s.view.peer, &Action::ViewerSize { id, size }).is_ok()
+        let session = &mut self.apps.windows[index].session;
+        if session.view.direction != WindowDirection::Viewer || session.viewer == Some(size) {
+            return;
+        }
+        session.viewer = Some(size);
+        if self.apps.recovery.is_none()
+            && self
+                .streams
+                .send(session.view.peer, &Action::ViewerSize { id, size })
+                .is_err()
         {
-            s.viewer = Some(size);
+            self.interrupted_control().await;
         }
     }
     // The input thread has already cleared its key/button ledgers and
     // stopped posting. Disarm each remote input target before reinstalling
     // only the currently focused, still authorized viewer on the new channel.
     pub(super) fn recover_app_input(&mut self) {
+        if self.apps.recovery.is_some() {
+            return;
+        }
         tracing::warn!(
             count = self.apps.windows.len(),
             "resetting independent input after queue pressure"
@@ -457,6 +529,9 @@ impl Owner {
     }
 
     pub(super) async fn app_output(&mut self, peer: DeviceId, input: WindowInput) {
+        if self.apps.recovery.is_some() {
+            return;
+        }
         let Some(index) = self.apps.index(&input.session_id) else {
             return;
         };
@@ -473,11 +548,13 @@ impl Owner {
     }
 
     async fn send_app_input(&mut self, peer: DeviceId, input: WindowInput) {
+        if self.apps.recovery.is_some() {
+            return;
+        }
         let action = Action::Input { input };
         if self.streams.send(peer, &action).is_err() {
             tracing::warn!(slot=?independent_slot(action.id()),"independent input post failed");
-            self.close_app(action.id(), Some(request::INTERRUPTED.into()), true)
-                .await;
+            self.interrupted_control().await;
         }
     }
 
@@ -506,6 +583,7 @@ impl Owner {
                 return;
             }
             if self.session.is_some()
+                || self.apps.recovery.is_some()
                 || !self.streams.independent(peer, false)
                 || !self
                     .apps
@@ -536,11 +614,25 @@ impl Owner {
                 display: false,
                 source_display_key: None,
             };
+            if self.apps.windows.is_empty() {
+                self.apps.bound = self.streams.resume_peer(peer);
+            }
             self.publish_app(&view);
             self.apps.windows.push(App::new(view));
             return;
         }
         let id = action.id().to_owned();
+        // Re-send a close lost during the outage. An absent sibling must
+        // not hold up confirmed windows until the whole deadline expires.
+        if matches!(action, Action::AppResume { reply: false, .. })
+            && self.apps.peer() == Some(peer)
+            && self.apps.bound.is_some()
+            && self.apps.bound == self.streams.resume_peer(peer)
+            && (self.retired.contains(&id) || lock(&self.handle.catalog).blocked(&id))
+        {
+            let _ = self.streams.send(peer, &Action::Close { id, reason: None });
+            return;
+        }
         let Some(index) = self.apps.index(&id) else {
             return;
         };
@@ -553,9 +645,30 @@ impl Owner {
             return;
         }
         match action {
+            Action::AppResume { ticket, reply, .. } => self.confirm_window(index, ticket, reply),
+            Action::Input { .. } if self.apps.recovery.is_some() => {}
+            Action::AppVisibility { visible, focused, .. } if self.apps.recovery.is_some() && sending => {
+                self.apps.windows[index].visibility = Some((visible, focused));
+            }
             Action::Close { reason, .. } => {
                 tracing::info!(slot=?independent_slot(&id),failed=reason.is_some(),"remote independent window close");
                 self.close_app(&id, reason, false).await;
+            }
+            Action::Geometry {
+                geometry,
+                source_display_key: None,
+                ..
+            } if !sending && v.geometry == geometry && geometry.rtp_timestamp.is_some() => {
+                // Recheck the current pointer after the source revalidated a
+                // temporarily missing window. Never replay a click or a key.
+                let state = lock(&self.handle.catalog);
+                if !state.suspended
+                    && let Some((owner, surface)) = state.live_focus()
+                    && owner == peer
+                    && surface.session_id == id
+                {
+                    self.input(InputCommand::WindowShareSurface { peer, surface });
+                }
             }
             Action::Geometry {
                 geometry,

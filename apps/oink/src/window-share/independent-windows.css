@@ -33,6 +33,8 @@
   margin: 0 0 4px; display: flex; align-items: center; justify-content: space-between;
   font-size: 13px; font-weight: 600; color: var(--ok-text);
 }
+.iw-list-heading { display: flex; gap: 4px; align-items: center; margin-bottom: 4px; }
+.iw-list-heading h3 { margin: 0 auto 0 0; }
 .iw-manager h3 span { font-variant-numeric: tabular-nums; color: var(--ok-accent-text); }
 .iw-row { display: flex; gap: 10px; align-items: center; box-sizing: border-box; min-height: var(--iw-row-height); padding: 6px 2px; }
 .iw-row + .iw-row { border-top: 1px solid var(--ok-line); }

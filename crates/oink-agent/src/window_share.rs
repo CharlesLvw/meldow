@@ -166,6 +166,10 @@ enum Command {
         peer: DeviceId,
         reply: Reply<WindowSession>,
     },
+    IndependentStopEmpty {
+        id: String,
+        reply: Reply<bool>,
+    },
     IndependentSend {
         peer: DeviceId,
         id: u32,
@@ -909,12 +913,19 @@ impl Owner {
                     self.close_apps(None, true).await;
                 }
             }
+            Command::IndependentStopEmpty { id, reply } => {
+                let stop = self.may_stop_empty(&id);
+                if stop {
+                    self.close_apps(None, true).await;
+                }
+                let _ = reply.send(Ok(stop));
+            }
             Command::IndependentSend { peer, id, pid, reply } => {
                 let result = self.send_app(peer, id, pid, None).await;
                 let _ = reply.send(result);
             }
-            Command::AppVisibility { id, visible, focused } => self.app_visibility(id, visible, focused),
-            Command::ViewerSize { id, size } if self.apps.active() => self.app_size(id, size),
+            Command::AppVisibility { id, visible, focused } => self.app_visibility(id, visible, focused).await,
+            Command::ViewerSize { id, size } if self.apps.active() => self.app_size(id, size).await,
             Command::Answer { id, sdp, reply } if self.apps.active() => {
                 let _ = reply.send(self.answer_app(id, sdp).await);
             }
@@ -1060,7 +1071,11 @@ impl Owner {
         }
     }
     async fn receive(&mut self, peer: DeviceId, action: Action) {
-        if matches!(action, Action::AppOffer { .. } | Action::AppVisibility { .. }) || self.apps.active() {
+        if matches!(
+            action,
+            Action::AppOffer { .. } | Action::AppVisibility { .. } | Action::AppResume { .. }
+        ) || self.apps.active()
+        {
             if matches!(action, Action::Offer { .. } | Action::RequestDisplay { .. }) {
                 let _ = self.streams.send(
                     peer,
@@ -1208,7 +1223,8 @@ impl Owner {
             Action::Offer { .. }
             | Action::RequestDisplay { .. }
             | Action::AppOffer { .. }
-            | Action::AppVisibility { .. } => {}
+            | Action::AppVisibility { .. }
+            | Action::AppResume { .. } => {}
         }
     }
     /// Starts resizing the extended display to the latest viewer size, if needed.
@@ -1648,7 +1664,7 @@ pub(crate) fn start(
             for peer in owner.streams.take_closed() {
                 if owner.apps.peer() == Some(peer) {
                     tracing::warn!("independent control stream closed");
-                    owner.close_apps(Some(request::INTERRUPTED.into()), false).await;
+                    owner.interrupted_control().await;
                 }
                 if owner.session.as_ref().is_some_and(|s| s.view.peer == peer) {
                     owner.close(Some(request::INTERRUPTED.into()), false).await;
@@ -1664,7 +1680,24 @@ pub(crate) fn start(
             // Independent sessions validate the selected window and its geometry
             // on admission. Only desktop input needs the display bounds guard.
             let input_ready = owner.apps.active() || !check_bounds || owner.sync_display_bounds().await;
-            for (peer, action) in actions {
+            let mut actions = actions.into_iter().peekable();
+            while let Some((peer, mut action)) = actions.next() {
+                // Drain an existing backlog before the next AX hit test. Never
+                // wait for a batch or replay a previously accepted wheel delta.
+                if owner.apps.source_active()
+                    && let Action::Input { input } = &mut action
+                    && owner.apps.new_input(input)
+                {
+                    for _ in 1..32 {
+                        let Some((next_peer, Action::Input { input: next })) = actions.peek() else {
+                            break;
+                        };
+                        if peer != *next_peer || !merge_app_motion(input, next) {
+                            break;
+                        }
+                        actions.next();
+                    }
+                }
                 if input_ready || !matches!(action, Action::Input { .. }) {
                     owner.receive(peer, action).await;
                 }
@@ -1710,24 +1743,73 @@ pub(crate) fn start(
     Ok((handle, task))
 }
 
-/// Absolute pointer samples can supersede each other inside a single
-/// drain. Buttons, scroll phases and changes of owner are ordering barriers.
+/// Only adjacent, compatible events from the same lease may be combined.
 fn coalesce_app_motion(inputs: &mut Vec<(DeviceId, WindowInput)>) {
-    inputs.dedup_by(|(peer, newer), (old_peer, older)| {
-        if peer == old_peer
-            && newer.session_id == older.session_id
-            && newer.origin == older.origin
-            && newer.geometry_revision == older.geometry_revision
-            && newer.sequence > older.sequence
-            && matches!(newer.event, WindowInputEvent::Pointer { .. })
-            && matches!(older.event, WindowInputEvent::Pointer { .. })
+    inputs.dedup_by(|(peer, newer), (old_peer, older)| peer == old_peer && merge_app_motion(older, newer));
+}
+
+fn merge_app_motion(older: &mut WindowInput, newer: &WindowInput) -> bool {
+    use WindowInputEvent::{Pointer, Scroll};
+    use oink_foundation::input::ScrollPhase;
+    if newer.session_id != older.session_id
+        || newer.origin != older.origin
+        || newer.geometry_revision != older.geometry_revision
+        || newer.sequence <= older.sequence
+        || !newer.valid()
+        || !older.valid()
+    {
+        return false;
+    }
+    let sum = |a: f64, b: f64| {
+        // Preserve axis changes, direction reversals and wire limits.
+        let value = a + b;
+        ((a == 0.) == (b == 0.) && a * b >= 0. && value.abs() <= 1_000_000.).then_some(value)
+    };
+    match (&mut older.event, &newer.event) {
+        (Pointer { .. }, Pointer { .. }) => older.event = newer.event.clone(),
+        (
+            Scroll {
+                source,
+                unit,
+                phase,
+                dx,
+                dy,
+                wheel_steps,
+            },
+            Scroll {
+                source: s,
+                unit: u,
+                phase: p,
+                dx: x,
+                dy: y,
+                wheel_steps: steps,
+            },
+        ) if source == s
+            && unit == u
+            && phase == p
+            && matches!(p, ScrollPhase::None | ScrollPhase::Changed | ScrollPhase::Momentum) =>
         {
-            std::mem::swap(newer, older);
-            true
-        } else {
-            false
+            let (Some(ax), Some(ay)) = (sum(*dx, *x), sum(*dy, *y)) else {
+                return false;
+            };
+            let merged = match (*wheel_steps, *steps) {
+                (None, None) => None,
+                (Some(a), Some(b)) => {
+                    let (Some(wx), Some(wy)) = (sum(a.x, b.x), sum(a.y, b.y)) else {
+                        return false;
+                    };
+                    Some(oink_foundation::Point::new(wx, wy))
+                }
+                _ => return false,
+            };
+            *dx = ax;
+            *dy = ay;
+            *wheel_steps = merged;
         }
-    });
+        _ => return false,
+    }
+    older.sequence = newer.sequence;
+    true
 }
 
 fn input_thread_output(node: &Node, tx: mpsc::Sender<(DeviceId, WindowInput)>) {
@@ -1958,6 +2040,56 @@ mod tests {
             batch.iter().map(|(_, input)| input.sequence).collect::<Vec<_>>(),
             [2, 3, 6, 7, 8, 9, 10]
         );
+    }
+
+    #[test]
+    fn app_wheel_deltas_add_but_phases_reversals_and_native_steps_stay_distinct() {
+        use ScrollPhase::{Began, Changed, Ended, Momentum};
+        use oink_foundation::{
+            Point,
+            input::{ScrollPhase, SourceKind},
+        };
+        let wheel = |n, dy, phase, steps: Option<f64>| {
+            drag_input(
+                n,
+                WindowInputEvent::Scroll {
+                    source: SourceKind::Mouse,
+                    dx: 0.,
+                    dy,
+                    unit: WindowScrollAmount::Lines,
+                    phase,
+                    wheel_steps: steps.map(|y| Point::new(0., y)),
+                },
+            )
+        };
+        let mut events = vec![
+            wheel(1, 1., Began, None),
+            wheel(2, 1., Changed, None),
+            wheel(3, 2., Changed, None),
+            wheel(4, -1., Changed, None),
+            wheel(5, 0., Ended, None),
+            wheel(6, 3., Momentum, None),
+            wheel(7, 0.75, ScrollPhase::None, Some(0.25)),
+            wheel(8, 1.5, ScrollPhase::None, Some(0.5)),
+            wheel(9, 3., ScrollPhase::None, None),
+            wheel(10, 1_000_000., ScrollPhase::None, None),
+        ]
+        .into_iter()
+        .map(|input| (DeviceId([2; 32]), input))
+        .collect();
+        coalesce_app_motion(&mut events);
+        assert_eq!(
+            events.iter().map(|e| e.1.sequence).collect::<Vec<_>>(),
+            [1, 3, 4, 5, 6, 8, 9, 10]
+        );
+        assert_eq!(events[1].1, wheel(3, 3., Changed, None));
+        assert_eq!(events[5].1, wheel(8, 2.25, ScrollPhase::None, Some(0.75)));
+        let mut burst = (1..=32)
+            .map(|n| (DeviceId([1; 32]), wheel(n, 0.5, Changed, None)))
+            .collect();
+        coalesce_app_motion(&mut burst);
+        assert_eq!(burst.len(), 1);
+        assert_eq!(burst[0].1, wheel(32, 16., Changed, None));
     }
 
     fn viewer_session() -> Session {

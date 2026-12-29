@@ -936,6 +936,13 @@ impl AgentApi for Node {
             message: "independent_unsupported".into(),
         })
     }
+    fn independent_stop_empty(&self, session_id: String) -> ApiResult<bool> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .independent_stop_empty(session_id)
+    }
     fn independent_send(&self, peer: DeviceKey, id: u32, pid: i32) -> ApiResult<()> {
         self.inner
             .window_share

@@ -35,6 +35,7 @@ pub const INDEPENDENT_MAC_VIEWER_CAPABILITY: &str = "meldow.independent-mac-view
 pub const WINDOW_SLOTS: usize = 4;
 /// A resource guard on both ends. Allocate another connection only on demand.
 pub const MAX_INDEPENDENT_WINDOWS: usize = 4 * WINDOW_SLOTS;
+pub const WINDOW_RESUME_CAPABILITY: &str = "meldow.window-resume/1";
 pub const WINDOW_GROUPS_CAPABILITY: &str = "meldow.window-groups/1";
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets

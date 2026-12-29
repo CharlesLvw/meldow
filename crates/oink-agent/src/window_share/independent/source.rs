@@ -92,12 +92,16 @@ impl MediaGroup {
 }
 
 impl Source {
+    pub(super) fn pending_drop(&self) -> bool {
+        self.drops.waiting()
+    }
+
     fn group_index(&self, id: &str) -> Option<usize> {
         let group = independent_group(id)?;
         self.groups.iter().position(|g| g.id == group)
     }
 
-    fn sender(&self, id: &str) -> Option<Arc<WindowSender>> {
+    pub(super) fn sender(&self, id: &str) -> Option<Arc<WindowSender>> {
         self.groups.get(self.group_index(id)?).map(|g| Arc::clone(&g.sender))
     }
 
@@ -230,6 +234,7 @@ impl Owner {
         marker.geometry.width = 3840;
         marker.geometry.height = 2160;
         marker.state = WindowState::Ready;
+        self.apps.bound = self.streams.resume_peer(peer);
         self.apps.source = Some(Source {
             marker: marker.clone(),
             screen,
@@ -259,7 +264,8 @@ impl Owner {
             .as_ref()
             .filter(|s| s.marker.peer == peer)
             .ok_or_else(|| state_error(UNAVAILABLE))?;
-        if !self.streams.independent(peer, true)
+        if self.apps.recovery.is_some()
+            || !self.streams.independent(peer, true)
             || request::source_paused(&self.node)
             || !lock(&self.handle.catalog).accepts(&source.marker.id)
         {
@@ -395,6 +401,7 @@ impl Owner {
         };
         let mut app = App::new(view.clone());
         app.original = Some(home);
+        app.picker_offer = self.apps.windows.is_empty() && original.is_none();
         self.apps.windows.push(app);
         let action = Action::AppOffer {
             id: session_id.clone(),
@@ -558,6 +565,9 @@ impl Owner {
         self.input(InputCommand::WindowShareInput(input));
     }
     pub(in crate::window_share) async fn poll_apps(&mut self) {
+        if self.apps.recovery.is_some() {
+            return;
+        }
         let Some(source) = self.apps.source.as_mut() else {
             return;
         };
@@ -567,6 +577,9 @@ impl Owner {
             return;
         }
         let mut close = vec![];
+        // A track reports a geometry anchor only once. Drain and retain the
+        // entire batch even if the control lane fails during the first send.
+        let mut interrupted = false;
         for group in &source.groups {
             let updates = std::mem::take(&mut *lock(&group.updates));
             for app in &mut self.apps.windows {
@@ -593,21 +606,21 @@ impl Owner {
                     && geometry_newer(v.geometry, g)
                 {
                     v.geometry = g;
-                    if self
-                        .streams
-                        .send(
-                            peer,
-                            &Action::Geometry {
-                                id: v.id.clone(),
-                                geometry: g,
-                                source_display_key: None,
-                            },
-                        )
-                        .is_err()
+                    if !interrupted
+                        && self
+                            .streams
+                            .send(
+                                peer,
+                                &Action::Geometry {
+                                    id: v.id.clone(),
+                                    geometry: g,
+                                    source_display_key: None,
+                                },
+                            )
+                            .is_err()
                     {
                         tracing::warn!(slot, "independent geometry could not be posted");
-                        close.push((v.id.clone(), request::INTERRUPTED));
-                        continue;
+                        interrupted = true;
                     }
                     lock(&self.handle.catalog).publish(v);
                     self.node.emit(ApiEvent::WindowShare { session: v.clone() });
@@ -615,7 +628,11 @@ impl Owner {
             }
         }
         for (id, reason) in close {
-            self.close_app(&id, Some(reason.into()), true).await;
+            self.close_app(&id, Some(reason.into()), !interrupted).await;
+        }
+        if interrupted {
+            self.interrupted_control().await;
+            return;
         }
         let source = self.apps.source.as_mut().unwrap();
         let now = Instant::now();
@@ -764,9 +781,32 @@ impl Owner {
         let window = observed.expect("on-screen observation has bounds");
         if app.missing_since.take().is_some() {
             tracing::info!(slot, "independent window observation restored");
-            if !matches!(app.visibility, Some((false, _))) {
+            if !matches!(app.visibility, Some((false, _)))
+                && !request::source_paused(&self.node)
+                && capture::is_extended_display(source.screen.display_id())
+                && request::recording::allowed()
+            {
                 let sender = Arc::clone(&group.sender);
                 let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, true)).await;
+                // A pointer sample sent while AX was unconfirmed was deliberately
+                // discarded. Ask for a fresh sample only for unchanged bounds.
+                if v.source_window.rect == window.rect
+                    && v.geometry.rtp_timestamp.is_some()
+                    && self
+                        .streams
+                        .send(
+                            v.peer,
+                            &Action::Geometry {
+                                id: v.id.clone(),
+                                geometry: v.geometry,
+                                source_display_key: None,
+                            },
+                        )
+                        .is_err()
+                {
+                    self.interrupted_control().await;
+                    return Ok(());
+                }
             }
         }
         if v.source_window.rect == window.rect && requested.is_none() {
@@ -803,7 +843,9 @@ impl Owner {
         self.input(InputCommand::WindowShareRelease {
             session_id: view.id.clone(),
         });
-        self.streams
+        self.publish_app(&view);
+        if self
+            .streams
             .send(
                 view.peer,
                 &Action::Geometry {
@@ -812,8 +854,10 @@ impl Owner {
                     source_display_key: None,
                 },
             )
-            .map_err(|_| Some(request::INTERRUPTED.into()))?;
-        self.publish_app(&view);
+            .is_err()
+        {
+            self.interrupted_control().await;
+        }
         Ok(())
     }
 }

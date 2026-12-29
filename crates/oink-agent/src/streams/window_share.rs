@@ -1,5 +1,5 @@
-//! W0 is a paired, capability-gated reliable control lane. Closing either direction
-//! retires its sessions; old input and old SDP are never replayed on a new stream.
+//! W0 is a paired, capability-gated reliable control lane. Old input and SDP
+//! are never replayed on a new stream. Independent windows may revalidate.
 use super::{
     StreamModule,
     machine::{Admit, InboundOrdinal},
@@ -274,6 +274,15 @@ impl WindowStreams {
             })
     }
 
+    pub fn resume_peer(&self, peer: DeviceId) -> Option<oink_foundation::session::Boot> {
+        self.current(&self.links.links(), peer)
+            .filter(|l| {
+                l.path == LinkPath::Direct
+                    && l.remote_address.is_some()
+                    && l.agreement.contains(display::WINDOW_RESUME_CAPABILITY)
+            })
+            .map(|l| l.peer_boot)
+    }
     pub fn multiple_window_groups(&self, peer: DeviceId) -> bool {
         self.agreed(peer, display::WINDOW_GROUPS_CAPABILITY)
     }
@@ -290,6 +299,7 @@ impl WindowStreams {
             // Deliver a disallowed incoming offer or request to its owner so
             // that it can send Close rather than leaving the peer waiting.
             Action::AppOffer { .. } => self.independent(peer, outbound),
+            Action::AppResume { .. } => self.resume_peer(peer).is_some(),
             Action::AppVisibility { .. } => self.independent(peer, !outbound),
             Action::Offer { .. } if outbound => self.can_give(peer),
             Action::RequestDisplay { .. } if outbound => self.display_source(peer),
@@ -338,7 +348,8 @@ impl WindowStreams {
             state.tx = Some(tx);
         }
         let result = state.tx.as_ref().ok_or(PostError::Closed)?.post(bytes);
-        if result.is_err() {
+        if let Err(reason) = result {
+            tracing::warn!(?reason, "window control send refused");
             if let Some(tx) = state.tx.take() {
                 self.links.close_stream(tx.id(), StreamCode::Cancelled);
             }
@@ -376,6 +387,7 @@ impl WindowStreams {
                 }
             }
             if let Some((id, code)) = fault {
+                tracing::warn!(?code, "window control receive stopped");
                 self.links.close_stream(id, code);
                 state.rx = None;
                 self.closed.push(peer);
@@ -394,6 +406,9 @@ impl WindowStreams {
 impl StreamModule for WindowStreams {
     const KINDS: &'static [StreamKind] = KINDS;
     fn link_ready(&mut self, link: LinkId, peer: DeviceId) {
+        if self.peers.get(&peer).is_some_and(|current| current.link == link) {
+            return;
+        }
         if self.peers.contains_key(&peer) {
             self.closed.push(peer);
         }
@@ -408,8 +423,9 @@ impl StreamModule for WindowStreams {
             },
         );
     }
-    fn link_lost(&mut self, link: LinkId, peer: DeviceId, _: LinkLost) {
+    fn link_lost(&mut self, link: LinkId, peer: DeviceId, reason: LinkLost) {
         if self.peers.get(&peer).is_some_and(|p| p.link == link) {
+            tracing::info!(?reason, "window control peer disconnected");
             self.peers.remove(&peer);
             self.closed.push(peer);
         }
@@ -443,7 +459,7 @@ impl StreamModule for WindowStreams {
     fn inbound_low(&mut self, mut operation: InboundLow) {
         operation.stream.cancel();
     }
-    fn stream_closed(&mut self, stream: StreamId, _: StreamClosed) {
+    fn stream_closed(&mut self, stream: StreamId, reason: StreamClosed) {
         let Some((peer, state)) = self.peers.iter_mut().find(|(_, p)| p.link == stream.link) else {
             return;
         };
@@ -459,6 +475,7 @@ impl StreamModule for WindowStreams {
             _ => false,
         };
         if matched {
+            tracing::warn!(?reason, direction=?stream.dir,"window control lane ended");
             self.closed.push(*peer);
         }
     }

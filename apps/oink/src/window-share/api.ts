@@ -16,6 +16,7 @@ export const windowShare = {
   start: (peer: string) => call<WindowSession>('window_share_start', { peer }),
   independentPeers: () => call<string[]>('independent_peers'),
   independentStart: (peer: string) => call<WindowSession>('independent_start', { peer }),
+  independentStopEmpty: (sessionId: string) => call<boolean>('independent_stop_empty', { session_id: sessionId }),
   independentWindows: () => call<SharedWindow[]>('independent_windows'),
   independentWindowIcons: (windows: readonly Pick<SharedWindow, 'id' | 'pid'>[]) =>
     transport.shell<SharedWindowIcon[]>('independent_window_icons', { windows: windows.map(({ id, pid }) => ({ id, pid })) }),

@@ -1914,6 +1914,9 @@ pub trait AgentApi: Send + Sync {
             message: "independent_unsupported".into(),
         })
     }
+    fn independent_stop_empty(&self, _session_id: String) -> ApiResult<bool> {
+        Ok(false)
+    }
     fn independent_send(&self, _peer: DeviceKey, _id: u32, _pid: i32) -> ApiResult<()> {
         Err(ApiError::Unsupported {
             message: "independent_unsupported".into(),
@@ -2288,6 +2291,9 @@ pub enum Request {
         peer: DeviceKey,
     },
     IndependentWindows,
+    IndependentStopEmpty {
+        session_id: String,
+    },
     IndependentSend {
         peer: DeviceKey,
         id: u32,
@@ -2618,6 +2624,7 @@ pub enum Reply {
     WindowSharePeers(Vec<DeviceKey>),
     WindowShareSession(oink_foundation::window_share::WindowSession),
     IndependentWindows(Vec<oink_foundation::window_share::WindowInfo>),
+    IndependentStopped(bool),
     WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
     LayoutProfile(serde_json::Value),
     ConnectionQuality(ConnectionQuality),
@@ -2699,6 +2706,7 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::WindowShareStart { peer } => api.window_share_start(peer).map(Reply::WindowShareSession),
         R::IndependentPeers => api.independent_peers().map(Reply::WindowSharePeers),
         R::IndependentStart { peer } => api.independent_start(peer).map(Reply::WindowShareSession),
+        R::IndependentStopEmpty { session_id } => api.independent_stop_empty(session_id).map(Reply::IndependentStopped),
         R::IndependentWindows => api.independent_windows().map(Reply::IndependentWindows),
         R::IndependentSend { peer, id, pid } => unit(api.independent_send(peer, id, pid)),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
@@ -2948,6 +2956,12 @@ mod tests {
             (
                 Request::IndependentStart { peer },
                 json!({"method":"independent_start","params":{"peer":peer}}),
+            ),
+            (
+                Request::IndependentStopEmpty {
+                    session_id: "a".repeat(32),
+                },
+                json!({"method":"independent_stop_empty","params":{"session_id":"a".repeat(32)}}),
             ),
             (Request::IndependentWindows, json!({"method":"independent_windows"})),
             (

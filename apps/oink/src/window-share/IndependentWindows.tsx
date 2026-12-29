@@ -92,17 +92,20 @@ function WindowLabel({ win, load }: { win: SharedWindow; load: ReturnType<typeof
 export function IndependentDialog({ control, peer, devices, permissions, container }: {
   control: Control; peer: string; devices: Device[]; permissions: readonly PermissionItem[]; container: HTMLElement | null;
 }) {
-  const { host, sent, select } = control;
+  const { sent, select } = control;
   const [loadIcon] = useState(createIconLoader);
-  const [openingError, setOpeningError] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
+  const [retiredId, setRetiredId] = useState<string>();
+  const host = control.host?.id === retiredId ? undefined : control.host;
+  const [listing, setListing] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [windows, setWindows] = useState<SharedWindow[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const running = useRef(false);
   const [revision, setRevision] = useState(0);
-  const preparing = useRef<{ cancelled: boolean } | null>(null);
+  const preparing = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => { preparing.current?.abort(); }, [peer]);
   const managedHost = useRef(!!host);
   const sharedList = useRef<HTMLDivElement>(null);
   const previousCount = useRef(sent.length);
@@ -112,7 +115,7 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
     previousCount.current = sent.length;
   }, [sent.length]);
   const close = () => {
-    if (!host && preparing.current) preparing.current.cancelled = true;
+    preparing.current?.abort();
     select(null);
   };
   const connected = host?.state === 'ready';
@@ -137,46 +140,23 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
     });
   }, [host?.id, peer]);
 
-  // Opening the picker prepares the drag destination without selecting any window.
-  // An explicit cancel while the display is being created must also retire a late reply.
+  // An interrupted established host closes its manager. If first-send
+  // preparation fails, leave the picker open so another row can be chosen.
   useEffect(() => {
-    if (host) {
-      managedHost.current = true;
-      preparing.current = null;
-      setOpeningError(null);
-      return;
-    }
-    // Closing a managed display never becomes a request for a replacement.
-    if (managedHost.current) {
-      select(null);
-      return;
-    }
-    if (missing) return;
-    const request = { cancelled: false };
-    preparing.current = request;
-    setOpeningError(null);
-    void Promise.resolve().then(async () => {
-      if (request.cancelled) return;
-      try {
-        const marker = await windowShare.independentStart(peer);
-        if (request.cancelled && preparing.current === request) {
-          await windowShare.stop(marker.id).catch(reason => toast.danger({
-            title: tr('独立窗口已中断'), description: describe(reason),
-          }));
-        }
-      } catch (reason) {
-        if (request.cancelled) return;
-        setOpeningError(describe(reason));
-        refreshPermissions(reason);
-      }
-    });
-    return () => { request.cancelled = true; };
-  }, [peer, missing, host?.id, attempt, select]);
+    if (preparing.current) return;
+    if (host) managedHost.current = true;
+    else if (managedHost.current) select(null);
+  }, [host?.id, busy, select]);
 
   // Enumerate only in this Mac's open manager. The receiver sees only sent windows.
   useEffect(() => {
-    if (missing) return;
+    if (missing) {
+      preparing.current?.abort();
+      setWindows(null);
+      return;
+    }
     let active = true;
+    setListing(true);
     setListError(null);
     void Promise.resolve().then(async () => {
       if (!active) return;
@@ -187,16 +167,16 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
         if (!active) return;
         setListError(describe(reason));
         refreshPermissions(reason);
+      } finally {
+        if (active) setListing(false);
       }
     });
     return () => { active = false; };
   }, [missing, revision]);
 
   useEffect(() => {
-    const refresh = () => {
-      setRevision(r => r + 1);
-      if (missing) void agent.query('permissions', api.permissions).catch(() => {});
-    };
+    if (!missing) return;
+    const refresh = () => { void agent.query('permissions', api.permissions).catch(() => {}); };
     window.addEventListener('focus', refresh);
     return () => window.removeEventListener('focus', refresh);
   }, [missing]);
@@ -216,34 +196,68 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
       running.current = false;
     }
   };
+  // Only an explicit Send or Enable drag and drop creates a display.
+  // The backend atomically checks its identity and any concurrent drops before cleanup.
+  const start = (win?: SharedWindow) => void run(win ? windowKey(win) : 'drag', async () => {
+    if (host) {
+      if (win) await windowShare.independentSend(peer, win);
+      return;
+    }
+    const request = new AbortController();
+    preparing.current = request;
+    setOpening(true);
+    try {
+      const marker = await windowShare.independentStart(peer);
+      setOpening(false);
+      const release = async () => {
+        try {
+          if (await windowShare.independentStopEmpty(marker.id)) setRetiredId(marker.id);
+        } catch (reason) {
+          toast.danger({ title: tr('无法停止独立窗口'), description: describe(reason) });
+        }
+      };
+      if (request.signal.aborted) {
+        await release();
+        return;
+      }
+      if (!win) return;
+      try {
+        await windowShare.independentSend(peer, win);
+      } catch (reason) {
+        await release();
+        throw reason;
+      }
+    } finally {
+      setOpening(false);
+      preparing.current = null;
+    }
+  });
   const grant = () => {
     if (missing) void run('grant', async () => {
       await api.requestPermission(missing);
       await agent.query('permissions', api.permissions);
     });
   };
-  const hint = connected && host
+  const hint = !opening && connected && host
     ? [position(host.geometry.rect), tr('拖住窗口标题栏，移到新增的虚拟屏上松开，或从下方选择窗口。')]
       .filter(Boolean).join(currentLanguage() === 'en' ? ' ' : '')
     : tr('选择要发送的窗口。对方可以用键鼠操作这些窗口。');
   return <Dialog {...({ contained: true } as Partial<DialogProps>)} open container={container}
-    size={490} align="start" dismissible={!busy} onOpenChange={open => { if (!open && !running.current) close(); }}
+    size={490} align="start" dismissible={!busy || opening} onOpenChange={open => { if (!open && (!running.current || opening)) close(); }}
     title={tr('在「{0}」上使用独立窗口', deviceLabel(devices, peer))} description={hint}
     actions={<>
-      {host && <Button disabled={!!busy} loading={busy === 'stop'} onClick={() => void run('stop', async () => {
+      {!opening && host && <Button disabled={!!busy} loading={busy === 'stop'} onClick={() => void run('stop', async () => {
         await windowShare.stop(host.id);
         close();
       })}>{sent.length ? tr('停止并全部送回') : tr('停止独立窗口')}</Button>}
-      {!host && <Button disabled={!!busy} onClick={close}>{tr('取消')}</Button>}
+      {(!host || opening) && <Button disabled={!!busy && !opening} onClick={close}>{tr('取消')}</Button>}
       {missing ? <Button variant="accent" disabled={!!busy} loading={busy === 'grant'} onClick={grant}>{tr('前往授权')}</Button>
-        : host ? <Button variant="accent" disabled={!!busy} onClick={close}>{tr('完成')}</Button>
-        : openingError && <Button variant="accent" onClick={() => setAttempt(n => n + 1)}>{tr('重试')}</Button>}
+        : !opening && host && <Button variant="accent" disabled={!!busy} onClick={close}>{tr('完成')}</Button>}
     </>}>
     <div className="iw-manager">
       {missing && <p role="status">{missing === 'accessibility'
         ? tr('独立窗口需要键鼠控制权限。') : tr('独立窗口需要屏幕录制权限。')}</p>}
-      {!connected && !missing && (openingError ? <p role="alert">{openingError}</p>
-        : <p role="status">{tr('正在连接')}</p>)}
+      {!missing && (opening || (host && !connected)) && <p role="status">{tr('正在连接')}</p>}
       {error && <p role="alert">{error}</p>}
       {sent.length > 0 && <section>
         <h3>{tr('正在共享的窗口')}<span aria-live="polite">{sent.length}</span></h3>
@@ -256,15 +270,19 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
         </div>)}</div>
       </section>}
       {!missing && <section>
-        <h3>{tr('可发送的窗口')}<Button size="sm" variant="ghost" onClick={() => setRevision(r => r + 1)}>{tr('刷新')}</Button></h3>
+        <div className="iw-list-heading">
+          <h3>{tr('可发送的窗口')}</h3>
+          {!host && <Button size="sm" variant="ghost" disabled={!!busy} loading={busy === 'drag'} onClick={() => start()}>{tr('启用拖放')}</Button>}
+          <Button size="sm" variant="ghost" disabled={listing || !!busy} onClick={() => setRevision(r => r + 1)}>{tr('刷新')}</Button>
+        </div>
         {listError ? <p role="alert">{tr('无法更新窗口列表')} · {listError}</p>
           : !available ? <p role="status">{tr('正在查找窗口…')}</p>
           : available.length === 0 ? <p>{tr('在 Mac 上打开要发送的窗口，然后刷新列表。')}</p>
           : <div className="iw-list">{available.map(w => <div className="iw-row" key={windowKey(w)}>
             <WindowLabel win={w} load={loadIcon}/>
-            <Button size="sm" disabled={!connected || !!busy || waiting} loading={busy === windowKey(w)}
+            <Button size="sm" disabled={(!!host && !connected) || !!busy || waiting} loading={busy === windowKey(w)}
               aria-label={tr('发送「{0}」', name(w))}
-              onClick={() => void run(windowKey(w), () => windowShare.independentSend(peer, w))}>{tr('发送')}</Button>
+              onClick={() => start(w)}>{tr('发送')}</Button>
           </div>)}</div>}
       </section>}
     </div>

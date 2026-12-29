@@ -470,6 +470,9 @@ impl AgentApi for RemoteApi {
     fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
         self.call(Request::IndependentWindows)
     }
+    fn independent_stop_empty(&self, session_id: String) -> ApiResult<bool> {
+        self.call(Request::IndependentStopEmpty { session_id })
+    }
     fn independent_send(&self, peer: DeviceKey, id: u32, pid: i32) -> ApiResult<()> {
         self.call(Request::IndependentSend { peer, id, pid })
     }

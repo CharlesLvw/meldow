@@ -19,6 +19,8 @@ export const en = {
   "恢复窗口": "Resume window",
   "在「{0}」上使用独立窗口": "Use separate windows on {0}",
   "管理独立窗口": "Manage windows",
+  "启用拖放": "Enable drag and drop",
+  "无法停止独立窗口": "Could not stop sharing windows",
   "停止并全部送回": "Stop and return all",
   "停止独立窗口": "Stop sharing windows",
   "未能发送窗口": "Could not send window",

@@ -140,6 +140,7 @@ pub const CAPABILITIES: &[&str] = &[
     "meldow.independent-windows/1",
     "meldow.independent-mac-viewer/1",
     "meldow.window-groups/1",
+    "meldow.window-resume/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {
