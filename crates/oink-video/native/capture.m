@@ -59,9 +59,17 @@ static BOOL shareable_owner(pid_t pid, NSString *bundleID) {
         && ![bundleID isEqualToString:@"app.meldow.test"]
         && ![bundleID hasPrefix:@"app.meldow.test."];
 }
+// A window as a person opens it. A question or a file dialog that stops its whole application stands
+// on a layer of its own, above the others.
+static BOOL window_layer(NSInteger layer) {
+    return layer == kCGNormalWindowLevel || layer == kCGModalPanelWindowLevel;
+}
+static BOOL on_window_layer(NSDictionary *record) {
+    return window_layer([record[(id)kCGWindowLayer] integerValue]);
+}
 static BOOL shareable(SCWindow *window) {
     SCRunningApplication *app = window.owningApplication;
-    return window.windowID != 0 && window.windowLayer == 0 && valid_rect(window.frame)
+    return window.windowID != 0 && window_layer(window.windowLayer) && valid_rect(window.frame)
         && shareable_owner(app.processID, app.bundleIdentifier);
 }
 
@@ -420,7 +428,7 @@ typedef NS_ENUM(NSInteger, OinkWindowFrameSource) {
 
 static BOOL shareable_record(NSDictionary *record) {
     pid_t pid = [record[(id)kCGWindowOwnerPID] intValue];
-    if (pid <= 0 || [record[(id)kCGWindowLayer] intValue] != 0) return NO;
+    if (pid <= 0 || !on_window_layer(record)) return NO;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     return app && shareable_owner(pid, app.bundleIdentifier);
 }
@@ -577,7 +585,7 @@ static NSDictionary *record_at(CGPoint point, pid_t own) {
     for (NSDictionary *record in visible_windows()) {
         CGRect frame;
         if (!record_rect(record, &frame) || !CGRectContainsPoint(frame, point) || transparent(record)) continue;
-        if ([record[(id)kCGWindowLayer] intValue] == 0 || [record[(id)kCGWindowOwnerPID] intValue] == own) return record;
+        if (on_window_layer(record) || [record[(id)kCGWindowOwnerPID] intValue] == own) return record;
         pid_t owner = 0;
         CGWindowID wid = hit_window(point, &owner);
         if (!wid || owner <= 0) return nil;
@@ -602,7 +610,7 @@ bool oink_window_takes(uint32_t windowID, int32_t expectedPID, double x, double 
         if (!isfinite(x) || !isfinite(y)) return false;
         NSDictionary *record = record_at(CGPointMake(x, y), expectedPID);
         CGWindowID wid = [record[(id)kCGWindowNumber] unsignedIntValue];
-        if (!record || wid == windowID || [record[(id)kCGWindowLayer] intValue] != 0) return record != nil;
+        if (!record || wid == windowID || !on_window_layer(record)) return record != nil;
         return [record[(id)kCGWindowOwnerPID] intValue] == expectedPID && !oink_window_stands_alone(wid, expectedPID);
     }
 }
@@ -1687,7 +1695,7 @@ static BOOL opened_over(NSDictionary *record, BOOL own, CGRect place) {
     if (transparent(record) || !record_rect(record, &frame) || !CGRectIntersectsRect(frame, place)) return NO;
     // An overlay of another program covers a whole display and shows nothing.
     if (!own) return !CGRectContainsRect(frame, place);
-    return [record[(id)kCGWindowLayer] intValue] != 0 || !CGRectContainsRect(place, frame);
+    return !on_window_layer(record) || !CGRectContainsRect(place, frame);
 }
 
 // The processes that have something open over the window, and where it stands. Nil when it is on no
@@ -1708,7 +1716,7 @@ static NSSet<NSNumber *> *owners_over(SCWindow *window, NSArray<SCWindow *> *oth
             }
             return owners;
         }
-        BOOL inFront = !own && [record[(id)kCGWindowLayer] intValue] == 0;
+        BOOL inFront = !own && on_window_layer(record);
         for (SCWindow *other in others) inFront |= number == other.windowID;
         if (inFront) [over removeAllObjects]; else [over addObject:record];
     }
@@ -2007,23 +2015,34 @@ static NSHashTable<OinkDisplayCapture *> *window_captures(void) {
     }
     return nil;
 }
-// Configuration queue only. The stream goes on with this filter and part.
+// Configuration queue only. The stream goes on with this filter and part. ScreenCaptureKit refuses a
+// part that lies outside of what the filter of the moment shows. So the window alone comes last, and
+// its display first.
 - (BOOL)showFilter:(SCContentFilter *)filter part:(CGRect)part {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block BOOL changed = NO;
+    void (^last)(NSError *) = ^(NSError *problem) {
+        changed = !problem;
+        dispatch_semaphore_signal(done);
+    };
     self.configuration.sourceRect = part;
-    [self.stream updateConfiguration:self.configuration completionHandler:^(NSError *problem) {
-        if (problem) { dispatch_semaphore_signal(done); return; }
-        [self.stream updateContentFilter:filter completionHandler:^(NSError *failure) {
-            changed = !failure;
-            dispatch_semaphore_signal(done);
+    if (filter == self.alone) {
+        [self.stream updateConfiguration:self.configuration completionHandler:^(NSError *problem) {
+            if (problem) last(problem);
+            else [self.stream updateContentFilter:filter completionHandler:last];
         }];
-    }];
+    } else {
+        [self.stream updateContentFilter:filter completionHandler:^(NSError *problem) {
+            if (problem) last(problem);
+            else [self.stream updateConfiguration:self.configuration completionHandler:last];
+        }];
+    }
     return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 && changed;
 }
 // Configuration queue only. Shows the window where it stands on its display, with everything of
-// the processes that have something open over it, or alone again without `owners`. As ScreenCaptureKit
-// changes the filter and the part one after the other, nothing leaves before both are in place.
+// the processes that have something open over it, or alone again without `owners`. Nothing leaves
+// before both the filter and the part are in place. A window whose display cannot be shown stays
+// alone in its picture until something else is open.
 - (void)showOver:(NSSet<NSNumber *> *)owners at:(CGRect)place without:(NSArray<SCWindow *> *)others {
     SCContentFilter *filter = self.alone;
     CGRect part = self.whole;
@@ -2042,13 +2061,9 @@ static NSHashTable<OinkDisplayCapture *> *window_captures(void) {
         part = CGRectOffset(place, -corner.x, -corner.y);
     }
     atomic_store(&switching, true);
-    BOOL changed = [self showFilter:filter part:part];
-    if (changed) {
+    if ([self showFilter:filter part:part] || (owners && [self showFilter:self.alone part:self.whole])) {
         self.owners = owners;
         self.place = place;
-    } else if (owners) {
-        [self showFilter:self.alone part:self.whole];
-        self.owners = nil;
     }
     // The last picture from before can still be on its way.
     [NSThread sleepForTimeInterval:0.02];
