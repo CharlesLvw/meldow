@@ -72,6 +72,20 @@ pub(super) fn contains(outer: WindowRect, inner: WindowRect) -> bool {
         && outer.y + outer.height >= inner.y + inner.height
 }
 
+/// Where a dialog is seen in the picture of its window. One that does not stand there as a whole comes
+/// into the middle. Of a larger one the lower right part is seen, which has the buttons.
+pub(super) fn inside(dialog: WindowRect, window: WindowRect) -> WindowRect {
+    let middle = |from: f64, spare: f64| from + (spare / 2.).floor().min(spare);
+    if contains(window, dialog) {
+        return dialog;
+    }
+    WindowRect {
+        x: middle(window.x, window.width - dialog.width),
+        y: middle(window.y, window.height - dialog.height),
+        ..dialog
+    }
+}
+
 /// A window that stands in front of the shared one and touches its frame.
 pub(super) struct InFront<W> {
     pub(super) window: W,
@@ -188,6 +202,32 @@ mod tests {
         assert!(!touch(window, rect(-700., 300., 0., 0.)));
         assert!(contains(WORK, window) && contains(window, window));
         assert!(!contains(window, WORK) && !contains(WORK, rect(-801., 232., 802., 600.)));
+    }
+
+    #[test]
+    fn a_dialog_comes_into_the_middle_of_its_window_and_a_larger_one_shows_its_buttons() {
+        let window = corner((460., 340.), WORK);
+        // As Windows centres a message on the monitor.
+        assert_eq!(
+            inside(rect(-1136., 238., 352., 156.), window),
+            rect(-406., 584., 352., 156.)
+        );
+        // Seen in part.
+        assert_eq!(
+            inside(rect(-500., 600., 352., 157.), window),
+            rect(-406., 583., 352., 157.)
+        );
+        // A person may move it within the window.
+        let moved = rect(-460., 676., 352., 156.);
+        assert_eq!(inside(moved, window), moved);
+        // Larger, and then only wider.
+        let files = inside(rect(-1200., 100., 960., 600.), window);
+        assert_eq!(files, rect(-960., 232., 960., 600.));
+        assert_eq!(inside(files, window), files);
+        assert_eq!(
+            inside(rect(-1200., 100., 600., 200.), window),
+            rect(-600., 562., 600., 200.)
+        );
     }
 
     #[test]

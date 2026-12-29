@@ -726,6 +726,35 @@ fn park_on(hwnd: HWND, now: WindowRect, monitor: &Monitor) -> bool {
     cross(hwnd, placement::corner(size, monitor.work), monitor) && park(hwnd, size, monitor.work)
 }
 
+/// The dialog of a window that has to be seen together with it. A palette on another monitor can
+/// stay there, but not what the window waits for.
+fn dialog_of(hwnd: HWND) -> Option<HWND> {
+    // SAFETY: read-only queries.
+    let (dialog, together) = unsafe {
+        let dialog = GetLastActivePopup(hwnd);
+        let monitor = |hwnd| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        (dialog, monitor(dialog) == monitor(hwnd))
+    };
+    (dialog != hwnd && (together || !enabled(hwnd))).then_some(dialog)
+}
+
+fn bring_dialog(dialog: HWND, hwnd: HWND) -> Option<bool> {
+    let now = seen(dialog)?;
+    let inside = placement::inside(now, frame(hwnd)?);
+    Some(now != inside && post_frame(dialog, inside))
+}
+
+/// Brings the dialog of a window into its frame, as nothing else is in the picture. Windows puts a
+/// message into the middle of the monitor.
+pub fn gather_dialog(window: &WindowInfo) {
+    let gathered = || {
+        let _dpi = Dpi::enter().ok()?;
+        let hwnd = owned(window)?;
+        bring_dialog(dialog_of(hwnd)?, hwnd)
+    };
+    let _ = gathered();
+}
+
 /// Puts a window back into the lower right corner of its monitor, as far away from it as its
 /// `place` in the row of windows there asks. Says whether it had to move. One that fills the
 /// monitor stays.
@@ -787,12 +816,19 @@ pub fn restore_window(window: &WindowInfo, frame: WindowRect) -> bool {
         let _dpi = Dpi::enter().ok()?;
         let hwnd = owned(window)?;
         let home = Monitor::under(frame)?;
+        let dialog = dialog_of(hwnd);
         let now = normal_frame(hwnd)?;
-        if !placement::was_maximized(frame, home.work) {
-            return Some(cross(hwnd, frame, &home) && set_frame(hwnd, frame).is_some());
+        let restored = if placement::was_maximized(frame, home.work) {
+            // SAFETY: a request posted to the window's own thread.
+            park_on(hwnd, now, &home) && unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) }.as_bool()
+        } else {
+            cross(hwnd, frame, &home) && set_frame(hwnd, frame).is_some()
+        };
+        // It would stay on the screen that nobody sees.
+        if let Some(dialog) = dialog {
+            bring_dialog(dialog, hwnd);
         }
-        // SAFETY: a request posted to the window's own thread.
-        Some(park_on(hwnd, now, &home) && unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) }.as_bool())
+        Some(restored)
     };
     restored().unwrap_or(false)
 }
@@ -802,9 +838,12 @@ mod tests {
     use super::super::test_window::{TITLE, TestWindow, desktop, note, show};
     use super::*;
     use oink_vdisplay::window::application;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, SW_HIDE, SW_SHOWMINNOACTIVE, WINDOW_EX_STYLE, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::SetActiveWindow,
+        WindowsAndMessaging::{
+            DestroyWindow, SW_HIDE, SW_SHOWMINNOACTIVE, WINDOW_EX_STYLE, WS_DISABLED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        },
     };
 
     /// The monitor under the test's window stands in for the extended display.
@@ -919,6 +958,56 @@ mod tests {
         let me = Some((window, std::process::id()));
         assert_eq!((on_menu, on_dialog), (me, me), "menu {menu:?}, dialog {dialog:?}");
         assert_eq!(listed, None);
+        note(&format!("RAN: {NAME}"));
+    }
+
+    #[test]
+    fn a_dialog_in_the_middle_of_the_monitor_comes_into_its_window_and_goes_home_with_it() {
+        const NAME: &str = "a dialog outside of its window";
+        if !desktop(NAME) {
+            return;
+        }
+        let _dpi = Dpi::enter().unwrap();
+        let normal = WINDOW_EX_STYLE(0);
+        let hwnd = show(normal, WS_OVERLAPPEDWINDOW | WS_DISABLED, (80, 60, 420, 320), None);
+        let dialog = show(normal, WS_OVERLAPPEDWINDOW, (620, 480, 200, 120), Some(hwnd));
+        let window = describe(hwnd, std::process::id(), String::new()).expect("a live window");
+        let gathered = || {
+            gather_dialog(&window);
+            frame(dialog).expect("a live dialog")
+        };
+        let outside = frame(dialog).expect("a live dialog");
+        // Only an active one counts, as that is where a person has to answer.
+        let palette = gathered();
+        // SAFETY: a window of this thread.
+        let _ = unsafe { SetActiveWindow(dialog) };
+        let within = gathered();
+        let larger = WindowRect {
+            width: 600.,
+            height: 200.,
+            ..outside
+        };
+        assert!(post_frame(dialog, larger));
+        let cut = gathered();
+        let home = WindowRect {
+            x: 300.,
+            y: 200.,
+            ..window.rect
+        };
+        let restored = restore_window(&window, home);
+        let along = frame(dialog).expect("a live dialog");
+        // SAFETY: the window of this thread. The dialog goes with its owner.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert_eq!(palette, outside);
+        assert!(
+            placement::contains(window.rect, within),
+            "{within:?} in {:?}",
+            window.rect
+        );
+        assert_eq!((within.width, within.height), (outside.width, outside.height));
+        assert_eq!(cut, placement::inside(larger, window.rect));
+        assert!(restored);
+        assert_eq!(along, placement::inside(cut, home));
         note(&format!("RAN: {NAME}"));
     }
 

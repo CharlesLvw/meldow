@@ -1196,6 +1196,11 @@ impl Owner {
                     observed = capture::observed_window(&old);
                 }
             }
+            if place.is_some()
+                && let Some(current) = observed.as_ref().filter(|w| on_screen(w.rect, display))
+            {
+                capture::gather_dialog(current);
+            }
             let absence = observed.is_none().then(|| capture::absence(&old));
             if back && absence == Some(Absence::Minimized) {
                 capture::unminimize_window(&old);

@@ -732,6 +732,9 @@ mod platform {
         window.valid() && unsafe { oink_window_park(window.id, window.pid, place) }
     }
 
+    /// A dialog of a window is a sheet in its frame. Any other is a window like the rest.
+    pub fn gather_dialog(_: &WindowInfo) {}
+
     /// Request a size in global points. Read the actual frame back with `window_info`.
     pub fn resize_window(window: &WindowInfo, width: f64, height: f64) -> bool {
         // SAFETY: The native code validates the identity and size before changing the window.
@@ -1118,7 +1121,7 @@ pub(crate) fn start_sender_display(
 }
 #[cfg(target_os = "macos")]
 pub use platform::{
-    CaptureSession, VirtualDisplay, absence, activate_window, application_icon_png, ensure_window_focus,
+    CaptureSession, VirtualDisplay, absence, activate_window, application_icon_png, ensure_window_focus, gather_dialog,
     is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
     restore_window, screenshot, shown_window, start_display, start_window, unminimize_window, window_at_point,
     window_focused, window_geometry, window_info, window_on, window_scale, window_takes, windows,
@@ -1129,7 +1132,7 @@ pub use platform::{
 mod platform;
 #[cfg(windows)]
 pub use platform::{
-    CaptureSession, VirtualDisplay, absence, application_icon_png, display_key, ensure_window_focus,
+    CaptureSession, VirtualDisplay, absence, application_icon_png, display_key, ensure_window_focus, gather_dialog,
     is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
     restore_window, shown_window, start_display, start_window, unminimize_window, window_at_point, window_geometry,
     window_info, window_on, window_scale, window_takes, windows,
