@@ -855,6 +855,14 @@ fn drag_refusal(language: crate::config::UiLanguage, error: &str) -> (&'static s
             "请先停止正在使用的扩展屏或独立窗口。",
             "Stop the extended display or separate windows in use first.",
         ],
+        "independent_gives_screen" => [
+            "这台电脑的桌面已经扩展过去了，把窗口直接拖到扩展屏上就行。",
+            "This computer's desktop is already extended. Drag the window onto the extended display.",
+        ],
+        "independent_other_peer" => [
+            "正在和另一台电脑共享，请先停止。",
+            "Sharing with another computer is in progress. Stop it first.",
+        ],
         "independent_unsupported" => [
             "两台电脑都要装支持这个功能的 Meldow，并且直接连接。",
             "Both computers need a version of Meldow that supports this, and a direct connection.",
@@ -1530,6 +1538,11 @@ mod tests {
                 "independent_limit: return a window before sending another",
                 "同时共享的窗口已达上限，请先送回一个。",
                 "The window limit has been reached. Return a window first.",
+            ),
+            (
+                "independent_gives_screen: the desktop is extended to the other computer already",
+                "这台电脑的桌面已经扩展过去了，把窗口直接拖到扩展屏上就行。",
+                "This computer's desktop is already extended. Drag the window onto the extended display.",
             ),
             (
                 "accessibility_required",

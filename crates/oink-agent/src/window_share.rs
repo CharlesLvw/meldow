@@ -1,7 +1,8 @@
 //! One owner for capture, paired signaling, viewer state and terminal input.
 //! A source shares one extended display per device: it starts empty, any
 //! number of windows move on and off it, and only stopping the share ends it.
-//! The first release permits one share per device; identities remain session scoped.
+//! [`conflict`] says what a device may give and show at the same time;
+//! identities remain session scoped.
 mod independent;
 mod placement;
 mod request;
@@ -196,8 +197,35 @@ fn placeholder(peer: DeviceId, id: String, name: &str, direction: WindowDirectio
     }
 }
 
+/// Why something new cannot begin beside what is `shared` already. A computer gives either its
+/// screen or single windows, whatever it shows meanwhile. All of it goes on with one peer, and
+/// only one screen is extended at a time. The interface has the same rule in `sharingIssue`.
+fn conflict(
+    shared: &[&WindowSession],
+    peer: DeviceId,
+    direction: WindowDirection,
+    display: bool,
+) -> Option<&'static str> {
+    if display && shared.iter().any(|s| s.display) {
+        Some(request::BUSY)
+    } else if shared.iter().any(|s| s.peer != peer) {
+        Some(independent::OTHER_PEER)
+    } else if shared.iter().any(|s| s.direction == direction && s.display != display) {
+        Some(if display {
+            independent::GIVES_WINDOWS
+        } else {
+            independent::GIVES_SCREEN
+        })
+    } else {
+        None
+    }
+}
+
 type Reply<T> = std::sync::mpsc::SyncSender<ApiResult<T>>;
 enum Command {
+    /// Puts the owner into a state that takes native work to reach.
+    #[cfg(all(test, debug_assertions))]
+    Test(Box<dyn FnOnce(&mut Owner) + Send>),
     IndependentStart {
         peer: DeviceId,
         reply: Reply<WindowSession>,
@@ -278,12 +306,9 @@ impl Handle {
         if self.tx.is_closed() {
             return Vec::new();
         }
-        let apps = lock(&self.catalog);
-        if !apps.views().is_empty() {
-            return apps.views().to_vec();
-        }
-        drop(apps);
-        lock(&self.snapshot).sessions()
+        let mut sessions = lock(&self.snapshot).sessions();
+        sessions.extend_from_slice(lock(&self.catalog).views());
+        sessions
     }
     /// False when nobody can answer.
     pub fn window_drag(&self, event: WindowDragEvent) -> bool {
@@ -632,14 +657,20 @@ struct Owner {
     resize_deadline: Option<tokio::time::Instant>,
 }
 /// An offer must pass this check before it can replace a pending request or
-/// create a viewer. Ignore the busy condition only for the exact live session.
-fn offer_rejection(current: Option<&Session>, peer: DeviceId, id: &str, supported: bool) -> Option<Action> {
+/// create a viewer. Ignore the conflict only for the exact live session.
+fn offer_rejection(
+    current: Option<&Session>,
+    peer: DeviceId,
+    id: &str,
+    supported: bool,
+    conflict: Option<&'static str>,
+) -> Option<Action> {
     let reason = if !supported {
         UNSUPPORTED
-    } else if current.is_some_and(|s| s.view.id != id || s.view.peer != peer) {
-        "Another share is already open"
-    } else {
+    } else if current.is_some_and(|s| s.view.id == id && s.view.peer == peer) {
         return None;
+    } else {
+        conflict?
     };
     Some(Action::Close {
         id: id.into(),
@@ -648,10 +679,44 @@ fn offer_rejection(current: Option<&Session>, peer: DeviceId, id: &str, supporte
 }
 
 impl Owner {
+    /// What keeps this computer from sharing one more thing with `peer`, see [`conflict`].
+    fn conflict(&self, peer: DeviceId, direction: WindowDirection, display: bool) -> Option<&'static str> {
+        let screen = self.session.iter().map(|session| &session.view);
+        let shared: Vec<_> = screen.chain(self.apps.views()).collect();
+        conflict(&shared, peer, direction, display)
+    }
+
+    /// Whether `id` names the extended display. Otherwise it is that of a single window, if anything.
+    fn is_display(&self, id: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| s.view.id == id)
+    }
+
+    /// Independent sessions validate the selected window and its geometry on
+    /// admission. Only desktop input needs the display bounds guard.
+    fn display_input(&self, action: &Action) -> bool {
+        matches!(action, Action::Input { .. }) && self.is_display(action.id())
+    }
+
     async fn post_viewer_input(&mut self, peer: DeviceId, input: WindowInput) {
         if self.streams.send(peer, &Action::Input { input }).is_err() {
             self.close(Some("Window input connection was interrupted".into()), false)
                 .await;
+        }
+    }
+
+    /// The input thread has given up its queue, and with it all that it held for either direction.
+    async fn input_overflowed(&mut self) {
+        if self.apps.active() {
+            self.recover_app_input();
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.view.direction == WindowDirection::Viewer {
+            self.close(Some("Window input queue overflowed".into()), true).await;
+        } else if session.suspend_input(session.last_input, Instant::now()) {
+            let session_id = session.view.id.clone();
+            self.input(InputCommand::WindowShareRelease { session_id });
         }
     }
 
@@ -735,11 +800,8 @@ impl Owner {
         if request::source_paused(&self.node) {
             return Err(state_error(request::PAUSED));
         }
-        if self.apps.active() {
-            return Err(state_error(independent::BUSY));
-        }
-        if self.session.is_some() {
-            return Err(state_error("Stop the active extended display first"));
+        if let Some(reason) = self.conflict(peer, WindowDirection::Source, true) {
+            return Err(state_error(reason));
         }
         if !self.streams.can_give(peer) {
             return Err(unsupported());
@@ -976,17 +1038,19 @@ impl Owner {
     }
     async fn command(&mut self, command: Command) {
         match command {
+            #[cfg(all(test, debug_assertions))]
+            Command::Test(run) => run(self),
             Command::IndependentStart { peer, reply } => {
                 let result = self.open_apps(peer).await;
                 let opened = result.is_ok();
                 if reply.send(result).is_err() && opened {
-                    self.close_apps(None, true).await;
+                    self.close_side(WindowDirection::Source, None, true).await;
                 }
             }
             Command::IndependentStopEmpty { id, reply } => {
                 let stop = self.may_stop_empty(&id);
                 if stop {
-                    self.close_apps(None, true).await;
+                    self.close_side(WindowDirection::Source, None, true).await;
                 }
                 let _ = reply.send(Ok(stop));
             }
@@ -996,8 +1060,8 @@ impl Owner {
             }
             Command::AppVisibility { id, visible, focused } => self.app_visibility(id, visible, focused).await,
             Command::WindowDrag(event) => self.window_drag(event).await,
-            Command::ViewerSize { id, size } if self.apps.active() => self.app_size(id, size).await,
-            Command::Answer { id, sdp, reply } if self.apps.active() => {
+            Command::ViewerSize { id, size } if self.apps.index(&id).is_some() => self.app_size(id, size).await,
+            Command::Answer { id, sdp, reply } if self.apps.index(&id).is_some() => {
                 let _ = reply.send(self.answer_app(id, sdp).await);
             }
             Command::RequestDisplay { peer, reply } => {
@@ -1173,29 +1237,6 @@ impl Owner {
         }
     }
     async fn receive(&mut self, peer: DeviceId, action: Action) {
-        if matches!(
-            action,
-            Action::AppOffer { .. }
-                | Action::AppReleased { .. }
-                | Action::AppMinimized { .. }
-                | Action::AppIcon { .. }
-                | Action::AppVisibility { .. }
-                | Action::AppResume { .. }
-        ) || self.apps.active()
-        {
-            if matches!(action, Action::Offer { .. } | Action::RequestDisplay { .. }) {
-                let _ = self.streams.send(
-                    peer,
-                    &Action::Close {
-                        id: action.id().into(),
-                        reason: Some(independent::BUSY.into()),
-                    },
-                );
-            } else {
-                self.app_receive(peer, action).await;
-            }
-            return;
-        }
         if let Action::RequestDisplay { id } = action {
             self.accept_request(peer, id).await;
             return;
@@ -1210,7 +1251,10 @@ impl Owner {
             if self.retired.contains(&id) {
                 return;
             }
-            if let Some(reply) = offer_rejection(self.session.as_ref(), peer, &id, self.streams.can_show(peer)) {
+            let conflict = self.conflict(peer, WindowDirection::Viewer, true);
+            if let Some(reply) =
+                offer_rejection(self.session.as_ref(), peer, &id, self.streams.can_show(peer), conflict)
+            {
                 let _ = self.streams.send(peer, &reply);
                 if self
                     .session
@@ -1256,11 +1300,15 @@ impl Owner {
             self.publish();
             return;
         }
-        if !self.session.as_ref().is_some_and(|s| {
-            s.view.peer == peer
-                && s.view.id == action.id()
-                && (!s.pending_offer() || matches!(action, Action::Close { .. }))
-        }) {
+        if !self.is_display(action.id()) {
+            self.app_receive(peer, action).await;
+            return;
+        }
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.view.peer == peer && (!s.pending_offer() || matches!(action, Action::Close { .. })))
+        {
             return;
         }
         match action {
@@ -1743,7 +1791,9 @@ pub(crate) fn start(
                 .session
                 .as_ref()
                 .and_then(|s| s.drag.deadline())
-                .or_else(|| owner.apps.drag_at());
+                .into_iter()
+                .chain(owner.apps.drag_at())
+                .min();
             let watch_display = owner
                 .session
                 .as_ref()
@@ -1764,11 +1814,7 @@ pub(crate) fn start(
                         let (tx,rx)=mpsc::channel(256);
                         inputs=rx;
                         input_thread_output(&owner.node,tx);
-                        if owner.apps.active(){
-                            owner.recover_app_input();
-                        }else{
-                            owner.close(Some("Window input queue overflowed".into()),true).await;
-                        }
+                        owner.input_overflowed().await;
                     }
                 },
                 change=changes.next()=>match change {
@@ -1817,10 +1863,8 @@ pub(crate) fn start(
             // check. The native query reads a snapshot, never waits on AppKit.
             let check_bounds = check_bounds
                 || (watch_display && drag_at.is_some())
-                || actions.iter().any(|(_, action)| matches!(action, Action::Input { .. }));
-            // Independent sessions validate the selected window and its geometry
-            // on admission. Only desktop input needs the display bounds guard.
-            let input_ready = owner.apps.active() || !check_bounds || owner.sync_display_bounds().await;
+                || actions.iter().any(|(_, action)| owner.display_input(action));
+            let input_ready = !check_bounds || owner.sync_display_bounds().await;
             let mut actions = actions.into_iter().peekable();
             while let Some((peer, mut action)) = actions.next() {
                 // Drain an existing backlog before the next AX hit test. Never
@@ -1839,21 +1883,20 @@ pub(crate) fn start(
                         actions.next();
                     }
                 }
-                if input_ready || !matches!(action, Action::Input { .. }) {
+                if input_ready || !owner.display_input(&action) {
                     owner.receive(peer, action).await;
                 }
             }
             // Retire old geometry before posting the batch. Flush the final
             // position even when the user holds still with the button down.
-            if owner.apps.active() {
+            if owner.apps.uses(WindowDirection::Viewer) {
                 coalesce_app_motion(&mut viewer_inputs);
             }
             for (peer, input) in viewer_inputs.drain(..) {
-                if owner.apps.active() {
+                let Some(session) = owner.session.as_mut().filter(|s| s.view.id == input.session_id) else {
                     owner.app_output(peer, input).await;
                     continue;
-                }
-                let Some(session) = owner.session.as_mut() else { break };
+                };
                 let events = session.viewer_input(owner.node.id(), peer, input, Instant::now());
                 for event in events.into_iter().flatten() {
                     owner.post_viewer_input(peer, event).await;
@@ -2076,19 +2119,49 @@ mod tests {
             id: id.clone(),
             reason: Some(UNSUPPORTED.into()),
         };
-        assert_eq!(offer_rejection(None, peer, &id, false), Some(rejected.clone()));
-        let current = Session::new(view, false);
-        assert_eq!(offer_rejection(Some(&current), peer, &id, false), Some(rejected));
-        assert_eq!(offer_rejection(Some(&current), peer, &id, true), None);
-        assert_eq!(offer_rejection(None, peer, &id, true), None);
+        assert_eq!(offer_rejection(None, peer, &id, false, None), Some(rejected.clone()));
+        let (current, busy) = (Session::new(view, false), Some(request::BUSY));
+        assert_eq!(offer_rejection(Some(&current), peer, &id, false, busy), Some(rejected));
+        assert_eq!(offer_rejection(Some(&current), peer, &id, true, busy), None);
+        assert_eq!(offer_rejection(None, peer, &id, true, None), None);
         let other = "b".repeat(32);
         assert_eq!(
-            offer_rejection(Some(&current), peer, &other, true),
+            offer_rejection(Some(&current), peer, &other, true, busy),
             Some(Action::Close {
                 id: other,
-                reason: Some("Another share is already open".into())
+                reason: Some(request::BUSY.into())
             })
         );
+    }
+
+    #[test]
+    fn a_computer_gives_its_screen_or_windows_and_shows_those_of_the_same_peer_meanwhile() {
+        use super::independent::{GIVES_SCREEN, GIVES_WINDOWS, OTHER_PEER};
+        use WindowDirection::{Source, Viewer};
+        let (busy, screen, windows) = (Some(request::BUSY), Some(GIVES_SCREEN), Some(GIVES_WINDOWS));
+        let peer = DeviceId([4; 32]);
+        let shared = |peer, (direction, display)| WindowSession {
+            display,
+            ..placeholder(peer, "a".repeat(32), "Sample", direction)
+        };
+        let uses = [(Source, true), (Viewer, true), (Source, false), (Viewer, false)];
+        let [gives_screen, shows_screen, gives_windows, shows_windows] = uses.map(|new| shared(peer, new));
+        let [.., third_screen, _, third_windows] = uses.map(|new| shared(DeviceId([5; 32]), new));
+        for (now, expected) in [
+            (vec![], [None; 4]),
+            (vec![&gives_screen], [busy, busy, screen, None]),
+            (vec![&shows_screen], [busy, busy, None, screen]),
+            (vec![&gives_windows], [windows, None, None, None]),
+            (vec![&shows_windows], [None, windows, None, None]),
+            (vec![&gives_windows, &shows_windows], [windows, windows, None, None]),
+            (vec![&gives_screen, &shows_windows], [busy, busy, screen, None]),
+            (vec![&shows_screen, &gives_windows], [busy, busy, None, screen]),
+            (vec![&third_windows], [Some(OTHER_PEER); 4]),
+            (vec![&third_screen], [busy, busy, Some(OTHER_PEER), Some(OTHER_PEER)]),
+        ] {
+            let reasons = uses.map(|(direction, display)| conflict(&now, peer, direction, display));
+            assert_eq!(reasons, expected, "{now:?}");
+        }
     }
 
     #[test]
