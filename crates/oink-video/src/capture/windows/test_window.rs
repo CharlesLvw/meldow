@@ -8,11 +8,12 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Gdi::{BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage,
-            RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY,
-            WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
     core::{HSTRING, PCWSTR, w},
@@ -38,9 +39,20 @@ pub(super) fn desktop(test: &str) -> bool {
 
 extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: the messages of the test's own windows, on their own thread.
+    // Painting ends and its brush is released before the call returns.
     unsafe {
-        if message == WM_DESTROY {
-            PostQuitMessage(0);
+        match message {
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let area = BeginPaint(hwnd, &mut paint);
+                let brush = CreateSolidBrush(COLORREF(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32));
+                FillRect(area, &paint.rcPaint, brush);
+                let _ = DeleteObject(brush.into());
+                let _ = EndPaint(hwnd, &paint);
+                return LRESULT(0);
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => {}
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
     }
@@ -114,6 +126,15 @@ impl TestWindow {
                 width: 1.,
                 height: 1.,
             },
+        }
+    }
+
+    /// Gives the window another colour, 0x00BBGGRR as in GDI.
+    pub(super) fn paint(&self, colour: u32) {
+        // SAFETY: the test's own window, which keeps its colour in this place.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd(), GWLP_USERDATA, colour as isize);
+            let _ = InvalidateRect(Some(self.hwnd()), None, false);
         }
     }
 

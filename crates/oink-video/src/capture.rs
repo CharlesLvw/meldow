@@ -1066,9 +1066,9 @@ pub use platform::{
 mod platform;
 #[cfg(windows)]
 pub use platform::{
-    CaptureSession, VirtualDisplay, display_key, ensure_window_focus, is_extended_display, move_window_to_display,
-    observed_window, resize_window, restore_window, start_display, window_at_point, window_geometry, window_info,
-    window_scale, window_still_exists, windows,
+    CaptureSession, VirtualDisplay, captures_menus, display_key, ensure_window_focus, is_extended_display,
+    move_window_to_display, observed_window, resize_window, restore_window, start_display, start_window,
+    window_at_point, window_geometry, window_info, window_scale, window_still_exists, windows,
 };
 #[cfg(windows)]
 pub(crate) use platform::{CursorSampler, start_sender_display};

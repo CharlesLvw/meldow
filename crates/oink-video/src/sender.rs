@@ -4,10 +4,7 @@
 #[cfg(any(target_os = "macos", windows))]
 mod native;
 #[cfg(any(target_os = "macos", windows))]
-pub use native::{Sender, VideoCounters};
-
-#[cfg(any(target_os = "macos", all(windows, feature = "test-support")))]
-pub use native::WindowSender;
+pub use native::{Sender, VideoCounters, WindowSender};
 
 #[cfg(all(any(target_os = "macos", windows), feature = "test-support"))]
 pub use native::EncodedInput;

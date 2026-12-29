@@ -13,7 +13,8 @@ mod window;
 
 pub(crate) use cursor::CursorSampler;
 pub(crate) use session::start_sender_display;
-pub use session::{CaptureSession, start_display};
+pub use session::{CaptureSession, start_display, start_window};
+pub use wgc::captures_menus;
 pub use window::{
     ensure_window_focus, move_window_to_display, observed_window, resize_window, restore_window, window_at_point,
     window_geometry, window_info, window_scale, window_still_exists, windows,

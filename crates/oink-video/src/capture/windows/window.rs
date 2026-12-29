@@ -51,7 +51,7 @@ use windows::{
     core::{HSTRING, PWSTR},
 };
 
-const UNAVAILABLE: &str = "window_unavailable: the shared window is no longer available";
+pub(super) const UNAVAILABLE: &str = "window_unavailable: the shared window is no longer available";
 const POLL: Duration = Duration::from_millis(20);
 /// A second for a program to move or to show its window.
 const MOVE: u32 = 50;
@@ -59,7 +59,7 @@ const MOVE: u32 = 50;
 const FOCUS: u32 = 10;
 
 /// Looks for the effect of a posted change until it is there.
-fn wait(polls: u32, mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn wait(polls: u32, mut done: impl FnMut() -> bool) -> bool {
     for _ in 0..polls {
         if done() {
             return true;
@@ -130,7 +130,7 @@ impl Monitor {
 }
 
 /// The window's handle, as long as it still belongs to the same process.
-fn owned(window: &WindowInfo) -> Option<HWND> {
+pub(super) fn owned(window: &WindowInfo) -> Option<HWND> {
     // Handles are 32 bit values, sign-extended on a 64-bit system.
     let hwnd = HWND(window.id as i32 as isize as *mut c_void);
     let mut pid = 0;
@@ -140,7 +140,7 @@ fn owned(window: &WindowInfo) -> Option<HWND> {
 }
 
 /// The visible frame. `GetWindowRect` adds invisible borders on three sides.
-fn frame(hwnd: HWND) -> Option<WindowRect> {
+pub(super) fn frame(hwnd: HWND) -> Option<WindowRect> {
     let mut bounds = RECT::default();
     // SAFETY: the attribute is a RECT, the size of the output buffer.
     let read = unsafe {
@@ -484,7 +484,7 @@ fn set_frame(hwnd: HWND, target: WindowRect) -> Option<WindowRect> {
 
 /// The frame of the window once it is neither minimized nor maximized. This
 /// does not activate it.
-fn normal_frame(hwnd: HWND) -> Option<WindowRect> {
+pub(super) fn normal_frame(hwnd: HWND) -> Option<WindowRect> {
     let mut last = None;
     let steady = wait(MOVE, || {
         let normal = !is_minimized(hwnd) && !is_maximized(hwnd);

@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::receiver::{WINDOW_READY_LABEL, WINDOW_READY_MESSAGE};
-#[cfg(target_os = "macos")]
 use oink_foundation::window_share::WindowInfo;
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 use std::sync::atomic::AtomicUsize;
@@ -229,7 +228,6 @@ struct Group {
 pub struct WindowSender {
     group: Arc<Group>,
     transport: Transport,
-    #[cfg(target_os = "macos")]
     on_error: WindowErrorCallback,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -366,7 +364,6 @@ impl WindowSender {
         Ok(Self {
             group,
             transport,
-            #[cfg(target_os = "macos")]
             on_error,
             task: Mutex::new(Some(task)),
         })
@@ -386,7 +383,6 @@ impl WindowSender {
     }
 
     /// Blocking: call away from the UI or media runtime thread.
-    #[cfg(target_os = "macos")]
     pub fn start_slot(&self, index: usize, window: &WindowInfo, geometry: WindowGeometry) -> Result<()> {
         let slot = self.slot(index)?;
         let _control = lock(&slot.control);
@@ -497,13 +493,11 @@ impl WindowSender {
         }
         slot.frames.recover();
         drop(lease);
-        #[cfg(target_os = "macos")]
         if let Some(capture) = lock(&slot.capture).as_ref() {
             capture.set_window_visible(visible);
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub fn resize_slot(&self, index: usize, geometry: WindowGeometry) -> Result<()> {
         let slot = self.slot(index)?;
         let _control = lock(&slot.control);

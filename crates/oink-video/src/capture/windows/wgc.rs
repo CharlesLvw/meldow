@@ -1,23 +1,25 @@
 //! Exclude the system pointer at capture time. Desktop Duplication can
 //! deliver pixels that already contain it, even on an indirect display
-//! configured for a hardware cursor. Only the leased monitor is eligible.
+//! configured for a hardware cursor. Only the leased monitor and a window that
+//! the person shares are eligible.
 use anyhow::{Result, ensure};
 use std::{
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     time::Duration,
 };
 use windows::{
-    Foundation::{TimeSpan, TypedEventHandler},
+    Foundation::{Metadata::ApiInformation, TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         SizeInt32,
     },
     Win32::{
+        Foundation::HWND,
         Graphics::{
             Direct3D11::{ID3D11Device, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
@@ -28,10 +30,31 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
     },
-    core::{Error, Interface, factory},
+    core::{Error, HSTRING, Interface, factory},
 };
 
 const BUFFERS: i32 = 2;
+const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+
+/// Whether the picture of a window also shows its menus and drop-down lists,
+/// which are windows of their own. Windows 11 24H2 and later can do that.
+pub fn captures_menus() -> bool {
+    ApiInformation::IsPropertyPresent(
+        &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+        &HSTRING::from("IncludeSecondaryWindows"),
+    )
+    .unwrap_or(false)
+}
+
+fn interop() -> Result<IGraphicsCaptureItemInterop> {
+    ensure!(GraphicsCaptureSession::IsSupported()?, "graphics capture unavailable");
+    Ok(factory::<GraphicsCaptureItem, _>()?)
+}
+
+/// A window on its way to the taskbar can report an empty or a negative size.
+fn pixels(size: SizeInt32) -> (u32, u32) {
+    (size.Width.max(0) as u32, size.Height.max(0) as u32)
+}
 
 pub(super) struct Capture {
     item: GraphicsCaptureItem,
@@ -41,13 +64,15 @@ pub(super) struct Capture {
     closed: Arc<AtomicBool>,
     arrived_token: i64,
     closed_token: i64,
+    device: IDirect3DDevice,
     size: SizeInt32,
+    /// Its pictures can have another size than `size`, those of a monitor not.
+    window: bool,
 }
 
 impl Capture {
     pub(super) fn open(device: &ID3D11Device, monitor: HMONITOR, width: u32, height: u32) -> Result<Self> {
-        ensure!(GraphicsCaptureSession::IsSupported()?, "graphics capture unavailable");
-        let factory: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
+        let factory = interop()?;
         // SAFETY: the caller verified the non-primary monitor against the lease.
         // No picker, nearest monitor or desktop-wide capture is involved.
         let item: GraphicsCaptureItem = unsafe { factory.CreateForMonitor(monitor)? };
@@ -56,15 +81,23 @@ impl Capture {
             Height: height.try_into()?,
         };
         ensure!(item.Size()? == size, "unexpected graphics capture size");
+        Self::start(device, item, size, false)
+    }
+
+    /// The window can change its size at any time, see [`Self::outgrown`].
+    pub(super) fn open_window(device: &ID3D11Device, window: HWND) -> Result<Self> {
+        let factory = interop()?;
+        // SAFETY: a window that has gone by now fails the call.
+        let item: GraphicsCaptureItem = unsafe { factory.CreateForWindow(window)? };
+        let size = item.Size()?;
+        Self::start(device, item, size, true)
+    }
+
+    fn start(device: &ID3D11Device, item: GraphicsCaptureItem, size: SizeInt32, window: bool) -> Result<Self> {
         let dxgi = device.cast::<IDXGIDevice>()?;
         // SAFETY: the DXGI device belongs to the adapter selected for this output.
         let direct: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &direct,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            BUFFERS,
-            size,
-        )?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&direct, FORMAT, BUFFERS, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         session.SetIsCursorCaptureEnabled(false)?;
         ensure!(
@@ -73,6 +106,10 @@ impl Capture {
         );
         // On newer Windows, let the capture worker pace displays faster than 60 Hz.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+        if window && let Err(error) = session.SetIncludeSecondaryWindows(true) {
+            static REPORTED: Once = Once::new();
+            REPORTED.call_once(|| tracing::info!(%error, "this system captures a window without its menus"));
+        }
 
         // Coalesce wakes, never queue pictures on a callback thread or block
         // it on the encoder. Neither callback retains its event source.
@@ -95,7 +132,9 @@ impl Capture {
             closed,
             arrived_token,
             closed_token,
+            device: direct,
             size,
+            window,
         };
         capture.session.StartCapture()?;
         Ok(capture)
@@ -105,8 +144,28 @@ impl Capture {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub(super) fn next(&self, timeout_ms: u32) -> Result<Option<(Frame, u32)>> {
-        match self.ready.recv_timeout(Duration::from_millis(timeout_ms.into())) {
+    /// The largest picture there is room for. At first that is the window.
+    pub(super) fn size(&self) -> (u32, u32) {
+        pixels(self.size)
+    }
+
+    /// True when a picture of this size was cut off because the window has
+    /// grown. The next pictures have the room for it.
+    pub(super) fn outgrown(&mut self, (width, height): (u32, u32)) -> Result<bool> {
+        let room = SizeInt32 {
+            Width: self.size.Width.max(width.try_into()?),
+            Height: self.size.Height.max(height.try_into()?),
+        };
+        if room == self.size {
+            return Ok(false);
+        }
+        self.pool.Recreate(&self.device, FORMAT, BUFFERS, room)?;
+        self.size = room;
+        Ok(true)
+    }
+
+    pub(super) fn next(&self, timeout: Duration) -> Result<Option<(Frame, u32)>> {
+        match self.ready.recv_timeout(timeout) {
             Ok(()) => {}
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -121,7 +180,10 @@ impl Capture {
                 Err(error) if error == Error::empty() => break,
                 Err(error) => return Err(error.into()),
             };
-            ensure!(frame.0.ContentSize()? == self.size, "the extended display changed size");
+            ensure!(
+                self.window || frame.0.ContentSize()? == self.size,
+                "the extended display changed size"
+            );
             latest = Some((frame, count as u32));
         }
         Ok(latest)
@@ -140,6 +202,12 @@ impl Drop for Capture {
 pub(super) struct Frame(Direct3D11CaptureFrame);
 
 impl Frame {
+    /// The size of the monitor or the window. What the texture has beyond it
+    /// is undefined.
+    pub(super) fn size(&self) -> Result<(u32, u32)> {
+        Ok(pixels(self.0.ContentSize()?))
+    }
+
     pub(super) fn texture(&self) -> Result<ID3D11Texture2D> {
         let access = self.0.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
         // SAFETY: the surface is from our BGRA frame pool. The caller copies

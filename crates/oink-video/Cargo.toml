@@ -27,6 +27,7 @@ rtc = { version = "=0.21.1", default-features = false }
 oink-vdisplay.workspace = true
 windows = { version = "0.62", features = [
     "Foundation",
+    "Foundation_Metadata",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",

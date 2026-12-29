@@ -10,7 +10,7 @@ use std::sync::{
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HMODULE, RECT},
+        Foundation::{HANDLE, HMODULE, HWND, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
@@ -28,7 +28,7 @@ use windows::{
                 DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
                 IDXGIOutputDuplication,
             },
-            Gdi::{GetMonitorInfoW, MONITORINFOEXW},
+            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow},
         },
         System::{
             RemoteDesktop::{
@@ -237,6 +237,56 @@ fn graphics(adapter: &IDXGIAdapter1, flags: D3D11_CREATE_DEVICE_FLAG) -> Result<
     }
 }
 
+/// With colour conversion on the graphics card where the adapter has that.
+fn capture_graphics(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    graphics(
+        adapter,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    )
+    .or_else(|_| graphics(adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+}
+
+/// The device for a single window: on the adapter that shows its monitor,
+/// otherwise on the first one.
+pub(super) fn window_graphics(window: HWND) -> Result<ID3D11Device> {
+    // SAFETY: the factory owns the enumeration. The end of a list or an
+    // adapter without outputs only ends the search.
+    let adapter = unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let shows = |adapter: &IDXGIAdapter1| {
+            (0..)
+                .map_while(|i| adapter.EnumOutputs(i).ok())
+                .any(|output| output.GetDesc().is_ok_and(|desc| desc.Monitor == monitor))
+        };
+        let shown = (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(shows);
+        match shown {
+            Some(adapter) => adapter,
+            None => factory.EnumAdapters1(0)?,
+        }
+    };
+    Ok(capture_graphics(&adapter)?.0)
+}
+
+/// A texture for the last picture. The caller fills it before its first use.
+pub(super) fn picture_texture(device: &ID3D11Device, (width, height): (u32, u32)) -> Result<ID3D11Texture2D> {
+    let texture = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+        ..Default::default()
+    };
+    let mut picture = None;
+    // SAFETY: one texture with no initial data and a live out parameter.
+    unsafe { device.CreateTexture2D(&texture, None, Some(&mut picture))? };
+    picture.context("missing capture texture")
+}
+
 enum Frames {
     CursorFree(wgc::Capture),
     Duplication(IDXGIOutputDuplication),
@@ -273,11 +323,7 @@ impl Desktop {
             .cancelled();
         let source = target(display)?;
         let (adapter, output, desc) = find_output(&source)?;
-        let (device, context) = graphics(
-            &adapter,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        )
-        .or_else(|_| graphics(&adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+        let (device, context) = capture_graphics(&adapter)?;
         let verify = || -> Result<()> {
             ensure!(
                 target(display)? == source && matches_monitor(&desc, &source) && receiving_input()?,
@@ -334,28 +380,16 @@ impl Desktop {
             }
         };
         verify()?;
-        let texture = D3D11_TEXTURE2D_DESC {
-            Width: source.width,
-            Height: source.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            ..Default::default()
-        };
-        let mut picture = None;
-        // SAFETY: one texture with no initial data. It is never returned
-        // before CopyResource has filled it with verified image data.
-        unsafe { device.CreateTexture2D(&texture, None, Some(&mut picture))? };
+        // It is never returned before CopyResource has filled it with
+        // verified image data.
+        let picture = picture_texture(&device, (source.width, source.height))?;
         Ok(Self {
             binding,
             cancelled,
             frames,
             output: desc,
             source,
-            picture: picture.context("missing capture texture")?,
+            picture,
             context,
             device,
             have_picture: false,
@@ -413,7 +447,7 @@ impl Desktop {
         self.check_surface()?;
         let duplication = match &self.frames {
             Frames::CursorFree(capture) => {
-                let picture = match capture.next(timeout_ms)? {
+                let picture = match capture.next(std::time::Duration::from_millis(timeout_ms.into()))? {
                     Some((frame, count)) => Some((self.copy_picture(frame.texture()?)?, count)),
                     None => {
                         self.check_surface()?;

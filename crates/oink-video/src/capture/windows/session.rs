@@ -1,6 +1,10 @@
 //! One worker owns the screen capture session, color conversion and the MFTs. Only
 //! the most recent raw image is retained. A reference frame is never skipped
 //! after encoding unless the next picture is forced to be an IDR.
+mod window;
+
+pub use window::start_window;
+
 use super::{
     CursorSampler,
     convert::Converter,
@@ -33,6 +37,7 @@ const WATCH: Duration = Duration::from_millis(160);
 const DESKTOP_POLL: Duration = Duration::from_millis(75);
 const REOPEN: Duration = Duration::from_secs(4);
 const STOP: Duration = Duration::from_secs(3);
+const DISPLAY: &str = "the extended display";
 
 #[derive(Default)]
 struct PictureWait {
@@ -44,9 +49,9 @@ struct PictureWait {
 impl PictureWait {
     /// The deadline spans failed acquisitions and replacements of the
     /// capture session. An idle desktop with a cached image needs neither.
-    fn retry(&mut self, now: Instant) -> Result<bool> {
+    fn retry(&mut self, now: Instant, source: &str) -> Result<bool> {
         let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
-        ensure!(elapsed < REOPEN, "the extended display did not supply a picture");
+        ensure!(elapsed < REOPEN, "{source} did not supply a picture");
         if !self.retried && elapsed >= REOPEN / 2 {
             self.retried = true;
             return Ok(true);
@@ -99,6 +104,8 @@ struct Config {
     fps: u32,
     percent: u32,
     embedded: bool,
+    /// Always true for a display.
+    visible: bool,
 }
 
 impl Config {
@@ -109,6 +116,20 @@ impl Config {
     fn rate(&self) -> Result<u32> {
         ensure!(self.geometry.valid(), "invalid capture geometry");
         windows_rate::capped_fps(self.size(), self.fps).context("invalid capture rate or dimensions")
+    }
+
+    fn interval(&self) -> Result<Duration> {
+        Ok(Duration::from_micros(1_000_000 / u64::from(self.rate()?)))
+    }
+}
+
+/// When the next picture may leave. A late worker skips pictures and does not
+/// catch up.
+fn next_due(due: Instant, started: Instant, interval: Duration) -> Instant {
+    if started > due + interval {
+        started + interval
+    } else {
+        due + interval
     }
 }
 
@@ -122,6 +143,17 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(settings: Config) -> Self {
+        Self {
+            settings: Mutex::new(settings),
+            wake: Condvar::new(),
+            keyframe: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
+            counters: Mutex::default(),
+            bounds: Mutex::new(None),
+        }
+    }
+
     fn wait(&self, settings: Config, delay: Duration) {
         let _ = self.wake.wait_timeout_while(lock(&self.settings), delay, |current| {
             *current == settings && !self.stopped.load(Ordering::Acquire) && !self.keyframe.load(Ordering::Acquire)
@@ -185,6 +217,13 @@ impl CaptureSession {
         Ok(())
     }
 
+    /// Pause encoding for a hidden application window. Showing it again
+    /// immediately refreshes the latest image, including a static picture.
+    pub fn set_window_visible(&self, visible: bool) {
+        lock(&self.shared.settings).visible = visible;
+        self.request_keyframe();
+    }
+
     pub(crate) fn set_embedded_cursor(&self, embedded: bool) -> Result<()> {
         lock(&self.shared.settings).embedded = embedded;
         self.request_keyframe();
@@ -218,7 +257,7 @@ impl Pipeline {
         let bps = windows_rate::bitrate(output, fps, config.percent);
         let encoder = Encoder::new(device, output, fps, bps, hardware)?;
         let converter = Converter::new(device, input, output, hardware)?;
-        tracing::info!(hardware, ?input, ?output, fps, bps, "extended display encoder started");
+        tracing::info!(hardware, ?input, ?output, fps, bps, "video pipeline started");
         Ok(Self {
             encoder,
             converter,
@@ -255,27 +294,53 @@ impl Pipeline {
     }
 }
 
-struct Worker {
-    display: u32,
+/// Encodes one picture after the other, of a display or of a single window, and
+/// hands them to the sender.
+struct Publisher {
     shared: Arc<Shared>,
     on_frame: FrameCallback,
-    invalidate: Arc<dyn Fn() + Send + Sync>,
     pipeline: Option<Pipeline>,
-    desktop: Option<Desktop>,
     device: ID3D11Device,
     input: (u32, u32),
-    latest: Option<ID3D11Texture2D>,
-    sampler: CursorSampler,
-    owner: CursorOwner,
-    cursor: Option<CursorSample>,
+    /// A still display repeats its picture, so a longer gap means that the
+    /// stream was interrupted. A still window sends nothing.
+    repeats: bool,
     try_hardware: bool,
-    access: DesktopState,
     last_geometry: Option<WindowGeometry>,
     last_frame: Option<Instant>,
     encoder_late: bool,
 }
 
-impl Worker {
+/// A picture that has yet to pass the last checks.
+struct Encoded {
+    data: Vec<u8>,
+    timestamp: Instant,
+    elapsed: Duration,
+    interval: Duration,
+}
+
+impl Publisher {
+    fn new(
+        shared: Arc<Shared>,
+        on_frame: FrameCallback,
+        device: ID3D11Device,
+        input: (u32, u32),
+        repeats: bool,
+    ) -> Self {
+        Self {
+            shared,
+            on_frame,
+            pipeline: None,
+            device,
+            input,
+            repeats,
+            try_hardware: true,
+            last_geometry: None,
+            last_frame: None,
+            encoder_late: false,
+        }
+    }
+
     fn prepare(&mut self, config: Config) -> Result<()> {
         let fps = config.rate()?;
         if let Some(pipe) = self.pipeline.as_mut()
@@ -309,16 +374,21 @@ impl Worker {
         Ok(())
     }
 
-    fn encode(&mut self, config: Config, repeated: bool, black: bool) -> Result<()> {
+    fn encode(
+        &mut self,
+        config: Config,
+        input: Option<&ID3D11Texture2D>,
+        cursor: Option<&CursorSample>,
+        repeated: bool,
+    ) -> Result<Encoded> {
         self.prepare(config)?;
         let force = self.shared.keyframe.swap(false, Ordering::AcqRel)
             || self.last_geometry != Some(config.geometry)
-            || self
-                .last_frame
-                .is_none_or(|last| last.elapsed() > Duration::from_secs(1));
+            || (self.repeats
+                && self
+                    .last_frame
+                    .is_none_or(|last| last.elapsed() > Duration::from_secs(1)));
         let timestamp = Instant::now();
-        let input = if black { None } else { self.latest.as_ref() };
-        let cursor = if black { None } else { self.cursor.as_ref() };
         let pipeline = self.pipeline.as_mut().context("encoder unavailable")?;
         let data = match pipeline.encode(input, cursor, force, &self.shared, repeated) {
             Ok(data) => data,
@@ -336,47 +406,77 @@ impl Worker {
             Err(error) => return Err(error),
         };
         let elapsed = timestamp.elapsed();
-        let fps = config.rate()?;
-        self.encoder_late = elapsed > Duration::from_micros(1_000_000 / u64::from(fps));
-        // Invalidate queued pictures and the cached input before resuming
-        // on the same desktop. Never publish an image from a revoked lease.
-        if !black
-            && (!self.desktop.as_ref().is_some_and(Desktop::can_publish)
-                || (elapsed >= DESKTOP_POLL && duplication::desktop_state() != DesktopState::Unlocked))
-        {
-            self.invalidate_surface();
-            self.access = duplication::desktop_state();
-            return Ok(());
-        }
+        let interval = config.interval()?;
+        self.encoder_late = elapsed > interval;
+        Ok(Encoded {
+            data,
+            timestamp,
+            elapsed,
+            interval,
+        })
+    }
+
+    fn publish(&mut self, config: Config, encoded: Encoded, cursor_withheld: bool) {
         // A resize or cursor switch can overtake a frame in the encoder.
-        if self.shared.stopped.load(Ordering::Acquire)
-            || *lock(&self.shared.settings) != config
-            || (cursor.is_some() && self.owner.withheld())
-        {
+        if self.shared.stopped.load(Ordering::Acquire) || *lock(&self.shared.settings) != config || cursor_withheld {
             self.shared.keyframe.store(true, Ordering::Release);
-            return Ok(());
+            return;
         }
         {
             let mut stats = lock(&self.shared.counters);
-            if let Some(level) = encoder::sps_level(&data) {
+            if let Some(level) = encoder::sps_level(&encoded.data) {
                 stats.sps_level = level.into();
             }
             stats.encoded += 1;
-            stats.encode_time_us += elapsed.as_micros() as u64;
+            stats.encode_time_us += encoded.elapsed.as_micros() as u64;
         }
+        let timestamp = encoded.timestamp;
         let duration = self
             .last_frame
             .replace(timestamp)
             .map(|last| timestamp.saturating_duration_since(last))
             .filter(|d| !d.is_zero() && *d <= Duration::from_secs(1))
-            .unwrap_or_else(|| Duration::from_micros(1_000_000 / u64::from(fps)));
+            .unwrap_or(encoded.interval);
         self.last_geometry = Some(config.geometry);
         (self.on_frame)(EncodedFrame {
-            data,
+            data: encoded.data,
             duration,
             timestamp,
             geometry: config.geometry,
         });
+    }
+}
+
+struct Worker {
+    display: u32,
+    shared: Arc<Shared>,
+    publisher: Publisher,
+    invalidate: Arc<dyn Fn() + Send + Sync>,
+    desktop: Option<Desktop>,
+    latest: Option<ID3D11Texture2D>,
+    sampler: CursorSampler,
+    owner: CursorOwner,
+    cursor: Option<CursorSample>,
+    access: DesktopState,
+}
+
+impl Worker {
+    fn encode(&mut self, config: Config, repeated: bool, black: bool) -> Result<()> {
+        let input = if black { None } else { self.latest.as_ref() };
+        let cursor = if black { None } else { self.cursor.as_ref() };
+        let encoded = self.publisher.encode(config, input, cursor, repeated)?;
+        // Invalidate queued pictures and the cached input before resuming
+        // on the same desktop. Never publish an image from a revoked lease.
+        if !black
+            && (!self.desktop.as_ref().is_some_and(Desktop::can_publish)
+                || (encoded.elapsed >= DESKTOP_POLL && duplication::desktop_state() != DesktopState::Unlocked))
+        {
+            self.invalidate_surface();
+            self.access = duplication::desktop_state();
+            return Ok(());
+        }
+        let withheld = cursor.is_some() && self.owner.withheld();
+        self.publisher.publish(config, encoded, withheld);
         Ok(())
     }
 
@@ -393,7 +493,7 @@ impl Worker {
         self.desktop = None;
         self.latest = None;
         self.cursor = None;
-        self.encoder_late = false;
+        self.publisher.encoder_late = false;
         *lock(&self.shared.bounds) = None;
         self.shared.keyframe.store(true, Ordering::Release);
     }
@@ -401,9 +501,9 @@ impl Worker {
     fn reopen(&mut self, first_frame_timeout: bool) -> Result<()> {
         let desktop = Desktop::open(self.display, first_frame_timeout)?;
         self.latest = None;
-        self.pipeline = None;
-        self.input = desktop.size();
-        self.device = desktop.device().clone();
+        self.publisher.pipeline = None;
+        self.publisher.input = desktop.size();
+        self.publisher.device = desktop.device().clone();
         self.desktop = Some(desktop);
         self.shared.keyframe.store(true, Ordering::Release);
         Ok(())
@@ -414,8 +514,8 @@ impl Worker {
         // same scaling to the entire picture, including the pointer.
         let next = self.owner.embedded(config.embedded, || {
             let physical = WindowGeometry {
-                width: self.input.0,
-                height: self.input.1,
+                width: self.publisher.input.0,
+                height: self.publisher.input.1,
                 ..config.geometry
             };
             self.sampler.sample(physical)
@@ -441,7 +541,7 @@ impl Worker {
                 poll = now + DESKTOP_POLL;
             }
             let force = self.shared.keyframe.load(Ordering::Acquire);
-            let repeat_due = force || self.last_frame.is_none_or(|t| t.elapsed() >= IDLE);
+            let repeat_due = force || self.publisher.last_frame.is_none_or(|t| t.elapsed() >= IDLE);
             if self.access != DesktopState::Unlocked {
                 waiting = PictureWait::default();
                 // Keep the previous picture during an administrator prompt.
@@ -457,7 +557,7 @@ impl Worker {
                 let bounds = rect(&current);
                 *lock(&self.shared.bounds) = Some((bounds, Instant::now()));
                 if last_rect != Some(bounds) {
-                    if last_rect.is_some() || self.input != (current.width, current.height) {
+                    if last_rect.is_some() || self.publisher.input != (current.width, current.height) {
                         self.invalidate_surface();
                     }
                     last_rect = Some(bounds);
@@ -490,11 +590,15 @@ impl Worker {
                 Ok(Some((image, accumulated))) => {
                     waiting = PictureWait::default();
                     self.latest = Some(image);
-                    count_picture(&mut lock(&self.shared.counters), accumulated, self.encoder_late);
+                    count_picture(
+                        &mut lock(&self.shared.counters),
+                        accumulated,
+                        self.publisher.encoder_late,
+                    );
                     true
                 }
                 Ok(None) if self.latest.is_none() => {
-                    if waiting.retry(Instant::now())? {
+                    if waiting.retry(Instant::now(), DISPLAY)? {
                         // A driver may accept StartCapture but never deliver a
                         // frame. Only this timeout permits the compatibility
                         // retry. A closed item or a denied request does not.
@@ -509,7 +613,7 @@ impl Worker {
                     self.invalidate_surface();
                     self.access = duplication::desktop_state();
                     if self.access == DesktopState::Unlocked {
-                        waiting.retry(Instant::now()).context(error)?;
+                        waiting.retry(Instant::now(), DISPLAY).context(error)?;
                         std::thread::sleep(Duration::from_millis(70));
                     }
                     continue;
@@ -526,15 +630,65 @@ impl Worker {
             }
             let started = Instant::now();
             self.encode(config, !(fresh || moved), false)?;
-            let interval = Duration::from_micros(1_000_000 / u64::from(config.rate()?));
-            next_frame = if started > next_frame + interval {
-                started + interval
-            } else {
-                next_frame + interval
-            };
+            next_frame = next_due(next_frame, started, config.interval()?);
         }
         Ok(())
     }
+}
+
+/// Runs a capture on a thread of its own and returns once that works. `open`
+/// makes the worker there, which is also where it is released.
+fn start<W>(
+    kind: &'static str,
+    config: Config,
+    on_error: ErrorCallback,
+    open: impl FnOnce(Arc<Shared>) -> Result<W> + Send + 'static,
+    run: impl FnOnce(&mut W) -> Result<()> + Send + 'static,
+) -> Result<CaptureSession> {
+    config.rate()?;
+    let timer = TimerPeriod::request();
+    let shared = Arc::new(Shared::new(config));
+    let (send, receive) = mpsc::sync_channel(1);
+    let (done, finished) = mpsc::channel();
+    let worker = shared.clone();
+    std::thread::Builder::new()
+        .name(format!("{kind}-capture"))
+        .spawn(move || {
+            let init = || -> Result<_> {
+                let media = Media::start()?;
+                ensure!(
+                    duplication::desktop_state() == DesktopState::Unlocked,
+                    "no interactive desktop"
+                );
+                Ok((media, open(worker.clone())?))
+            };
+            match init() {
+                Ok((_media, mut owner)) => {
+                    if send.send(Ok(())).is_ok()
+                        && let Err(error) = run(&mut owner)
+                        && !worker.stopped.swap(true, Ordering::AcqRel)
+                    {
+                        on_error(format!("{kind}_capture_failed: {error:#}"));
+                    }
+                }
+                Err(error) => {
+                    let _ = send.send(Err(error));
+                }
+            }
+            let _ = done.send(());
+        })?;
+    match receive.recv_timeout(Duration::from_secs(8)) {
+        Ok(result) => result?,
+        Err(_) => {
+            shared.stop();
+            return Err(anyhow!("{kind} capture did not start in time"));
+        }
+    }
+    Ok(CaptureSession {
+        shared,
+        done: Mutex::new(finished),
+        _timer: timer,
+    })
 }
 
 pub fn start_display(
@@ -569,80 +723,28 @@ pub(crate) fn start_sender_display(
         fps: 60,
         percent: 100,
         embedded: true,
+        visible: true,
     };
-    config.rate()?;
     ensure!(display != 0, "invalid capture display");
-    let timer = TimerPeriod::request();
-    let shared = Arc::new(Shared {
-        settings: Mutex::new(config),
-        wake: Condvar::new(),
-        keyframe: AtomicBool::new(true),
-        stopped: AtomicBool::new(false),
-        counters: Mutex::default(),
-        bounds: Mutex::new(None),
-    });
-    let (send, receive) = mpsc::sync_channel(1);
-    let (done, finished) = mpsc::channel();
-    let worker = shared.clone();
-    std::thread::Builder::new()
-        .name("display-capture".into())
-        .spawn(move || {
-            let init = || -> Result<_> {
-                let media = Media::start()?;
-                ensure!(
-                    duplication::desktop_state() == DesktopState::Unlocked,
-                    "no interactive desktop"
-                );
-                let desktop = Desktop::open(display, false)?;
-                let mut owner = Worker {
-                    display,
-                    shared: worker.clone(),
-                    on_frame,
-                    invalidate,
-                    pipeline: None,
-                    input: desktop.size(),
-                    device: desktop.device().clone(),
-                    desktop: Some(desktop),
-                    latest: None,
-                    sampler: CursorSampler::new(display),
-                    owner,
-                    cursor: None,
-                    try_hardware: true,
-                    access: DesktopState::Unlocked,
-                    last_geometry: None,
-                    last_frame: None,
-                    encoder_late: false,
-                };
-                owner.prepare(config)?;
-                Ok((media, owner))
-            };
-            match init() {
-                Ok((_media, mut owner)) => {
-                    if send.send(Ok(())).is_ok()
-                        && let Err(error) = owner.run()
-                        && !worker.stopped.swap(true, Ordering::AcqRel)
-                    {
-                        on_error(format!("display_capture_failed: {error:#}"));
-                    }
-                }
-                Err(error) => {
-                    let _ = send.send(Err(error));
-                }
-            }
-            let _ = done.send(());
-        })?;
-    match receive.recv_timeout(Duration::from_secs(8)) {
-        Ok(result) => result?,
-        Err(_) => {
-            shared.stop();
-            return Err(anyhow!("display capture did not start in time"));
-        }
-    }
-    Ok(CaptureSession {
-        shared,
-        done: Mutex::new(finished),
-        _timer: timer,
-    })
+    let open = move |shared: Arc<Shared>| -> Result<Worker> {
+        let desktop = Desktop::open(display, false)?;
+        let device = desktop.device().clone();
+        let mut worker = Worker {
+            display,
+            publisher: Publisher::new(shared.clone(), on_frame, device, desktop.size(), true),
+            shared,
+            invalidate,
+            desktop: Some(desktop),
+            latest: None,
+            sampler: CursorSampler::new(display),
+            owner,
+            cursor: None,
+            access: DesktopState::Unlocked,
+        };
+        worker.publisher.prepare(config)?;
+        Ok(worker)
+    };
+    start("display", config, on_error, open, Worker::run)
 }
 
 #[cfg(test)]
@@ -664,10 +766,10 @@ mod tests {
     fn first_picture_retries_once_and_expires_across_reopens() {
         let mut wait = PictureWait::default();
         let start = Instant::now();
-        assert!(!wait.retry(start).unwrap());
-        assert!(wait.retry(start + REOPEN / 2).unwrap());
-        assert!(!wait.retry(start + REOPEN * 3 / 4).unwrap());
-        assert!(wait.retry(start + REOPEN).is_err());
+        assert!(!wait.retry(start, DISPLAY).unwrap());
+        assert!(wait.retry(start + REOPEN / 2, DISPLAY).unwrap());
+        assert!(!wait.retry(start + REOPEN * 3 / 4, DISPLAY).unwrap());
+        assert!(wait.retry(start + REOPEN, DISPLAY).is_err());
     }
 
     #[test]

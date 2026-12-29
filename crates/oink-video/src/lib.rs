@@ -13,5 +13,5 @@ mod route;
 pub mod sender;
 
 pub use sender::Sender;
-#[cfg(any(target_os = "macos", all(windows, feature = "test-support")))]
+#[cfg(any(target_os = "macos", windows))]
 pub use sender::WindowSender;

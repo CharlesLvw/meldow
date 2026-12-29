@@ -1,6 +1,4 @@
-#[cfg(any(target_os = "macos", feature = "test-support"))]
 mod app_windows;
-#[cfg(any(target_os = "macos", feature = "test-support"))]
 pub use app_windows::WindowSender;
 
 use crate::capture::{self, CaptureSession, EncodedFrame};
