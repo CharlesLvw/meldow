@@ -16,6 +16,13 @@ mod runtime;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) const CURSOR_SDP_HINT: &str = "a=x-oink-cursor:1";
 
+// A static independent window may have exactly one encoded frame. Wait for
+// both peers' media stacks to be ready before putting that frame on the wire.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) const WINDOW_READY_LABEL: &str = "meldow.windows.ready/1";
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) const WINDOW_READY_MESSAGE: &[u8] = b"ready";
+
 pub use assembly::AssemblyCounters;
 #[cfg(any(target_os = "macos", windows))]
 pub use local_network::LocalNetworkBlocked;

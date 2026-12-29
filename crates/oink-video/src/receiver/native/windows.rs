@@ -222,9 +222,16 @@ fn sources(offer: &str) -> Result<[u32; TRACKS]> {
     ensure!(offer.len() <= MAX_SDP_BYTES, "invalid window video offer size");
     let mut slots = [0; TRACKS];
     let mut count = 0;
+    let mut ready = false;
+    let mut video = false;
     let mut current = None;
     for line in offer.lines() {
-        if let Some(media) = line.strip_prefix("m=") {
+        if super::data_media_section(line) {
+            ensure!(!ready, "duplicate window control channel");
+            ready = true;
+            video = false;
+        } else if let Some(media) = line.strip_prefix("m=") {
+            video = true;
             let mut fields = media.split_ascii_whitespace();
             ensure!(
                 fields.next() == Some("video") && fields.next().is_some_and(|port| port != "0"),
@@ -233,6 +240,7 @@ fn sources(offer: &str) -> Result<[u32; TRACKS]> {
             current = None;
             count += 1;
         } else if let Some(value) = line.strip_prefix("a=ssrc:") {
+            ensure!(video, "unexpected source outside a video section");
             let ssrc = value
                 .split_ascii_whitespace()
                 .next()
@@ -243,15 +251,15 @@ fn sources(offer: &str) -> Result<[u32; TRACKS]> {
                 continue;
             }
             let slot = ssrc as usize & (TRACKS - 1);
-            ensure!(
-                count > 0 && current.is_none() && slots[slot] == 0,
-                "ambiguous window source"
-            );
+            ensure!(current.is_none() && slots[slot] == 0, "ambiguous window source");
             current = Some(ssrc);
             slots[slot] = ssrc;
         }
     }
-    ensure!(count == TRACKS && !slots.contains(&0), "incomplete window video offer");
+    ensure!(
+        ready && count == TRACKS && !slots.contains(&0),
+        "incomplete window video offer"
+    );
     Ok(slots)
 }
 
@@ -267,6 +275,8 @@ mod tests {
                 format!("m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ssrc:{id} cname:video\r\na=ssrc:{id} msid:slot\r\n")
             })
             .join("");
+        assert!(sources(&offer).is_err(), "the readiness channel is required");
+        let offer = offer + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
         assert_eq!(sources(&offer).unwrap(), [8, 9, 10, 11]);
         assert!(sources(&offer.replace("ssrc:8 ", "ssrc:9 ")).is_err());
         assert!(sources(&offer.replace("ssrc:9 ", "ssrc:13 ").replace("ssrc:10 ", "ssrc:17 ")).is_err());

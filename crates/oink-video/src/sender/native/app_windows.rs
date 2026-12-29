@@ -3,6 +3,7 @@
 //! when the slot is vacated, so sequence numbers and RTP timestamps never reset.
 
 use super::*;
+use crate::receiver::{WINDOW_READY_LABEL, WINDOW_READY_MESSAGE};
 #[cfg(target_os = "macos")]
 use oink_foundation::window_share::WindowInfo;
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
@@ -248,6 +249,13 @@ impl WindowSender {
                 capture: Arc::default(),
             });
         }
+        // An idle app can produce exactly one IDR. A locally connected
+        // transport can start before the peer's SRTP path is ready to
+        // create its first track, in which case even PLI is unavailable.
+        let ready = transport
+            .connection
+            .create_data_channel(WINDOW_READY_LABEL, None)
+            .await?;
         let group = Arc::new(Group {
             state: Arc::clone(&transport.state),
             slots: slots.try_into().map_err(|_| anyhow!("incomplete window track set"))?,
@@ -256,7 +264,7 @@ impl WindowSender {
         });
         let worker = Arc::clone(&group);
         let task = tokio::spawn(async move {
-            if let Err(error) = worker.run().await {
+            if let Err(error) = worker.run(ready).await {
                 worker.state.fail(error.to_string());
             }
             for slot in &worker.slots {
@@ -448,10 +456,31 @@ impl Drop for WindowSender {
     }
 }
 
+async fn wait_ready(channel: &dyn DataChannel) -> Result<()> {
+    while let Some(event) = channel.poll().await {
+        match event {
+            DataChannelEvent::OnMessage(message)
+                if !message.is_string && message.data.as_ref() == WINDOW_READY_MESSAGE =>
+            {
+                return Ok(());
+            }
+            DataChannelEvent::OnClosing | DataChannelEvent::OnClose => break,
+            _ => {}
+        }
+    }
+    bail!("window video receiver closed before it was ready")
+}
+
 impl Group {
-    async fn run(&self) -> Result<()> {
+    async fn run(&self, ready: Arc<dyn DataChannel>) -> Result<()> {
         if !wait_connected(&self.state).await? {
             return Ok(());
+        }
+        tokio::select! {
+            _ = self.state.closed() => return Ok(()),
+            result = tokio::time::timeout(SIGNAL_TIMEOUT, wait_ready(ready.as_ref())) => {
+                result.context("window video receiver readiness timed out")??;
+            }
         }
         let mut payloads = [0; SLOTS];
         for (i, slot) in self.slots.iter().enumerate() {

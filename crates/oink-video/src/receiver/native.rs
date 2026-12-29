@@ -3,7 +3,7 @@
 
 mod windows;
 use super::assembly::{Assembler, AssemblyCounters, Frame, Output, Packet};
-use super::{CURSOR_SDP_HINT, h264};
+use super::{CURSOR_SDP_HINT, WINDOW_READY_LABEL, WINDOW_READY_MESSAGE, h264};
 use crate::cursor::{CHANNEL_LABEL, CursorInbox, CursorMessage, CursorSample};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oink_foundation::window_share::MAX_SDP_BYTES;
@@ -83,7 +83,7 @@ struct State {
     on_error: ErrorCallback,
     on_cursor: Option<CursorCallback>,
     playback_pressure: watch::Sender<bool>,
-    cursor_reader: Mutex<Option<JoinHandle<()>>>,
+    channel_reader: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct Slot {
@@ -159,16 +159,39 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {
-        let Some(on_cursor) = self.0.on_cursor.clone() else {
-            return;
-        };
         // The driver dispatches OnOpen after this callback returns.
-        if !channel.label().await.is_ok_and(|label| label == CHANNEL_LABEL) {
+        let Ok(label) = channel.label().await else { return };
+        let mut reader = lock(&self.0.channel_reader);
+        if reader.is_some() || self.0.closed.load(Ordering::Acquire) {
             return;
         }
-        let mut reader = lock(&self.0.cursor_reader);
-        if reader.is_none() && !self.0.closed.load(Ordering::Acquire) {
+        if self.0.slots.len() > 1 && label == WINDOW_READY_LABEL {
+            *reader = Some(tokio::spawn(announce_ready(Arc::clone(&self.0), channel)));
+        } else if label == CHANNEL_LABEL
+            && let Some(on_cursor) = self.0.on_cursor.clone()
+        {
             *reader = Some(tokio::spawn(read_cursor(Arc::clone(&self.0), channel, on_cursor)));
+        }
+    }
+}
+
+// A sender can finish ICE before this side can receive SRTP. The reliable
+// channel proves readiness in both directions, including when the tracks are
+// still silent and there is no TrackRemote on which to send RTCP feedback.
+async fn announce_ready(state: Arc<State>, channel: Arc<dyn DataChannel>) {
+    while !state.closed.load(Ordering::Acquire) {
+        tokio::select! {
+            _ = state.stopping.notified() => break,
+            event = channel.poll() => match event {
+                Some(DataChannelEvent::OnOpen) => {
+                    if channel.send(WINDOW_READY_MESSAGE.into()).await.is_err() {
+                        state.fail("could not confirm window receiver readiness");
+                        break;
+                    }
+                }
+                Some(DataChannelEvent::OnClose | DataChannelEvent::OnClosing) | None => break,
+                _ => {}
+            }
         }
     }
 }
@@ -297,7 +320,7 @@ impl Receiver {
             on_error,
             on_cursor,
             playback_pressure: watch::channel(false).0,
-            cursor_reader: Mutex::new(None),
+            channel_reader: Mutex::new(None),
         });
         let mut media_engine = MediaEngine::default();
         media_engine.register_codec(
@@ -430,8 +453,8 @@ impl Receiver {
                 let _ = reader.await;
             }
         }
-        let cursor_reader = lock(&self.state.cursor_reader).take();
-        if let Some(reader) = cursor_reader {
+        let channel_reader = lock(&self.state.channel_reader).take();
+        if let Some(reader) = channel_reader {
             reader.abort();
             let _ = reader.await;
             if let Some(on_cursor) = &self.state.on_cursor {
@@ -457,7 +480,7 @@ impl Drop for Receiver {
                 reader.abort();
             }
         }
-        if let Some(reader) = lock(&self.state.cursor_reader).take() {
+        if let Some(reader) = lock(&self.state.channel_reader).take() {
             reader.abort();
         }
         let connection = Arc::clone(&self.connection);
