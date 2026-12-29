@@ -43,8 +43,9 @@ pub const VIEWER_PLACE_CAPABILITY: &str = "meldow.display-place/1";
 /// The viewer takes a window that is still under the pointer's button, and the
 /// icon of a window's application.
 pub const WINDOW_CARRY_CAPABILITY: &str = "meldow.window-carry/1";
-/// Base64 text of an icon. It has to fit one message of the control lane.
-pub const MAX_ICON_BYTES: usize = 15 * 1024;
+/// Base64 text of an icon. With its session id it has to fit one message of the
+/// control lane, whose content is limited to 15 KiB.
+pub const MAX_ICON_BYTES: usize = 14 * 1024;
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets
 /// a fresh suffix, so an old viewer cannot issue commands for its successor.
