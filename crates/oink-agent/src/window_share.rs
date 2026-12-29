@@ -10,6 +10,7 @@ mod snapshot;
 pub(crate) mod wire;
 use crate::{
     api::{ApiError, ApiEvent, ApiResult, DisplayAvailability, DisplayDirections},
+    config_module::{ConfigChange, Item},
     node::{Node, lock},
     streams::{StreamModule, window_share::WindowStreams},
     threads::input::InputCommand,
@@ -497,6 +498,10 @@ struct Session {
     screen: Option<Arc<Mutex<ExtendedScreen>>>,
     /// Source: the latest requested viewer size. Viewer: the last size sent.
     viewer: Option<ViewerSize>,
+    /// Viewer only: where the picture is, and whether it covers its monitor.
+    picture: Option<(WindowRect, bool)>,
+    /// Source only: the canvas has changed since the extended display was placed.
+    place_again: bool,
     resizing: bool,
     preparing: Option<tokio::task::JoinHandle<()>>,
     input_active: bool,
@@ -513,6 +518,8 @@ impl Session {
             sender: None,
             screen: None,
             viewer: None,
+            picture: None,
+            place_again: false,
             resizing: false,
             preparing: None,
             input_active: false,
@@ -520,6 +527,25 @@ impl Session {
             drag: DragPacer::default(),
             opened: Instant::now(),
         }
+    }
+
+    /// Viewer only: the monitor that shows the picture, unless the source knows it. A picture
+    /// that is on no monitor any more covers none, and the last one stays known.
+    fn new_place(&self, monitors: &[DisplayInfo]) -> Option<ViewerPlace> {
+        let known = self.view.place.as_ref();
+        let (area, covers) = self.picture.filter(|_| {
+            self.view.direction == WindowDirection::Viewer
+                && !self.pending_offer()
+                && matches!(self.view.state, WindowState::Connecting | WindowState::Ready)
+        })?;
+        let place = match monitor_under(monitors, area) {
+            Some(monitor) => ViewerPlace { monitor, covers },
+            None => ViewerPlace {
+                monitor: known?.monitor.clone(),
+                covers: false,
+            },
+        };
+        (known != Some(&place)).then_some(place)
     }
 
     /// Pace local Windows drags before serialization. An old pointer must
@@ -1001,26 +1027,12 @@ impl Owner {
                     session.viewer = Some(size);
                 }
             }
-            Command::ViewerPlace { id, area, covers } if self.apps.active() => self.app_place(id, area, covers),
             Command::ViewerPlace { id, area, covers } => {
-                let known = self.session.as_ref().and_then(|s| s.view.place.as_ref());
-                let Some(place) = self.viewer_place(area, covers, known) else {
-                    return;
-                };
-                let Some(session) = self.session.as_mut().filter(|s| {
-                    s.view.id == id
-                        && s.view.direction == WindowDirection::Viewer
-                        && !s.pending_offer()
-                        && matches!(s.view.state, WindowState::Connecting | WindowState::Ready)
-                        && s.view.place.as_ref() != Some(&place)
-                }) else {
-                    return;
-                };
-                session.view.place = Some(place.clone());
-                let peer = session.view.peer;
-                self.publish();
-                // A source of an earlier version has no use for it.
-                let _ = self.streams.send(peer, &Action::ViewerPlace { id, place });
+                let session = self.session.as_mut().filter(|s| s.view.id == id);
+                if let Some(session) = session.or_else(|| self.apps.session(&id)) {
+                    session.picture = Some((area, covers));
+                    self.tell_places();
+                }
             }
             Command::Resized { id, result } => self.resized(id, result).await,
             Command::Answered { id, result } => {
@@ -1126,15 +1138,28 @@ impl Owner {
             }
         }
     }
-    /// A picture that is on no monitor any more covers none, and the last one stays known.
-    fn viewer_place(&self, area: WindowRect, covers: bool, known: Option<&ViewerPlace>) -> Option<ViewerPlace> {
-        let displays = self.node.link_config().ok()?.local_displays();
-        match monitor_under(&displays.displays, area) {
-            Some(monitor) => Some(ViewerPlace { monitor, covers }),
-            None => known.map(|place| ViewerPlace {
-                monitor: place.monitor.clone(),
-                covers: false,
-            }),
+    /// Viewer only: names the monitors that show the pictures to their sources, after a
+    /// picture has moved or the monitors have changed.
+    fn tell_places(&mut self) {
+        let Ok(own) = self.node.link_config().map(|group| group.local_displays()) else {
+            return;
+        };
+        if let Some(session) = self.session.as_mut()
+            && let Some(place) = session.new_place(&own.displays)
+        {
+            session.view.place = Some(place.clone());
+            let (peer, id) = (session.view.peer, session.view.id.clone());
+            self.publish();
+            // A source of an earlier version has no use for it.
+            let _ = self.streams.send(peer, &Action::ViewerPlace { id, place });
+        }
+        self.tell_app_places(&own.displays);
+    }
+    /// Source only: the monitor that shows the display may stand elsewhere on the canvas now.
+    fn canvas_changed(&mut self) {
+        if let Some(session) = self.session.as_mut().filter(|s| s.screen.is_some()) {
+            session.place_again = true;
+            self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
         }
     }
     async fn receive(&mut self, peer: DeviceId, action: Action) {
@@ -1341,7 +1366,7 @@ impl Owner {
                 screen.monitor() == monitor.as_deref(),
             )
         };
-        if same_mode && same_monitor {
+        if same_mode && same_monitor && !session.place_again {
             return;
         }
         // A window may hang on the pointer. Do not move the display from under it.
@@ -1349,6 +1374,7 @@ impl Owner {
             self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
             return;
         }
+        session.place_again = false;
         session.resizing = true;
         let source = self.node.clone();
         let snapshot = self.handle.snapshot.clone();
@@ -1731,7 +1757,12 @@ pub(crate) fn start(
                         }
                     }
                 },
-                change=changes.next()=>match change {Some(crate::config_module::ConfigChange::Facts{device,capabilities_changed})=>owner.streams.facts_changed(device,capabilities_changed),Some(_)=>{},None=>break},
+                change=changes.next()=>match change {
+                    Some(ConfigChange::Facts{device,capabilities_changed})=>owner.streams.facts_changed(device,capabilities_changed),
+                    Some(ConfigChange::State{items})=>if items.contains(&Item::Layout){owner.canvas_changed()},
+                    Some(ConfigChange::LocalDisplays)=>owner.tell_places(),
+                    Some(_)=>{},None=>break,
+                },
                 event=port.next()=>match event {
                     Some(ModuleEvent::LinkReady{link,peer})=>owner.streams.link_ready(link,peer),
                     Some(ModuleEvent::LinkLost{link,peer,reason})=>owner.streams.link_lost(link,peer,reason),
@@ -2044,6 +2075,48 @@ mod tests {
                 reason: Some("Another share is already open".into())
             })
         );
+    }
+
+    #[test]
+    fn a_picture_that_stays_gets_another_monitor_when_the_monitors_change() {
+        let monitor = |key: &str, x: f64| DisplayInfo {
+            key: key.into(),
+            name: key.into(),
+            bounds: oink_foundation::Rect::new(x, 0., 1000., 1000.),
+            pixel_width: 1000,
+            pixel_height: 1000,
+            reference_extent: None,
+            rotation_deg: 0,
+            is_primary: x == 0.,
+            is_builtin: false,
+            is_virtual: false,
+        };
+        let place = |monitor: &str, covers| ViewerPlace {
+            monitor: monitor.into(),
+            covers,
+        };
+        let (mut view, _) = fixture();
+        view.direction = WindowDirection::Viewer;
+        let mut session = Session::new(view, false);
+        let monitors = [monitor("main", 0.), monitor("left", -1000.)];
+        assert_eq!(session.new_place(&monitors), None);
+        let area = WindowRect {
+            x: -1000.,
+            y: 0.,
+            width: 1000.,
+            height: 1000.,
+        };
+        session.picture = Some((area, true));
+        assert_eq!(session.new_place(&monitors), Some(place("left", true)));
+        session.view.place = session.new_place(&monitors);
+        assert_eq!(session.new_place(&monitors), None);
+        assert_eq!(
+            session.new_place(&[monitor("main", 0.), monitor("other", -1000.)]),
+            Some(place("other", true))
+        );
+        assert_eq!(session.new_place(&monitors[..1]), Some(place("left", false)));
+        session.view.direction = WindowDirection::Source;
+        assert_eq!(session.new_place(&monitors[..1]), None);
     }
 
     fn fixture() -> (WindowSession, WindowInput) {
