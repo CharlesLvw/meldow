@@ -5,9 +5,10 @@ import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { fingerprint } from '../api/identity';
 import type { Device } from '../devices/types';
 import { setLanguage } from '../i18n';
+import type { WindowSession } from '../window-share/types';
 import { useDisplayWorkspace } from '../window-share/useDisplayWorkspace';
 import { distinguishDevices, inventory } from './labels';
-import { DisplayAction, SharingMenu, WorkspaceHeading } from './Workspace';
+import { DisplayAction, SharingMenu, WorkspaceHeading, WorkspaceInspector } from './Workspace';
 import type { ComponentProps } from 'react';
 
 const commands = vi.hoisted(() => ({ pauseAll: vi.fn(), refresh: vi.fn(), grant: vi.fn(), query: vi.fn() }));
@@ -116,6 +117,17 @@ it('never stops the selected card in place of the actual viewer', () => {
   render(<DisplayAction display={display} devices={distinguishDevices(devices)}/>);
   fireEvent.click(screen.getByRole('button', { name: /Stop extending/ }));
   expect(display.stop).toHaveBeenCalledExactlyOnceWith(second.id);
+});
+it('gives the ordinary hint while an extended display has no tile of its own', () => {
+  const quiet = devices.map(d => ({ ...d, speaker: { mode: 'unused' } })) as Device[];
+  const inspector = (session: Pick<WindowSession, 'state'>) => <WorkspaceInspector devices={quiet}
+    visible={[{ id: 'desk', name: 'Desk', x: 0, y: 0, w: 1920, h: 1080, wallpaper: 0 }]} selected={null} layout={null} profiles={null}
+    display={{ ...state(), live: { localDeviceId: local.id, sessions: [session as WindowSession] } }}
+    busy={false} onPick={vi.fn()} onModeChange={vi.fn()}/>;
+  const view = render(inspector({ state: 'connecting' }));
+  expect(screen.getByText('Connecting display')).toBeTruthy();
+  view.rerender(inspector({ state: 'ready' }));
+  expect(screen.getByText('Drag to arrange. Double-click to select a computer.')).toBeTruthy();
 });
 it('keeps local pause separate from the group command and shows each receipt', async () => {
   const onPause = vi.fn();

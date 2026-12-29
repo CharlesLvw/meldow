@@ -202,9 +202,8 @@ export function WorkspaceInspector({ devices, visible, selected, layout, profile
         description: error instanceof LayoutProfileFailure ? profileErrorText(error.problem) : copy.unavailable });
     } finally { setPending(false); lock.current = false; }
   };
-  const footer = <span className="mw-tip">{!visible.length ? '' : busy ? copy.saving : route
-    ? extension ? copy.extensionHint : route.state === 'connecting' ? copy.waiting : copy.restricted
-    : standalone ? copy.empty : copy.moveHint}</span>;
+  const footer = <span className="mw-tip">{!visible.length ? '' : busy ? copy.saving : extension ? copy.extensionHint
+    : route?.state === 'connecting' ? copy.waiting : standalone ? copy.empty : copy.moveHint}</span>;
   if (screen && item) {
     const native = profiles?.snapshot?.native.find(n => n.device === item.key.device)
       ?.screens.find(s => s.screen.display === item.key.display);

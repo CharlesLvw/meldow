@@ -171,6 +171,20 @@ describe('physical and extended displays on one canvas', () => {
     expect(moved[3]).toEqual(extra);
   });
 
+  it('labels the monitor that shows the picture and still moves its whole computer', () => {
+    const input = props();
+    const { container } = render(<Arrangement {...input} selectedId={null} screens={[source, { ...viewer, shows: extension }, extra]}/>);
+    const tile = container.querySelector('[data-screen-kind="extension"]')!;
+    for (const text of ['Extended display', source.name, viewer.name]) {
+      expect(tile.getAttribute('aria-label')).toContain(text);
+      expect(tile.textContent).toContain(text);
+    }
+    start(tile);
+    fireEvent.pointerUp(tile);
+    expect(input.onScreenMove).not.toHaveBeenCalled();
+    expect(input.onScreensChange.mock.lastCall?.[1]).toMatchObject({ label: 'Move Studio' });
+  });
+
   it('keeps the group selection while outlining individually movable screens regardless of order', () => {
     const input = props();
     const view = (screens: Screen[]) => <Arrangement {...input} screens={screens}

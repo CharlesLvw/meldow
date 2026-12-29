@@ -22,7 +22,7 @@ const copy: Record<Language, DisplayCopy> = {
 
 /** The full description is available to assistive technology at every zoom. */
 export function displayTitle(screen: Screen, language: Language): string {
-  const { extension } = screen;
+  const extension = screen.extension ?? screen.shows;
   const text = copy[language];
   if (!extension) return screen.virtual ? `${screen.name} · ${text.virtual}` : screen.name;
   const state = extension.state === 'connecting' ? ` · ${text.connecting}` : '';
@@ -38,11 +38,11 @@ export function ScreenLabel({ screen, language, resolution }: {
   language: Language;
   resolution: string;
 }) {
-  const { extension } = screen;
+  const extension = screen.extension ?? screen.shows;
   const text = copy[language];
   return (
     <span className="scr__label">
-      {screen.virtual && (
+      {(extension || screen.virtual) && (
         <span className="scr__kind" aria-hidden="true">
           <svg viewBox="0 0 20 16" width="18" height="15" fill="none" stroke="currentColor"
             strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round">

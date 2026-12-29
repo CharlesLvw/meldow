@@ -93,6 +93,26 @@ describe('live extended desktops', () => {
         expect(current[3].extension).toEqual(renderTiles([extended])[0].extension);
     });
 
+    it('labels the monitor that shows the picture while the source keeps its display off the canvas', () => {
+        const place = { monitor: 'screen-2', covers: false };
+        const context = (patch: object): DisplaySessions => ({ ...live, sessions: [{ ...session, place, ...patch }] });
+        const current = renderTiles(physical, context({}));
+        expect(current.map(s => s.shows?.sessionId)).toEqual([undefined, session.id, undefined]);
+        expect(current[1].shows).toMatchObject({ sourceName: source.name, viewerName: viewer.name, state: 'ready' });
+        expect(current.some(s => s.extension)).toBe(false);
+        const onViewer = presentScreens(renderLayout(layout(physical), {}), [
+            { ...viewer, group: 'self' }, { ...source, group: 'online' }, second,
+        ], { localDeviceId: viewer.id, sessions: [{ ...session, place, peer: source.id, direction: 'viewer' }] });
+        expect(onViewer.map(s => s.shows)).toEqual(current.map(s => s.shows));
+        // The display of an earlier version has a tile of its own, and only that one is labelled.
+        const earlier = renderTiles([...physical, extended], context({}));
+        expect(earlier.filter(s => s.extension || s.shows).map(s => s.id)).toEqual(['computer:screen-2']);
+        for (const patch of [{ place: null }, { place: { ...place, monitor: 'unknown' } }, { state: 'closed' }, { display: false }]) {
+            expect(renderTiles(physical, context(patch)).some(s => s.shows)).toBe(false);
+        }
+        expect(presentScreens(current, cards).some(s => s.shows)).toBe(false);
+    });
+
     it('ignores identical product names, coordinates and keys belonging to another device', () => {
         const impostor = tile(second.id, 'screen-2', true, 1000);
         expect(renderTiles([...physical, generic, impostor]).every(s => !s.extension)).toBe(true);
