@@ -29,7 +29,8 @@ pub const WINDOWS_SOURCE_CAPABILITY: &str = "meldow.display-source-windows/1";
 /// Independent windows sharing one four-track video transport.
 pub const INDEPENDENT_CAPABILITY: &str = "meldow.independent-windows/1";
 /// The original four-track capability also covers Mac senders that cannot
-/// receive independent windows. A Mac viewer needs this additional agreement.
+/// receive independent windows. A Mac viewer needs this additional agreement,
+/// so the computer that sends the windows offers it as well.
 pub const INDEPENDENT_MAC_VIEWER_CAPABILITY: &str = "meldow.independent-mac-viewer/1";
 /// Tracks per connection are part of the SDP contract, independent of the
 /// number of windows the owner can admit.

@@ -409,7 +409,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
 
 /// Capabilities describe implemented modules. Local projection permission is
 /// enforced by its stream owner so toggling it never requires reconnecting.
-fn application_profile() -> oink_network::negotiation::OfferProfile {
+pub(crate) fn application_profile() -> oink_network::negotiation::OfferProfile {
     let mut profile = oink_network::negotiation::OfferProfile::default();
     profile.capabilities.extend(
         oink_clipboard::negotiation::CAPABILITIES
@@ -475,7 +475,6 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
         profile
             .capabilities
             .push(oink_foundation::window_share::WINDOW_APPS_CAPABILITY.into());
-        #[cfg(target_os = "macos")]
         profile
             .capabilities
             .push(oink_foundation::window_share::INDEPENDENT_MAC_VIEWER_CAPABILITY.into());
@@ -494,32 +493,20 @@ mod tests {
 
     #[test]
     fn independent_window_roles_require_a_test_build_and_companions() {
-        use oink_foundation::window_share::{INDEPENDENT_CAPABILITY, INDEPENDENT_MAC_VIEWER_CAPABILITY};
+        use oink_foundation::window_share as display;
         let user = application_profile();
         let prelogin = offer_profile(Profile::Prelogin.components());
-        for (capability, platform) in [
-            (INDEPENDENT_CAPABILITY, cfg!(any(windows, target_os = "macos"))),
-            (INDEPENDENT_MAC_VIEWER_CAPABILITY, cfg!(target_os = "macos")),
-            (
-                oink_foundation::window_share::WINDOW_RESUME_CAPABILITY,
-                cfg!(any(windows, target_os = "macos")),
-            ),
-            (
-                oink_foundation::window_share::WINDOW_GROUPS_CAPABILITY,
-                cfg!(any(windows, target_os = "macos")),
-            ),
-            (
-                oink_foundation::window_share::WINDOW_CARRY_CAPABILITY,
-                cfg!(any(windows, target_os = "macos")),
-            ),
-            (
-                oink_foundation::window_share::WINDOW_APPS_CAPABILITY,
-                cfg!(any(windows, target_os = "macos")),
-            ),
+        for capability in [
+            display::INDEPENDENT_CAPABILITY,
+            display::INDEPENDENT_MAC_VIEWER_CAPABILITY,
+            display::WINDOW_RESUME_CAPABILITY,
+            display::WINDOW_GROUPS_CAPABILITY,
+            display::WINDOW_CARRY_CAPABILITY,
+            display::WINDOW_APPS_CAPABILITY,
         ] {
             assert_eq!(
                 user.capabilities.iter().any(|id| id == capability),
-                env!("OINK_RELEASE_VERSION").ends_with("-test") && platform,
+                env!("OINK_RELEASE_VERSION").ends_with("-test") && cfg!(any(windows, target_os = "macos")),
             );
             assert!(oink_protocol::v1::registry::CAPABILITIES.contains(&capability));
             assert!(!oink_protocol::v1::registry::BASELINE.contains(&capability));

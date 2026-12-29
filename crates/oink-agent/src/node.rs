@@ -17,6 +17,8 @@ use crate::config::AgentConfig;
 use crate::layout_sync::{Source, Version};
 use crate::threads::input::Environment;
 use anyhow::Context as _;
+#[cfg(test)]
+pub(crate) use assembly::application_profile;
 use oink_clipboard::ClipboardBackend;
 use oink_display::{DisplayBackend, layout::Layout};
 use oink_foundation::{DeviceId, display::DisplayInfo, snapshot::Snapshot};

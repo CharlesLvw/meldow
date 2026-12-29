@@ -654,6 +654,23 @@ mod tests {
         }
     }
 
+    /// A link has only what both computers offer. So each has to offer everything that any direction
+    /// between a Mac and a PC needs, whichever end of it that computer is.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn this_build_offers_what_every_direction_needs() {
+        let offered = Agreement::new(crate::node::application_profile().capabilities).unwrap();
+        for source in [Macos, Windows] {
+            for viewer in [Macos, Windows] {
+                let (policy, link) = (policy(), (source, viewer));
+                let display = policy.supports(source, viewer, &offered);
+                assert_eq!(display, policy.offered(source, viewer), "{link:?}");
+                let windows = policy.independent(source, viewer, &offered);
+                assert_eq!(windows, policy.test_build, "{link:?}");
+            }
+        }
+    }
+
     #[test]
     fn the_old_display_key_capability_alone_never_allows_a_windows_path() {
         let path = r"\\?\DISPLAY#TEST#1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
