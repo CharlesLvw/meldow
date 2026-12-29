@@ -2,6 +2,8 @@
 use std::sync::Mutex;
 
 use oink_agent::backend::PanelAnchor;
+#[cfg(any(windows, test))]
+use oink_foundation::window_share::{ViewerSize, WindowRect};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::shell_policy::{Activation, OpenTrigger, PANEL_HEIGHT, PANEL_WIDTH, View, panel_bounds};
@@ -355,8 +357,26 @@ pub(crate) fn app_placement(
     )
 }
 
+/// How large the picture opens for a window from another computer to keep its
+/// size: that computer fits the window to the picture, at the density it
+/// chooses for this monitor. The first pictures may have another density.
+#[cfg(any(windows, test))]
+pub(crate) fn app_picture(source: WindowRect, monitor: (u32, u32), scale: f64) -> (u32, u32) {
+    let viewer = ViewerSize {
+        width: monitor.0,
+        height: monitor.1,
+        scale,
+        refresh_hz: 0,
+    };
+    let density = f64::from(viewer.display_mode(true).density);
+    (
+        (source.width * density).round() as u32,
+        (source.height * density).round() as u32,
+    )
+}
+
 #[cfg(windows)]
-fn place_app_window(window: &tauri::WebviewWindow, slot: usize, picture: (u32, u32)) -> tauri::Result<()> {
+fn place_app_window(window: &tauri::WebviewWindow, slot: usize, source: WindowRect) -> tauri::Result<()> {
     let monitor = window
         .cursor_position()
         .ok()
@@ -371,7 +391,7 @@ fn place_app_window(window: &tauri::WebviewWindow, slot: usize, picture: (u32, u
     let border = |out: u32, inside: u32| (f64::from(out.saturating_sub(inside)) * relative).round() as u32;
     let (size, offset) = app_placement(
         slot,
-        picture,
+        app_picture(source, (monitor.size().width, monitor.size().height), scale),
         (work.size.width, work.size.height),
         (border(outer.width, client.width), border(outer.height, client.height)),
         scale,
@@ -511,7 +531,7 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     // The person waits for this one under their pointer. It is shown there as
     // soon as it exists, before its page is ready.
     if let Some(share) = session.held {
-        crate::viewer::held::follow(app, label, share, session.geometry);
+        crate::viewer::held::follow(app, label, share, session.geometry.rect);
     }
     #[cfg(windows)]
     let builder = if session.held.is_some() {
@@ -525,7 +545,7 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         crate::viewer::macos::prepare_application(&window, slot, session.geometry.rect);
         #[cfg(windows)]
         if session.held.is_none()
-            && let Err(error) = place_app_window(&window, slot, (session.geometry.width, session.geometry.height))
+            && let Err(error) = place_app_window(&window, slot, session.geometry.rect)
         {
             tracing::warn!(%error, "could not position application window on the selected monitor");
         }
@@ -935,6 +955,22 @@ fn application_windows_preserve_pixels_and_cascade_in_the_work_area() {
         assert!((f64::from(w) / f64::from(h - 66) - 16. / 9.).abs() < 0.002);
     }
     assert_eq!(app_placement(3, (3840, 2160), (480, 360), (12, 38), 2.).0, (468, 322));
+}
+
+#[test]
+fn a_window_from_another_computer_opens_as_large_as_it_is_there() {
+    let source = WindowRect {
+        x: 40.,
+        y: 60.,
+        width: 1200.,
+        height: 800.,
+    };
+    let picture = |monitor, scale| app_picture(source, monitor, scale);
+    assert_eq!(picture((3840, 2160), 1.25), (1200, 800));
+    // For a larger scale the other computer sends two pixels for each point.
+    assert_eq!(picture((3840, 2160), 1.5), (2400, 1600));
+    let opened = app_placement(0, picture((3840, 2160), 1.5), (3840, 2088), (22, 56), 1.5).0;
+    assert_eq!(opened, (2400, 1600 + 66));
 }
 
 #[test]

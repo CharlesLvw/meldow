@@ -4,7 +4,7 @@
 #[cfg(target_os = "macos")]
 use super::macos as native;
 use super::{Entry, Viewers};
-use oink_foundation::window_share::WindowGeometry;
+use oink_foundation::window_share::WindowRect;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -14,7 +14,7 @@ const STEP: Duration = Duration::from_millis(4);
 /// Follows from before the window exists until the person lets go. The thread
 /// of the windows cannot do it: it is busy while it creates a web view, and
 /// Windows shows the window before that is done.
-pub(crate) fn follow(app: &AppHandle, label: &str, share: f64, geometry: WindowGeometry) {
+pub(crate) fn follow(app: &AppHandle, label: &str, share: f64, source: WindowRect) {
     let app = app.clone();
     let label = label.to_owned();
     tauri::async_runtime::spawn_blocking(move || {
@@ -23,7 +23,7 @@ pub(crate) fn follow(app: &AppHandle, label: &str, share: f64, geometry: WindowG
         let mut patience = 25;
         while let Some(held) = is_held(&app, &label) {
             if let Some(point) = hold.wanted(held, native::pointer())
-                && native::hang(&app, &label, point, share, geometry)
+                && native::hang(&app, &label, point, share, source)
             {
                 hold.placed = Some(point);
             }
@@ -102,8 +102,7 @@ pub(crate) fn window_class(label: &str) -> String {
 
 #[cfg(windows)]
 mod native {
-    use super::{corner, window_class};
-    use oink_foundation::window_share::WindowGeometry;
+    use super::{WindowRect, corner, window_class};
     use tauri::{AppHandle, WebviewWindow};
     use windows::Win32::{
         Foundation::{HWND, POINT, RECT},
@@ -130,8 +129,8 @@ mod native {
 
     /// `true` once the window is in its place. Its thread carries this out
     /// even while it creates the web view and runs nothing else.
-    pub(super) fn hang(_: &AppHandle, label: &str, pointer: (f64, f64), share: f64, geometry: WindowGeometry) -> bool {
-        find(label).is_some_and(|window| step(window, pointer, share, geometry))
+    pub(super) fn hang(_: &AppHandle, label: &str, pointer: (f64, f64), share: f64, source: WindowRect) -> bool {
+        find(label).is_some_and(|window| step(window, pointer, share, source))
     }
 
     pub(super) fn find(label: &str) -> Option<HWND> {
@@ -143,7 +142,7 @@ mod native {
     /// gives a window the scale of the monitor that holds most of it, and
     /// another size with that. Placed by the size it has, it would change back
     /// and forth on the border of two scales.
-    pub(super) fn step(window: HWND, pointer: (f64, f64), share: f64, geometry: WindowGeometry) -> bool {
+    pub(super) fn step(window: HWND, pointer: (f64, f64), share: f64, source: WindowRect) -> bool {
         let point = POINT {
             x: pointer.0 as i32,
             y: pointer.1 as i32,
@@ -171,11 +170,12 @@ mod native {
             let border = |pixels: i32| (f64::from(pixels) * relative).round() as u32;
             let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
             let chrome = (border(width - client.right), border(height - client.bottom));
+            let extent = |area: RECT| ((area.right - area.left) as u32, (area.bottom - area.top) as u32);
             let work = monitor.rcWork;
             let (size, _) = crate::shell::app_placement(
                 0,
-                (geometry.width, geometry.height),
-                ((work.right - work.left) as u32, (work.bottom - work.top) as u32),
+                crate::shell::app_picture(source, extent(monitor.rcMonitor), scale),
+                extent(work),
                 chrome,
                 scale,
             );
@@ -267,8 +267,7 @@ mod tests {
 /// A real window, as in the full-screen tests of the viewer.
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{native, window_class};
-    use oink_foundation::window_share::{WindowGeometry, WindowRect};
+    use super::{WindowRect, native, window_class};
     use tao::{
         event_loop::EventLoopBuilder,
         platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows},
@@ -294,21 +293,15 @@ mod windows_tests {
             .build(&event_loop)
             .expect("test window");
         let window = native::find(label).expect("found by its class");
-        let geometry = WindowGeometry {
-            revision: 1,
-            rtp_timestamp: None,
-            rect: WindowRect {
-                x: 0.,
-                y: 0.,
-                width: 640.,
-                height: 400.,
-            },
-            width: 640,
-            height: 400,
+        let source = WindowRect {
+            x: 0.,
+            y: 0.,
+            width: 640.,
+            height: 400.,
         };
         for pointer in [(300., 200.), (420., 260.)] {
             // The last step finds nothing left to do.
-            assert!((0..5).any(|_| native::step(window, pointer, 0.4, geometry)));
+            assert!((0..5).any(|_| native::step(window, pointer, 0.4, source)));
             let point = ((pointer.1 as isize) << 16) | pointer.0 as isize;
             // SAFETY: queries about the live window of this thread.
             unsafe {

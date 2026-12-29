@@ -10,7 +10,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
 };
-use oink_foundation::window_share::{WINDOW_SLOTS, WindowGeometry, WindowRect};
+use oink_foundation::window_share::{WINDOW_SLOTS, WindowRect};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
 fn native_window(window: &WebviewWindow) -> Option<Retained<NSWindow>> {
@@ -106,13 +106,13 @@ pub(super) fn pointer() -> Option<(f64, f64)> {
 }
 
 /// `true` once the window is in its place.
-pub(super) fn hang(app: &AppHandle, label: &str, pointer: (f64, f64), share: f64, geometry: WindowGeometry) -> bool {
+pub(super) fn hang(app: &AppHandle, label: &str, pointer: (f64, f64), share: f64, source: WindowRect) -> bool {
     let Some(window) = app.get_webview_window(label) else {
         return false;
     };
     let (done, placed) = std::sync::mpsc::sync_channel(1);
     crate::app::on_main(app, move |_| {
-        let _ = done.send(place_held(&window, pointer, share, geometry.rect).is_some());
+        let _ = done.send(place_held(&window, pointer, share, source).is_some());
     });
     placed.recv().unwrap_or(false)
 }
