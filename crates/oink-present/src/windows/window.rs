@@ -13,27 +13,31 @@ use anyhow::{Context, Result, bail};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRectRgn, DeleteObject, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_TOP, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY,
-    WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
+    CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassExW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{PCWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("MeldowExtendedDisplayPicture");
 const UPDATE_CLIP: u32 = WM_APP + 2;
+const PREPARE_SOFTWARE: u32 = WM_APP + 3;
 const UNCLIPPED: i32 = -1;
 
 /// The window procedure owns one reference through the window's user data and
 /// clears the flag when the window goes.
 struct Shared {
     alive: AtomicBool,
+    preparing_software: AtomicBool,
     clip: AtomicI32,
     cursor: Option<CursorWindow>,
     bitmap: Mutex<Option<Arc<Bitmap>>>,
@@ -101,6 +105,7 @@ impl PictureWindow {
         };
         let shared = Arc::new(Shared {
             alive: AtomicBool::new(true),
+            preparing_software: AtomicBool::new(false),
             bitmap: Mutex::default(),
             clip: AtomicI32::new(UNCLIPPED),
             cursor,
@@ -150,6 +155,32 @@ impl PictureWindow {
         if let Some((window, overlay)) = self.hwnd().zip(self.shared.cursor.as_ref()) {
             overlay.set_cursor(window, cursor);
         }
+    }
+
+    /// Only the software presenter needs a redirected GDI surface. Ask
+    /// the owner while the picture is still hidden and before sending Ready.
+    pub(super) fn prepare_software_surface(&self) -> Result<()> {
+        let hwnd = self.hwnd().context("the picture window is gone")?;
+        self.shared.preparing_software.store(true, Ordering::Release);
+        let mut result = 0;
+        // SAFETY: only a private message with no pointers goes to the window
+        // owner. The sender runs on the presenter thread and holds no locks.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                PREPARE_SOFTWARE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                2000,
+                Some(&mut result),
+            )
+        };
+        self.shared.preparing_software.store(false, Ordering::Release);
+        if sent.0 == 0 || result != 1 || self.hwnd().is_none() {
+            bail!("the software picture surface could not be prepared");
+        }
+        Ok(())
     }
 
     // The last CPU picture survives an uncover, a resize or a move even if
@@ -270,6 +301,20 @@ extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
+        PREPARE_SOFTWARE => {
+            // Only an armed picture window may change its style. Ignore a
+            // delayed message sent to a handle since reused by another viewer.
+            if !shared_for_message(hwnd).is_some_and(|state| state.preparing_software.swap(false, Ordering::AcqRel)) {
+                return LRESULT(0);
+            }
+            match redirect_software(hwnd) {
+                Ok(()) => LRESULT(1),
+                Err(error) => {
+                    tracing::warn!(%error, "software picture redirection failed");
+                    LRESULT(0)
+                }
+            }
+        }
         UPDATE_CLIP => {
             if let Some(state) = shared_for_message(hwnd) {
                 apply_clip(hwnd, state.clip.load(Ordering::Acquire));
@@ -307,6 +352,29 @@ extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         // SAFETY: default handling of this window's own message.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+// Give GDI its own opaque compositor backing above WebView2. Changing
+// only the extended style leaves WS_DISABLED and input routing untouched.
+fn redirect_software(hwnd: HWND) -> windows::core::Result<()> {
+    // SAFETY: the picture's own window procedure runs this before reveal.
+    // WS_EX_NOPARENTNOTIFY is present from creation, so the old style is nonzero.
+    unsafe {
+        let previous = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if previous == 0 || SetWindowLongPtrW(hwnd, GWL_EXSTYLE, previous | WS_EX_LAYERED.0 as isize) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+        )
     }
 }
 

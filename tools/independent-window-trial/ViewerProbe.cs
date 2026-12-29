@@ -22,9 +22,9 @@ namespace MeldowWindowTrial {
         public int direct_screen_matches;
         public int higher_siblings;
         public int exact_black;
-        public bool tried_layer;
-        public bool layer_enabled;
-        public bool layer_recovered;
+        public bool layered;
+        public int stage_backdrop;
+        public bool content_after_hiding_webview;
         public bool reference_visible;
         public int focus_changes;
         public int picture_clicks;
@@ -83,8 +83,7 @@ namespace MeldowWindowTrial {
         [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint options,uint wait,out UIntPtr result);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,uint cmd);
         [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
-        [DllImport("user32.dll")] static extern int SetWindowLongW(IntPtr h,int index,int style);
-        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr h,uint key,byte alpha,uint flags);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd,int show);
         [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr h,IntPtr rect,bool erase);
         [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr CreateWindowEx(int ex,string cls,string text,int style,int x,int y,int w,int h,IntPtr parent,IntPtr menu,IntPtr inst,IntPtr param);
         [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
@@ -283,14 +282,17 @@ namespace MeldowWindowTrial {
         // This runs only after a failed check. A diagnostic change cannot
         // turn a failed product run into a pass.
         void Diagnose(IntPtr picture,Point center,int slot){
-            report.tried_layer=true;
-            SetWindowLongW(picture,-20,GetWindowLongW(picture,-20)|0x80000);
-            report.layer_enabled=SetLayeredWindowAttributes(picture,0,255,2);
+            report.layered=(GetWindowLongW(picture,-20)&0x80000)!=0;
+            IntPtr parent=GetAncestor(picture,1);
+            EnumChildWindows(parent,delegate(IntPtr h,IntPtr data){
+                if(h!=picture&&GetAncestor(h,1)==parent&&Owned(h)&&IsWindowVisible(h))ShowWindowAsync(h,0);
+                return true;
+            },IntPtr.Zero);
             InvalidateRect(picture,IntPtr.Zero,false);
             Thread.Sleep(500);
             DwmFlush();
             int n,dark;
-            report.layer_recovered=ReadCenter(center,slot,out n,out dark)&&n>=21;
+            report.content_after_hiding_webview=ReadCenter(center,slot,out n,out dark)&&n>=21;
             // SS_WHITERECT on a temporary non-activating test window.
             IntPtr reference=CreateWindowEx(0x8000088,"STATIC","",unchecked((int)0x90000006),center.X-48,center.Y-48,96,96,
                 IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
@@ -322,12 +324,14 @@ namespace MeldowWindowTrial {
                     if(Matches(picture,new Point(r.W/2,r.H/2),i)>=21)report.child_matches++;
                     if(GetWindow(picture,3)!=IntPtr.Zero)report.higher_siblings++;
                     report.direct_screen_checks++;
-                    if(report.direct_screen_checks>=40){
+                    if(report.direct_screen_checks-report.direct_screen_matches>=4){
                         Diagnose(picture,center,i);
                         Require(false,"no_stable_matching_video");
                     }
                     IntPtr dc=GetDC(IntPtr.Zero);
-                    if(GetPixel(dc,center.X,center.Y)==0)report.exact_black++;
+                    uint color=GetPixel(dc,center.X,center.Y);
+                    if(color==0)report.exact_black++;
+                    if(color==0x80808)report.stage_backdrop++;
                     ReleaseDC(IntPtr.Zero,dc);
                     if(Matches(IntPtr.Zero,center,i)<21){consecutive=0;return false;}
                     report.direct_screen_matches++;

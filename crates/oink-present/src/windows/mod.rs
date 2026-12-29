@@ -238,6 +238,7 @@ impl<'a> Pipeline<'a> {
                 // The independent windows share an answer and have no separate
                 // page receiver. Reuse the native surface, timing and input path.
                 drop(Decoder::<Meta>::software((640, 360)).context("software H.264 presenter startup failed")?);
+                window.prepare_software_surface()?;
                 tracing::warn!(%error, "using the software H.264 window presenter");
                 None
             }
