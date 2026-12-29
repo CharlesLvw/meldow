@@ -14,10 +14,14 @@ use std::{
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
-        Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+        Capture::{
+            Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+            GraphicsCaptureItem, GraphicsCaptureSession,
+        },
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         SizeInt32,
     },
+    Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
     Win32::{
         Foundation::HWND,
         Graphics::{
@@ -82,7 +86,13 @@ impl Capture {
         // SAFETY: a window that has gone by now fails the call.
         let item: GraphicsCaptureItem = unsafe { factory.CreateForWindow(window)? };
         let size = item.Size()?;
-        Self::start(device, item, size, true)
+        // The session accepts the wish for no line in any case, so only this answer tells. Windows 10
+        // does not know the question.
+        let access = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless);
+        let access = access.and_then(|request| request.join());
+        let mut capture = Self::start(device, item, size, true)?;
+        capture.marked = access.ok() != Some(AppCapabilityAccessStatus::Allowed);
+        Ok(capture)
     }
 
     fn start(device: &ID3D11Device, item: GraphicsCaptureItem, size: SizeInt32, window: bool) -> Result<Self> {
@@ -98,7 +108,7 @@ impl Capture {
         );
         // On newer Windows, let the capture worker pace displays faster than 60 Hz.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
-        let marked = session.SetIsBorderRequired(false).is_err();
+        let _ = session.SetIsBorderRequired(false);
 
         // Coalesce wakes, never queue pictures on a callback thread or block
         // it on the encoder. Neither callback retains its event source.
@@ -124,7 +134,7 @@ impl Capture {
             device: direct,
             size,
             window,
-            marked,
+            marked: false,
         };
         capture.session.StartCapture()?;
         Ok(capture)
@@ -134,18 +144,10 @@ impl Capture {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Whether Windows draws a line along the edge of what is captured. Windows 10 always does. The
-    /// pictures of a window do not have it, those of its monitor do.
+    /// Whether Windows draws a line along the edge of the captured window. Its own pictures do not
+    /// have it, those of its monitor do.
     pub(super) fn marked(&self) -> bool {
         self.marked
-    }
-
-    /// As on Windows 10.
-    #[cfg(test)]
-    pub(super) fn mark(&mut self) -> Result<()> {
-        self.session.SetIsBorderRequired(true)?;
-        self.marked = true;
-        Ok(())
     }
 
     /// The largest picture there is room for. At first that is the window.

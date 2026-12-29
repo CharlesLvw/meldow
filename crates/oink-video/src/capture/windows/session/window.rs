@@ -897,8 +897,7 @@ mod tests {
         Ok(format!("{pictures} pictures a second, {changed} changed"))
     }
 
-    /// The colours on the monitor in the middle of each edge of a window. If
-    /// Windows marks what is captured, that is seen there.
+    /// The colours on the monitor in the middle of each edge of a window.
     fn edges(x: i32, y: i32) -> [u32; 4] {
         let (width, height) = (SIZE.0 as i32, SIZE.1 as i32);
         // SAFETY: the monitor's device context is released after its last use.
@@ -932,13 +931,15 @@ mod tests {
         until(&mut worker, alone)?;
         assert!(worker.screen.is_none());
         let quiet = still(&mut worker, || {})?;
+        // What Windows says about its line along the edge is true.
+        let marked = worker.capture.as_ref().is_some_and(Capture::marked);
+        assert_eq!(edges(left, 0).iter().any(|colour| *colour != GREEN), marked);
         let look = Instant::now();
         worker.look()?;
         let look = look.elapsed();
 
         let mut popup = menu(WS_POPUP, (left + 40, 50, 100, 60), window.hwnd());
         let opened = until(&mut worker, with_menu(40..140, 50..110)).context("a menu")?;
-        let border = edges(left, 0);
         let mut purple = true;
         let beside = still(&mut worker, || {
             purple = !purple;
@@ -966,7 +967,7 @@ mod tests {
         until(&mut worker, alone).context("the window alone")?;
         note(&format!(
             "RAN: {NAME}: there after {} ms, gone after {} ms, a list after {} ms, a move after {} ms, a look {} us; \
-             the window alone {quiet}, beside a menu that changes {beside}; edges on the monitor {border:x?}",
+             the window alone {quiet}, beside a menu that changes {beside}; a line along the edge: {marked}",
             opened.as_millis(),
             closed.as_millis(),
             cut.as_millis(),
@@ -999,10 +1000,7 @@ mod tests {
         let neighbour = plain_window(left - 260, 260);
         let _other = menu(WS_POPUP, (left - 160, 280, 100, 60), neighbour.hwnd());
         let (mut worker, mut second) = (share(&window)?, share(&neighbour)?);
-        // Newer systems leave out the line around a captured window, Windows 10 never does.
-        worker.capture.as_mut().context("no capture")?.mark()?;
         until(&mut worker, with_menu(40..140, 50..110)).context("a menu")?;
-        let marked = edges(left, 260);
         until(&mut second, with_menu(100..200, 20..80)).context("a menu of another shared window")?;
         assert!(worker.screen.is_some() && second.screen.is_some());
 
@@ -1014,10 +1012,7 @@ mod tests {
         let closing = soon(move || front.close());
         let back = until(&mut worker, with_menu(40..140, 50..110)).context("no window in front any more")?;
         closing.join().expect("the window has gone");
-        note(&format!(
-            "RAN: {NAME}: the menu is back after {} ms, edges on the monitor {marked:x?}",
-            back.as_millis()
-        ));
+        note(&format!("RAN: {NAME}: the menu is back after {} ms", back.as_millis()));
         Ok(())
     }
 }
