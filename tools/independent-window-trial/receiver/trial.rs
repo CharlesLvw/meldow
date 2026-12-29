@@ -18,6 +18,79 @@ use std::{
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+// Only predefined stage names and eight-digit error codes leave this process.
+// Never emit raw errors, SDP, paths, labels or machine details.
+#[derive(Clone, Default, serde::Serialize)]
+struct Diagnostics {
+    steps: Vec<&'static str>,
+    failed_at: Option<&'static str>,
+    reason: Option<&'static str>,
+    hresult: Option<String>,
+}
+
+static DIAG: Mutex<Diagnostics> = Mutex::new(Diagnostics {
+    steps: Vec::new(),
+    failed_at: None,
+    reason: None,
+    hresult: None,
+});
+static FAILED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn mark(step: &'static str) {
+    let mut diag = DIAG.lock().unwrap();
+    if diag.steps.len() < 96 && diag.failed_at.is_none() {
+        diag.steps.push(step);
+    }
+}
+
+pub(crate) fn failure(step: &'static str, error: &str) {
+    let mut diag = DIAG.lock().unwrap();
+    if diag.failed_at.is_some() {
+        return;
+    }
+    diag.failed_at = Some(step);
+    diag.hresult = error.split("0x").skip(1).find_map(|suffix| {
+        let digits = suffix.get(..8)?;
+        if digits.as_bytes().iter().all(u8::is_ascii_hexdigit)
+            && !suffix.as_bytes().get(8).is_some_and(u8::is_ascii_hexdigit)
+        {
+            Some(format!("0x{}", digits.to_ascii_uppercase()))
+        } else {
+            None
+        }
+    });
+    let known = [
+        ("no Direct3D 11 video device", "d3d11_device"),
+        ("graphics device has no video support", "d3d11_video_device"),
+        ("graphics context has no video support", "d3d11_video_context"),
+        ("cannot be shared with the decoder", "d3d11_multithread"),
+        ("Media Foundation is unavailable", "mf_startup"),
+        ("COM could not be initialized", "com_startup"),
+        ("H.264 decoder is not installed", "h264_unavailable"),
+        ("H.264 decoder refused the graphics device", "h264_gpu_binding"),
+        ("H.264 decoder refused the stream type", "h264_type"),
+        ("H.264 decoder refused its NV12", "h264_nv12"),
+        ("H.264 decoder", "h264_decode"),
+        ("swap chain", "swap_chain"),
+        ("could not be drawn", "video_processor"),
+        ("could not be presented", "present"),
+        ("not start in time", "presenter_timeout"),
+        ("qa-gpu", "gpu_initialize"),
+        ("qa-decoder", "decoder_initialize"),
+        ("qa-output", "output_initialize"),
+        ("viewer window closed", "window_closed"),
+        ("window video offer", "offer"),
+        ("window video answer", "answer"),
+        ("slot already attached", "slot_taken"),
+        ("permission", "permission"),
+        ("WebView", "webview"),
+    ];
+    diag.reason = known
+        .into_iter()
+        .find_map(|(text, code)| error.contains(text).then_some(code));
+    FAILED.notify_one();
+}
+
 const FRAME: Duration = Duration::from_micros(16_667);
 
 #[derive(Default, Clone, Copy, serde::Serialize)]
@@ -64,6 +137,7 @@ pub(crate) fn sample(label: &str, value: Rate) {
 
 #[derive(Default, serde::Serialize)]
 struct Report {
+    diagnostics: Diagnostics,
     answered: bool,
     ready: [bool; 4],
     focused: [bool; 4],
@@ -181,6 +255,10 @@ pub(crate) fn start(app: &AppHandle) {
         let mut report = Report::default();
         let result = tokio::time::timeout(Duration::from_secs(130), serve(&app, &out, tx, rx, &mut report)).await;
         let ok = matches!(result, Ok(Ok(())));
+        if !ok {
+            failure(report.stage, "");
+        }
+        report.diagnostics = DIAG.lock().unwrap().clone();
         report.rates = *RATES.lock().unwrap();
         let _ = fs::write(
             out.join("receiver-summary.json"),
@@ -226,14 +304,20 @@ async fn serve(
     let mut tick = tokio::time::interval(FRAME);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ready = false;
+    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut index = [0_usize; 4];
     loop {
         tokio::select! {
+            _ = FAILED.notified() => anyhow::bail!("trial stage failed"),
+            _ = tokio::time::sleep_until(startup_deadline), if !ready => {
+                failure("startup_timeout", "");
+                anyhow::bail!("no presentation")
+            }
             control = rx.recv() => match control {
                 Some(Control::Answer(sdp)) => {
                     ensure!(!report.answered);
                     report.stage="answer";
-                    sender.answer(sdp).await?;
+                    sender.answer(sdp).await.inspect_err(|error| failure("apply_answer",&format!("{error:#}")))?;
                     report.answered=true;
                     sessions[0].offer_sdp = None;
                     sessions[0].state = WindowState::Ready;
@@ -267,6 +351,10 @@ async fn serve(
                     if !report.stopped[i] {
                         report.stopped[i]=true;
                         sender.stop_slot(i);
+                    }
+                    if !ready {
+                        failure("closed_before_ready","");
+                        anyhow::bail!("premature viewer close");
                     }
                     if report.stopped.iter().all(|x|*x){ break; }
                 }
