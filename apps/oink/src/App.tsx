@@ -7,6 +7,7 @@ import { inTauri } from './api/transport';
 import { buttonLoadingMark } from './brand/Brand';
 import { presentControls, resourceAction } from './devices/project';
 import { useGrant } from './settings/useGrant';
+import { hasFileProvider } from './permissions/fileProvider';
 import { DeviceList } from './devices/DeviceList';
 import { PauseGlyph } from './devices/icons';
 import { SideContextMenu, type SideContextMenuProps } from './devices/DeviceMenu';
@@ -610,6 +611,7 @@ export function App() {
     const enableFileProvider = async () => { if (await fileProvider.ask()) await api.openFileProviderEnable(); };
     useEffect(() => agent.onEvent(event => {
         if (event.type !== 'file_provider_required') return;
+        if (!hasFileProvider(agent.get().fileProvider)) return true;
         toast.warning({ id: 'file-provider-required', title: tr('需要启用文件提供服务'),
             action: { label: tr('启用'), onClick: () => { void enableFileProvider().catch(error =>
                 toast.danger({ title: tr('启用文件提供服务'), description: problemText(error instanceof ApiFailure ? error.problem.code : 'unavailable') })); } } });

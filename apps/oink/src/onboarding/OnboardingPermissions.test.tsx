@@ -67,6 +67,8 @@ it('lists the file service only in a build that ships it', () => {
   const { view, props } = fixture(); const { rerender } = render(view());
   // The self-signed package has no File Provider, and reopening Meldow brings none.
   expect(labels()).not.toContain('File Provider');
+  props.perms = { ...missing, files: 'unknown' }; rerender(view());
+  expect(labels()).not.toContain('File Provider');
   props.perms = { ...missing, files: 'denied' }; rerender(view());
   expect(labels()).toContain('File Provider');
   expect(screen.getByRole('button', { name: 'Enable' })).toBeTruthy();

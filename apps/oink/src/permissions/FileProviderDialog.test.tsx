@@ -69,6 +69,18 @@ describe('File Provider explainer', () => {
     expect(screen.queryByRole('dialog', {name:'Enable File Provider'})).toBeNull();
   });
 
+  it.each([null, 'checking', 'unsupported'] as const)('never prompts for an unconfirmed file service (%s)', async state => {
+    const notice = vi.spyOn(toast, 'warning').mockImplementation(() => undefined as never);
+    agent.adopt('fileProvider', state && {state,needed:false,opening:false,detail:null});
+    const { container } = render(<App/>);
+    fireEvent.click(container.querySelector('[data-action="settings"]')!);
+    act(() => agent.receive({type:'file_provider_required'}));
+    expect(notice).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-item="perm-files"]')).toBeNull();
+    expect(container.querySelector('[data-item="uninstall"]')).toBeNull();
+    expect(enable).not.toHaveBeenCalled();
+  });
+
   it('adopts enabled-domain events after a pending query without an enable click', async () => {
     let finish!: (status: FileProviderStatus) => void;
     vi.mocked(api.fileProviderStatus).mockImplementation(() => new Promise(resolve => { finish = resolve; }));

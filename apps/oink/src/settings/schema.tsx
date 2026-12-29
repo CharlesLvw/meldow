@@ -1,4 +1,5 @@
 import { tr } from '../i18n';
+import { hasFileProvider } from '../permissions/fileProvider';
 import { Icon } from 'oink-ui';
 import type { ReactNode } from 'react';
 import type { Platform } from '../window/DesktopWindow';
@@ -372,7 +373,7 @@ export function settingsIndex(
 ) {
     const sponsor = offers.sponsor ?? false;
     const reports = offers.reports ?? reportChoiceOffered(state.report);
-    const fileService = state.fileProvider?.state !== 'unsupported';
+    const fileService = hasFileProvider(state.fileProvider);
     const arrangement = state.layoutProfiles?.devices.find(d => d.device === state.overview?.this_device.id);
     const shortcuts = [
         ...SHORTCUTS.filter(s => !s.only || s.only === platform),

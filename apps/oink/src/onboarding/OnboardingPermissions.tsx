@@ -51,6 +51,8 @@ export function OnboardingPermissions({ preferences, perms, onGrant, onOpenSetti
   const guide = useGuidedGrants(ORDER, perms, grant);
   const describe = (p: (typeof PERMS)[number]) => guide.step?.id !== p.id || p.id === 'files' ? permissionProblem(p.id, perms[p.id]) ?? tr(p.desc)
     : guide.step.alert ? tr('在弹出的系统提示里点「允许」') : tr('按系统设置旁边的小窗操作，完成后会自动回到 Meldow');
+  const visible = PERMS.filter(({ id }) => perms[id] !== 'not_required' && perms[id] !== 'unsupported'
+    && !(id === 'files' && perms.files === 'unknown'));
   const done = PERMS.every(p => ['granted', 'not_required', 'unsupported'].includes(perms[p.id]));
   const [ask, setAsk] = useState(false);
   const [launch, setLaunch] = useState(() => initialLaunch(preferences.launchStatus));
@@ -102,7 +104,7 @@ export function OnboardingPermissions({ preferences, perms, onGrant, onOpenSetti
               <Switch aria-label={tr('开机自动启动')} checked={launch ?? false} disabled={launch === null || saving || preferences.launchStatus?.state === 'unavailable'} onChange={value => { touched.current = true; setLaunch(value); }} />
             </PermissionRow>
             {/* A row is left out when this Mac or this build gives it nothing to act on. */}
-            {PERMS.filter(p => perms[p.id] !== 'not_required' && perms[p.id] !== 'unsupported').map(p => (
+            {visible.map(p => (
               <PermissionRow key={p.id} className="ob-perms__row" aria-current={guide.step?.id === p.id ? 'step' : undefined} label={tr(p.label)} description={describe(p)}>
                 <PermissionControl id={p.id} state={perms[p.id]} grant={{ ...grant, grant: async id => guide.single(id) }} quiet/>
               </PermissionRow>

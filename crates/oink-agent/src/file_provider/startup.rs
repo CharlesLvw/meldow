@@ -214,6 +214,25 @@ fn installed_backend(home: &Path, data: &Path, executable: &Path) -> bool {
         && data.canonicalize().is_ok_and(|actual| actual == data)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProviderInstallation {
+    Absent,
+    OutsideInstallation,
+    Installed,
+}
+
+fn provider_installation(home: &Path, data: &Path, executable: &Path) -> ProviderInstallation {
+    // An unpacked self-signed build also lacks the manager. Its location
+    // cannot turn an optional component into a failed installation.
+    if !package_has_provider(&executable.with_file_name(oink_clipboard::file_provider::MANAGER_NAME)) {
+        ProviderInstallation::Absent
+    } else if installed_backend(home, data, executable) {
+        ProviderInstallation::Installed
+    } else {
+        ProviderInstallation::OutsideInstallation
+    }
+}
+
 fn with_verified_host(
     state: Option<LaunchState>,
     verify: impl FnOnce() -> anyhow::Result<()>,
@@ -228,22 +247,22 @@ fn with_verified_host(
 pub(crate) fn prepare(data: &Path) -> anyhow::Result<Option<Worker>> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME unavailable"))?;
     let executable = std::env::current_exe()?;
-    // Isolated instances and bare development executables never manipulate the
-    // installed provider's namespace. The registered manager is required by macOS.
-    if !installed_backend(Path::new(&home), data, &executable) {
-        set_failure(Some(
-            "File Provider requires the installed Meldow app and its default data directory.".into(),
-        ));
-        oink_clipboard::file_provider::block_after_startup_failure();
-        return Ok(None);
-    }
-    // Remote files reach such a package as plain files. The gate closes as it
-    // does after a failed launch, and the status says unsupported, not error.
-    if !package_has_provider(&executable.with_file_name(oink_clipboard::file_provider::MANAGER_NAME)) {
-        ABSENT.store(true, std::sync::atomic::Ordering::Release);
-        tracing::info!("this package has no File Provider; remote files arrive as plain files");
-        oink_clipboard::file_provider::block_after_startup_failure();
-        return Ok(None);
+    match provider_installation(Path::new(&home), data, &executable) {
+        ProviderInstallation::Absent => {
+            ABSENT.store(true, std::sync::atomic::Ordering::Release);
+            tracing::info!("this package has no File Provider; remote files arrive as plain files");
+            oink_clipboard::file_provider::block_after_startup_failure();
+            return Ok(None);
+        }
+        ProviderInstallation::OutsideInstallation => {
+            // A copied manager or an isolated instance may never manage the installed domain.
+            set_failure(Some(
+                "File Provider requires the installed Meldow app and its default data directory.".into(),
+            ));
+            oink_clipboard::file_provider::block_after_startup_failure();
+            return Ok(None);
+        }
+        ProviderInstallation::Installed => {}
     }
     // Choose and persist Reset before identity generation. The expensive native
     // work runs independently of IPC/window startup, while clipboard's gate
@@ -557,6 +576,27 @@ mod tests {
         std::fs::remove_file(&manager).unwrap();
         std::fs::write(&manager, b"").unwrap();
         assert!(package_has_provider(&manager));
+    }
+
+    #[test]
+    fn unpacked_app_without_a_manager_is_unsupported_even_outside_applications() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let data = home.join("isolated-store");
+        let macos = home.join("Downloads/Meldow Test.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let backend = macos.join("meldow-backend");
+        std::fs::write(&backend, b"").unwrap();
+        assert_eq!(
+            provider_installation(&home, &data, &backend),
+            ProviderInstallation::Absent
+        );
+        std::fs::write(macos.join(oink_clipboard::file_provider::MANAGER_NAME), b"").unwrap();
+        assert_eq!(
+            provider_installation(&home, &data, &backend),
+            ProviderInstallation::OutsideInstallation
+        );
+        assert!(!data.exists());
     }
 
     #[test]

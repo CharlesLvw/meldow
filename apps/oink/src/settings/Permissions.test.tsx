@@ -16,7 +16,7 @@ beforeAll(() => {
   HTMLElement.prototype.scrollTo = () => {};
   vi.spyOn(backend, 'cacheUsage').mockResolvedValue([]);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); agent.adopt('fileProvider', null); });
 it.each(['en','zh-Hans'])('shows default-off external forwarding only on Windows and searches it in %s', language => {
   setLanguage(language);
   const set=vi.fn();
@@ -198,6 +198,7 @@ describe('applicable independent permission rows', () => {
   });
   it.each(['en', 'zh-Hans'] as const)('shows the file recovery fault with a restart instruction in %s', language => {
     setLanguage(language);
+    agent.adopt('fileProvider', { state: 'error', needed: false, opening: false, detail: null });
     const { container } = render(view({ ...initial, files: 'restart_required' }));
     const row = container.querySelector('[data-item="perm-files"]')!;
     expect(row.textContent).toContain(language === 'en' ? 'File service is unavailable. Reopen Meldow.' : '文件服务不可用，请重新打开 Meldow');
@@ -309,6 +310,7 @@ describe('applicable independent permission rows', () => {
   });
   it.each(['en', 'zh-Hans'] as const)('shares onboarding row and button layout in %s', language => {
     setLanguage(language);
+    agent.adopt('fileProvider', { state: 'not_enabled', needed: true, opening: false, detail: null });
     const { container } = render(view({ ...initial, network: 'not_determined', files: 'not_granted' }));
     const rows = container.querySelectorAll('[data-item^="perm-"]');
     expect(rows.length).toBe(5);
