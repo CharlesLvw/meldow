@@ -1177,6 +1177,7 @@ impl Owner {
             action,
             Action::AppOffer { .. }
                 | Action::AppReleased { .. }
+                | Action::AppMinimized { .. }
                 | Action::AppIcon { .. }
                 | Action::AppVisibility { .. }
                 | Action::AppResume { .. }
@@ -1348,6 +1349,7 @@ impl Owner {
             | Action::RequestDisplay { .. }
             | Action::AppOffer { .. }
             | Action::AppReleased { .. }
+            | Action::AppMinimized { .. }
             | Action::AppIcon { .. }
             | Action::AppVisibility { .. }
             | Action::AppResume { .. } => {}

@@ -331,6 +331,9 @@ impl WindowStreams {
             Action::AppOffer { held: Some(_), .. } if outbound => self.window_carry(peer, true),
             Action::AppOffer { .. } => self.independent(peer, outbound),
             Action::AppReleased { .. } | Action::AppIcon { .. } => self.window_carry(peer, outbound),
+            Action::AppMinimized { .. } => {
+                self.independent(peer, outbound) && self.agreed(peer, display::WINDOW_APPS_CAPABILITY)
+            }
             Action::AppResume { .. } => self.resume_peer(peer).is_some(),
             Action::AppVisibility { .. } => self.independent(peer, !outbound),
             Action::ViewerPlace { .. } => self.agreed(peer, display::VIEWER_PLACE_CAPABILITY),

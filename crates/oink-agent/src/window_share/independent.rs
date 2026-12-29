@@ -163,6 +163,9 @@ struct App {
     resize_after: Option<Instant>,
     #[cfg(any(target_os = "macos", windows))]
     missing_since: Option<Instant>,
+    /// The source only: what has become of it at the viewer since it was minimized here.
+    #[cfg(any(target_os = "macos", windows))]
+    minimized: source::Minimized,
     #[cfg(any(target_os = "macos", windows))]
     probe_at: Instant,
 }
@@ -188,8 +191,16 @@ impl App {
             #[cfg(any(target_os = "macos", windows))]
             missing_since: None,
             #[cfg(any(target_os = "macos", windows))]
+            minimized: Default::default(),
+            #[cfg(any(target_os = "macos", windows))]
             probe_at: Instant::now(),
         }
+    }
+
+    /// The viewer's window looks like this now. True when it was out of sight and is back.
+    fn viewed(&mut self, visible: bool, focused: bool) -> bool {
+        let before = self.visibility.replace((visible, focused));
+        visible && matches!(before, Some((false, _)))
     }
 
     /// The person lets go of the window where the pointer is now. A viewer that has no window
@@ -484,13 +495,18 @@ impl Owner {
         {
             return;
         }
+        let peer = view.peer;
         // Store intent before posting. Recovery must replay the latest
         // visibility (in particular a restore), not the last successful send.
-        app.visibility = Some((visible, focused));
+        // A window that is told to go away can still report itself visible once.
+        if app.viewed(visible, focused) && std::mem::take(&mut app.session.view.minimized) {
+            let view = app.session.view.clone();
+            self.publish_app(&view);
+        }
         if self.apps.recovery.is_none()
             && self
                 .streams
-                .send(view.peer, &Action::AppVisibility { id, visible, focused })
+                .send(peer, &Action::AppVisibility { id, visible, focused })
                 .is_err()
         {
             self.interrupted_control().await;
@@ -719,8 +735,10 @@ impl Owner {
         match action {
             Action::AppResume { ticket, reply, .. } => self.confirm_window(index, ticket, reply),
             Action::Input { .. } if self.apps.recovery.is_some() => {}
+            #[cfg(any(target_os = "macos", windows))]
             Action::AppVisibility { visible, focused, .. } if self.apps.recovery.is_some() && sending => {
-                self.apps.windows[index].visibility = Some((visible, focused));
+                let app = &mut self.apps.windows[index];
+                app.minimized.back |= app.viewed(visible, focused);
             }
             Action::Close { reason, .. } => {
                 tracing::info!(slot=?independent_slot(&id),failed=reason.is_some(),"remote independent window close");
@@ -735,6 +753,12 @@ impl Owner {
                 let app = &mut self.apps.windows[index];
                 app.let_go(|| self.node.input_backend().cursor_position().ok());
                 let view = app.session.view.clone();
+                self.publish_app(&view);
+            }
+            Action::AppMinimized { .. } if !sending => {
+                let view = &mut self.apps.windows[index].session.view;
+                view.minimized = true;
+                let view = view.clone();
                 self.publish_app(&view);
             }
             Action::AppIcon { png, .. } if !sending => {
@@ -879,6 +903,17 @@ mod tests {
         // A second release finds nothing in the hand and keeps the place.
         assert!(!app.let_go(|| None));
         assert_eq!(app.session.view.released, Some(place));
+    }
+    #[test]
+    fn the_viewers_window_is_back_only_after_it_was_out_of_sight() {
+        let mut app = App::new(slot(0));
+        // The first report, and one that crosses with the message that the window is minimized.
+        assert!(!app.viewed(true, true));
+        assert!(!app.viewed(true, false));
+        assert!(!app.viewed(false, false));
+        assert!(app.viewed(true, false));
+        assert!(!app.viewed(true, true));
+        assert_eq!(app.visibility, Some((true, true)));
     }
     #[test]
     fn late_blur_and_close_do_not_retire_the_front_window() {

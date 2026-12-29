@@ -4,7 +4,10 @@
 //! A frame here is in the units of this desktop: points on a Mac, pixels on
 //! Windows. The viewer gets to know it in points, see [`Standing`].
 use super::*;
-use oink_video::{WindowSender, capture};
+use oink_video::{
+    WindowSender,
+    capture::{self, Absence},
+};
 mod drag;
 pub(super) use drag::Grab;
 
@@ -12,6 +15,8 @@ const UNAVAILABLE: &str = "independent_unavailable: the window is no longer avai
 const LIMIT: &str = "independent_limit: return a window before sending another";
 const CONNECTING: &str = "independent_connecting: waiting for the first window";
 const WATCH: Duration = Duration::from_millis(250);
+/// How often the unseen screen is searched for windows that nobody has sent there.
+const LOOK: Duration = Duration::from_secs(1);
 // On a Mac a Space or Stage Manager transition briefly changes or removes AX frames.
 // Withdraw input immediately. A single empty snapshot cannot retire a session.
 const WINDOW_GRACE: Duration = Duration::from_secs(3);
@@ -27,6 +32,22 @@ struct Updates {
 /// that of the screen, and how many places the window is away from the corner.
 #[cfg(windows)]
 pub(super) type Parked = (WindowRect, WindowRect, u32);
+
+/// What the viewer makes of a window that is minimized here.
+#[derive(Default)]
+pub(super) struct Minimized {
+    /// It has heard of it, and its own window goes away.
+    told: bool,
+    /// That one is back, so this one must not stay away.
+    pub(super) back: bool,
+}
+
+impl Minimized {
+    /// The viewer hears of it once, until the window has been seen again.
+    fn tell(&mut self, send: impl FnOnce() -> bool) {
+        self.told = self.told || send();
+    }
+}
 
 /// A window as it stands on this desktop, `scale` units of which make one point.
 struct Standing {
@@ -69,6 +90,10 @@ pub(super) struct Source {
     /// The displays of this computer around whose far corner the unseen screen was placed.
     monitors: Vec<DisplayInfo>,
     watch: Instant,
+    /// When to look for new windows of the shared applications.
+    look_at: Instant,
+    /// Windows that the viewer does not show and that could not leave the unseen screen.
+    stuck: Vec<WindowInfo>,
     /// A dragged window on its way to the screen.
     placing: Option<drag::Placing>,
     /// The window that the person still holds over the viewer.
@@ -231,6 +256,8 @@ impl Source {
             groups: Vec::new(),
             monitors: Vec::new(),
             watch: Instant::now(),
+            look_at: Instant::now(),
+            stuck: Vec::new(),
             placing: None,
             held: None,
             opened_by_drag,
@@ -281,18 +308,21 @@ impl Source {
         let sender = self.sender(&view.id);
         let win = view.source_window.clone();
         let display = self.marker.geometry.rect;
-        let _ = tokio::task::spawn_blocking(move || {
+        let left = tokio::task::spawn_blocking(move || {
             if let Some(sender) = sender {
                 sender.stop_slot(slot);
             }
-            if let Some(rect) = original
-                && capture::observed_window(&win).is_some_and(|w| on_screen(w.rect, display))
-                && !capture::restore_window(&win, rect)
-            {
-                tracing::warn!(slot, "original window unavailable during return");
-            }
+            // Also one that is minimized or hidden there. It would open where nobody sees it.
+            original.is_none_or(|home| {
+                !capture::window_info(&win).is_some_and(|w| on_screen(w.rect, display))
+                    || capture::restore_window(&win, home)
+            })
         })
         .await;
+        if !left.unwrap_or_default() {
+            tracing::warn!(slot, "original window unavailable during return");
+            self.stuck.push(view.source_window.clone());
+        }
         if last_in_group && let Some(index) = self.group_index(&view.id) {
             self.groups.remove(index).sender.close().await;
         }
@@ -314,10 +344,34 @@ impl Source {
     }
 }
 
-/// Whether a window that is `missing` on the unseen screen will not come back to it. Windows knows
-/// for certain that one no longer exists.
-fn gone(missing: Duration, exists: bool, observed_elsewhere: bool) -> bool {
-    (cfg!(windows) && !exists) || (missing >= WINDOW_GRACE && (!exists || observed_elsewhere))
+/// Whether a window that is `missing` on the unseen screen will not come back to it. Without an
+/// absence it has been seen elsewhere. Windows knows for certain that one no longer exists.
+fn gone(missing: Duration, absence: Option<Absence>) -> bool {
+    match absence {
+        Some(Absence::Minimized | Absence::Unclear) => false,
+        Some(Absence::Closed) if cfg!(windows) => true,
+        _ => missing >= WINDOW_GRACE,
+    }
+}
+
+/// Where a window belongs that an application has opened on the unseen screen: a step inside the
+/// place of its first window. None for one of the `known` windows, each given with its place, and
+/// for those of other applications.
+fn home_beside(window: &WindowInfo, known: &[(WindowInfo, Option<WindowRect>)]) -> Option<WindowRect> {
+    const STEP: f64 = 24.;
+    if known.iter().any(|(other, _)| same_window(other, window)) {
+        return None;
+    }
+    // Some programs start a process for every window.
+    let first = known
+        .iter()
+        .find_map(|(other, home)| home.filter(|_| other.pid == window.pid || other.app_name == window.app_name))?;
+    Some(WindowRect {
+        x: first.x + STEP,
+        y: first.y + STEP,
+        width: window.rect.width.min(first.width - STEP),
+        height: window.rect.height.min(first.height - STEP),
+    })
 }
 
 fn contains(r: WindowRect, x: f64, y: f64) -> bool {
@@ -674,6 +728,43 @@ impl Owner {
         Ok(())
     }
 
+    /// What a shared application opens on the unseen screen, another document for example, goes to
+    /// the viewer like the first window. When it cannot, it goes to a screen that is seen.
+    async fn share_new_window(&mut self) {
+        let Some(source) = self.apps.source.as_mut() else {
+            return;
+        };
+        source.look_at = Instant::now() + LOOK;
+        let (peer, display) = (source.marker.peer, source.marker.geometry.rect);
+        let shared = self.apps.windows.iter();
+        let shared = shared.map(|app| (app.session.view.source_window.clone(), app.original));
+        let stuck = source.stuck.iter().map(|window| (window.clone(), None));
+        let known: Vec<_> = shared.chain(stuck).collect();
+        let found = tokio::task::spawn_blocking(move || {
+            let window = capture::window_on(display, |window| home_beside(window, &known).is_some())?;
+            let home = home_beside(&window, &known)?;
+            Some((window, home))
+        })
+        .await;
+        let Some((window, home)) = found.ok().flatten() else {
+            return;
+        };
+        let Err(error) = self.send_app(peer, window.id, window.pid).await else {
+            if let Some(app) = self.apps.windows.last_mut() {
+                app.original = Some(home);
+            }
+            return;
+        };
+        tracing::info!(?error, "a new window of a shared application stays on this computer");
+        let left = window.clone();
+        let moved = tokio::task::spawn_blocking(move || capture::restore_window(&left, home)).await;
+        if !moved.unwrap_or_default()
+            && let Some(source) = self.apps.source.as_mut()
+        {
+            source.stuck.push(window);
+        }
+    }
+
     /// The viewer shows a window under the icon of its application. It follows
     /// the offer, as both together can exceed one message. A window works
     /// without it.
@@ -720,7 +811,7 @@ impl Owner {
             }
             Action::AppVisibility { visible, focused, .. } => {
                 let session_id = v.id.clone();
-                app.visibility = Some((visible, focused));
+                app.minimized.back |= app.viewed(visible, focused);
                 let display_frame = visible && app.missing_since.is_none();
                 if visible {
                     app.probe_at = Instant::now();
@@ -946,6 +1037,12 @@ impl Owner {
                 self.publish_app(&self.apps.source.as_ref().unwrap().marker);
             }
         }
+        // A new window may still hang on the pointer, for example a tab that becomes one.
+        let looks = self.apps.source.as_ref().is_some_and(|source| source.look_at <= now);
+        if looks && !self.apps.windows.is_empty() && !self.apps.negotiating() && !button_held(&self.node) {
+            self.share_new_window().await;
+            return;
+        }
         // Never run every application's AX query back-to-back on the
         // signaling owner. Check one due window per tick; the earliest
         // deadline also gives each background window a turn. A dragged window has
@@ -962,7 +1059,8 @@ impl Owner {
             .map(|(i, _)| i);
         if let Some(index) = due_index {
             let app = &mut self.apps.windows[index];
-            let idle = matches!(app.visibility, Some((false, _))) || app.missing_since.is_some();
+            let idle =
+                matches!(app.visibility, Some((false, _))) || (app.missing_since.is_some() && !app.minimized.back);
             app.probe_at = now + if idle { Duration::from_secs(1) } else { WATCH };
             if let Err(error) = self.refresh_window(index).await {
                 let id = self.apps.windows[index].session.view.id.clone();
@@ -981,7 +1079,11 @@ impl Owner {
         let app = &mut self.apps.windows[index];
         let v = &app.session.view;
         let size = app.session.viewer?;
-        if matches!(app.visibility, Some((false, _))) || app.resize_after.is_none_or(|at| at > Instant::now()) {
+        // One that is away would not move along with the screen.
+        if matches!(app.visibility, Some((false, _)))
+            || app.missing_since.is_some()
+            || app.resize_after.is_none_or(|at| at > Instant::now())
+        {
             return None;
         }
         let monitor = v.place.as_ref().map(|place| place.monitor.as_str());
@@ -1046,9 +1148,10 @@ impl Owner {
             .ok_or_else(|| Some(request::INTERRUPTED.into()))?;
         let group = &mut source.groups[group_index];
         let old = v.source_window.clone();
+        let back = app.minimized.back;
         #[cfg(windows)]
         let parked = app.parked;
-        let (observed, exists) = tokio::task::spawn_blocking(move || {
+        let (observed, absence) = tokio::task::spawn_blocking(move || {
             let mut observed = capture::observed_window(&old);
             // Before another size, which keeps the lower right corner. A window that does not go
             // is not asked again.
@@ -1072,11 +1175,14 @@ impl Owner {
                     observed = capture::observed_window(&old);
                 }
             }
-            let exists = observed.is_some() || capture::window_still_exists(&old);
-            (observed, exists)
+            let absence = observed.is_none().then(|| capture::absence(&old));
+            if back && absence == Some(Absence::Minimized) {
+                capture::unminimize_window(&old);
+            }
+            (observed, absence)
         })
         .await
-        .unwrap_or((None, true));
+        .unwrap_or((None, Some(Absence::Unclear)));
         let on_display = observed.as_ref().is_some_and(|w| on_screen(w.rect, display));
         let now = Instant::now();
         if !on_display {
@@ -1086,21 +1192,24 @@ impl Owner {
                 app.resize_after = Some(now + WATCH);
             }
             let missing = app.missing_since.map(|since| now.saturating_duration_since(since));
-            if gone(missing.unwrap_or_default(), exists, observed.is_some()) {
+            if gone(missing.unwrap_or_default(), absence) {
                 // Respect a deliberate move home. A vanished window must
                 // never be restored on a subsequently reused window number.
-                app.original = None;
-                tracing::info!(slot, exists, "independent window closed or returned by source");
+                // A hidden one still has to leave the unseen screen.
+                if absence != Some(Absence::Hidden) {
+                    app.original = None;
+                }
+                tracing::info!(slot, ?absence, "independent window closed or returned by source");
                 return Err(None);
+            }
+            if absence == Some(Absence::Minimized) && !back {
+                // An earlier viewer cannot be told and keeps the still picture.
+                let action = Action::AppMinimized { id: v.id.clone() };
+                app.minimized.tell(|| self.streams.send(v.peer, &action).is_ok());
             }
             if missing.is_none() {
                 app.missing_since = Some(now);
-                tracing::info!(
-                    slot,
-                    exists,
-                    observed = observed.is_some(),
-                    "independent window observation suspended"
-                );
+                tracing::info!(slot, ?absence, "independent window observation suspended");
                 s.input_active = false;
                 app.point = None;
                 let id = v.id.clone();
@@ -1111,6 +1220,7 @@ impl Owner {
             return Ok(());
         }
         let window = observed.expect("on-screen observation has bounds");
+        app.minimized = Minimized::default();
         #[cfg(windows)]
         if let Some(place) = place {
             app.parked = Some((window.rect, display, place));
@@ -1233,13 +1343,73 @@ mod tests {
 
     #[test]
     fn one_missing_sample_or_a_shelved_but_live_window_does_not_close_the_track() {
-        assert!(!gone(WATCH, true, true));
-        assert!(!gone(Duration::from_secs(90), true, false));
-        assert!(gone(WINDOW_GRACE, true, true));
-        assert!(gone(WINDOW_GRACE, false, false));
+        let elsewhere = None;
+        assert!(!gone(WATCH, elsewhere));
+        assert!(gone(WINDOW_GRACE, elsewhere));
+        for absence in [Absence::Unclear, Absence::Minimized] {
+            assert!(!gone(Duration::from_secs(90), Some(absence)));
+        }
+        // A program can hide its window for a moment, or for good in the notification area.
+        assert!(!gone(WATCH, Some(Absence::Hidden)));
+        assert!(gone(WINDOW_GRACE, Some(Absence::Hidden)));
+        assert!(gone(WINDOW_GRACE, Some(Absence::Closed)));
         // A Mac can lose sight of a window for a moment. On Windows it is closed.
-        assert_eq!(gone(Duration::ZERO, false, false), cfg!(windows));
-        assert!(!gone(Duration::ZERO, true, false));
+        assert_eq!(gone(Duration::ZERO, Some(Absence::Closed)), cfg!(windows));
+    }
+
+    #[test]
+    fn a_minimized_window_is_told_once_and_comes_back_once() {
+        let mut app = sent((1, 0), "Sample", rect(0., 0., 640., 480.), 1.);
+        app.viewed(true, true);
+        let mut messages = 0;
+        let mut look = |app: &mut App, arrives| {
+            app.minimized.tell(|| {
+                messages += 1;
+                arrives
+            });
+            messages
+        };
+        // The first message is lost with its connection.
+        assert_eq!([false, true, true].map(|arrives| look(&mut app, arrives)), [1, 2, 2]);
+        // The viewer's window goes away, and later the person brings it back.
+        for (visible, back) in [(true, false), (false, false), (true, true), (true, true)] {
+            app.minimized.back |= app.viewed(visible, false);
+            assert_eq!(app.minimized.back, back);
+        }
+        assert_eq!(look(&mut app, true), 2);
+        // It has been seen here again, and is minimized once more.
+        app.minimized = Minimized::default();
+        assert_eq!(look(&mut app, true), 3);
+        assert!(!app.minimized.back);
+    }
+
+    #[test]
+    fn a_new_window_of_a_shared_application_is_found_once_and_belongs_beside_the_first() {
+        let window = |id, pid, application: &str, rect| WindowInfo {
+            id,
+            pid,
+            app_name: application.into(),
+            title: String::new(),
+            rect,
+        };
+        let unseen = |width, height| rect(5000., 3000., width, height);
+        let place = rect(200., 100., 900., 700.);
+        let mut known = vec![
+            (window(1, 10, "Editor", unseen(800., 600.)), Some(place)),
+            // Still on its way.
+            (window(2, 20, "Browser", unseen(800., 600.)), None),
+        ];
+        let second = window(3, 10, "Editor", unseen(400., 1300.));
+        assert_eq!(home_beside(&second, &known), Some(rect(224., 124., 400., 676.)));
+        let process = window(4, 11, "Editor", unseen(1600., 300.));
+        assert_eq!(home_beside(&process, &known), Some(rect(224., 124., 876., 300.)));
+        for other in [window(5, 20, "Browser", place), window(6, 30, "Terminal", place)] {
+            assert_eq!(home_beside(&other, &known), None);
+        }
+        assert_eq!(home_beside(&known[0].0, &known), None);
+        // Whether it went to the viewer or could not leave the unseen screen.
+        known.push((second.clone(), None));
+        assert_eq!(home_beside(&second, &known), None);
     }
 
     #[test]

@@ -33,6 +33,11 @@ pub(crate) enum Action {
     AppReleased {
         id: String,
     },
+    /// Source → viewer: the person minimized the window. The viewer's goes away with it. Once
+    /// that one is back, `AppVisibility` brings this one back too.
+    AppMinimized {
+        id: String,
+    },
     /// Source → viewer: the icon of the window's application.
     AppIcon {
         id: String,
@@ -85,6 +90,7 @@ impl Action {
             Self::RequestDisplay { id }
             | Self::AppOffer { id, .. }
             | Self::AppReleased { id }
+            | Self::AppMinimized { id }
             | Self::AppIcon { id, .. }
             | Self::AppResume { id, .. }
             | Self::AppVisibility { id, .. }
@@ -116,7 +122,7 @@ impl Action {
                         && sdp.as_deref().is_none_or(valid_sdp)
                         && held.is_none_or(valid_hold)
                 }
-                Self::AppReleased { id } => independent_slot(id).is_some(),
+                Self::AppReleased { id } | Self::AppMinimized { id } => independent_slot(id).is_some(),
                 Self::AppIcon { id, png } => independent_slot(id).is_some() && valid_icon(png),
                 Self::AppResume { id, ticket, .. } => independent_slot(id).is_some() && valid_session_id(ticket),
                 Self::AppVisibility { id, .. } => independent_slot(id).is_some(),
@@ -348,9 +354,14 @@ mod tests {
         for held in [-0.1, 1.1, f64::NAN] {
             assert!(encode(&offer(Some(held))).is_err());
         }
-        let released = Action::AppReleased { id: id.clone() };
-        assert_eq!(decode(encode(&released).unwrap()).unwrap(), released);
-        assert!(encode(&Action::AppReleased { id: "a".repeat(32) }).is_err());
+        // These are about a single window, never about a display.
+        let named = |id: String| [Action::AppReleased { id: id.clone() }, Action::AppMinimized { id }];
+        for action in named(id.clone()) {
+            assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        }
+        for action in named("a".repeat(32)) {
+            assert!(encode(&action).is_err());
+        }
     }
 
     #[test]

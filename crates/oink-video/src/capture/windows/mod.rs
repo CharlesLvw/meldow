@@ -18,9 +18,9 @@ pub(crate) use session::start_sender_display;
 pub use session::{CaptureSession, start_display, start_window};
 pub use wgc::captures_menus;
 pub use window::{
-    ensure_window_focus, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
-    restore_window, window_at_point, window_geometry, window_info, window_info as shown_window, window_scale,
-    window_still_exists, windows,
+    absence, ensure_window_focus, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
+    restore_window, unminimize_window, window_at_point, window_geometry, window_info, window_info as shown_window,
+    window_on, window_scale, windows,
 };
 
 use super::{ReturnOutcome, ReturnedWindows};

@@ -7,7 +7,7 @@
 mod placement;
 
 use super::duplication::Dpi;
-use crate::capture::geometry_at_scale;
+use crate::capture::{Absence, geometry_at_scale};
 use anyhow::{Context, Result, bail};
 use oink_foundation::window_share::{WindowGeometry, WindowInfo, WindowRect};
 use oink_vdisplay::window::{cloaked, enabled, identity, switchable, top_level};
@@ -330,6 +330,20 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
     Ok(windows.take(256).collect())
 }
 
+/// An application window on the monitor `display` that is `wanted`. Its own dialog may disable it.
+pub fn window_on(display: WindowRect, wanted: impl Fn(&WindowInfo) -> bool) -> Option<WindowInfo> {
+    let _dpi = Dpi::enter().ok()?;
+    let monitor = Monitor::under(display)?;
+    top_level().ok()?.into_iter().find_map(|hwnd| {
+        let (pid, _) = switchable(hwnd)?;
+        // SAFETY: a read-only query.
+        if unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) } != monitor.handle {
+            return None;
+        }
+        describe(hwnd, pid, app_name(hwnd, &program(pid)?)).filter(&wanted)
+    })
+}
+
 /// Refresh metadata only for the original window and owning process.
 pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
     let _dpi = Dpi::enter().ok()?;
@@ -345,6 +359,7 @@ pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
 
 /// The window as it can be seen right now. A window that its own dialog
 /// disables is still observed, or nobody could answer that dialog.
+/// Without one, [`absence`] says why.
 pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
     let hwnd = owned(window)?;
     // SAFETY: a read-only query.
@@ -355,8 +370,34 @@ pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
     window_info(window)
 }
 
-pub fn window_still_exists(window: &WindowInfo) -> bool {
+pub(super) fn window_still_exists(window: &WindowInfo) -> bool {
     owned(window).is_some()
+}
+
+/// Asks Windows, never the program.
+pub fn absence(window: &WindowInfo) -> Absence {
+    let Some(hwnd) = owned(window) else {
+        return Absence::Closed;
+    };
+    // Also one that its program has hidden after that. It can come back in the same way.
+    if is_minimized(hwnd) {
+        return Absence::Minimized;
+    }
+    // SAFETY: a read-only query.
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        Absence::Unclear
+    } else {
+        Absence::Hidden
+    }
+}
+
+/// Brings a minimized window back to where it was, without activating it. Its program is not
+/// waited for.
+pub fn unminimize_window(window: &WindowInfo) {
+    if let Some(hwnd) = owned(window).filter(|&hwnd| is_minimized(hwnd)) {
+        // SAFETY: a request posted to the window's own thread.
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+    }
 }
 
 /// The application window that a click here reaches. A menu, a drop-down list,
@@ -649,7 +690,7 @@ mod tests {
     use super::*;
     use oink_vdisplay::window::application;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, SW_SHOWMINNOACTIVE, WINDOW_EX_STYLE, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        DestroyWindow, SW_HIDE, SW_SHOWMINNOACTIVE, WINDOW_EX_STYLE, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
@@ -674,6 +715,8 @@ mod tests {
         assert!(windows().expect("window list").iter().all(|w| w.id != window.id));
 
         let screen = Monitor::of(test.hwnd()).expect("monitor");
+        assert_eq!(window_on(screen.bounds, |w| w.id == window.id).as_ref(), Some(&window));
+        assert_eq!(window_on(screen.bounds, |_| false), None);
         let home = move_window_to_display(&window, screen.bounds).expect("parked window");
         assert_eq!(home, window.rect);
         let place = |rect: WindowRect| placement::corner((rect.width, rect.height), screen.work);
@@ -700,16 +743,30 @@ mod tests {
         assert!(restore_window(&window, home));
         assert_eq!(window_info(&window).unwrap().rect, home);
 
-        // SAFETY: a request for the test's own window, which stays inactive.
-        let _ = unsafe { ShowWindowAsync(test.hwnd(), SW_SHOWMINNOACTIVE) };
-        assert!(wait(MOVE, || observed_window(&window).is_none()));
-        assert!(window_still_exists(&window) && !resize_window(&window, home.width, home.height));
+        let become_absent = |state, why: Absence| {
+            // SAFETY: a request for the test's own window, which stays inactive.
+            let _ = unsafe { ShowWindowAsync(test.hwnd(), state) };
+            assert!(wait(MOVE, || observed_window(&window).is_none()));
+            assert_eq!(absence(&window), why);
+        };
+        become_absent(SW_SHOWMINNOACTIVE, Absence::Minimized);
+        unminimize_window(&window);
+        assert!(wait(MOVE, || observed_window(&window).is_some_and(|w| w.rect == home)));
+        become_absent(SW_SHOWMINNOACTIVE, Absence::Minimized);
+        assert!(!resize_window(&window, home.width, home.height));
         assert_eq!(window_info(&window).unwrap().rect.y, home.y);
         assert_eq!(move_window_to_display(&window, screen.bounds).unwrap(), home);
         assert_eq!(observed_window(&window).unwrap().rect, place(home));
+        // As a program does that goes on in the notification area. Its window returns unseen.
+        become_absent(SW_HIDE, Absence::Hidden);
+        assert!(restore_window(&window, home));
+        assert_eq!(absence(&window), Absence::Hidden);
+        let (now, _) = borders(test.hwnd()).expect("a hidden window");
+        assert!((now.x - home.x).abs() < 32. && (now.y - home.y).abs() < 32., "{now:?}");
 
         test.close();
-        assert!(!window_still_exists(&window) && window_info(&window).is_none());
+        assert_eq!(absence(&window), Absence::Closed);
+        assert!(window_info(&window).is_none());
         note(&format!("RAN: {NAME}"));
     }
 

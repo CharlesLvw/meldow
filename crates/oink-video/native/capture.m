@@ -441,6 +441,13 @@ char *oink_window_icon_png(uint32_t windowID, int32_t expectedPID, uint32_t edge
     }
 }
 
+static NSDictionary *window_object(NSDictionary *record, CGRect frame) {
+    return @{ @"id": record[(id)kCGWindowNumber], @"pid": record[(id)kCGWindowOwnerPID],
+        @"app_name": bounded_string(record[(id)kCGWindowOwnerName], 1024),
+        @"title": bounded_string(record[(id)kCGWindowName], 4096),
+        @"rect": rect_object(frame) };
+}
+
 // WindowServer snapshots are cheap enough to poll during a drag. Do not
 // enumerate every application's AX windows or restart a shareable-content
 // enumeration on the input path. Capture rechecks both IDs with ScreenCaptureKit.
@@ -456,18 +463,18 @@ static char *window_json(NSDictionary *record, OinkWindowFrameSource source) {
         AXUIElementRef owner = NULL, target = NULL;
         CGRect document;
         if (copy_ax_window(wid, pid, &owner, &target, &document, NULL)) {
+            // A minimized window keeps its frame, but nobody sees it.
+            BOOL away = source == OinkRequireApplicationFrame && ax_bool(target, kAXMinimizedAttribute);
             frame = document;
             CFRelease(target);
             CFRelease(owner);
+            if (away) return NULL;
         } else if (source == OinkRequireApplicationFrame) {
             // Never mistake a Stage Manager thumbnail for a user drag home.
             return NULL;
         }
     }
-    return json_string(@{ @"id": @(wid), @"pid": @(pid),
-        @"app_name": bounded_string(record[(id)kCGWindowOwnerName], 1024),
-        @"title": bounded_string(record[(id)kCGWindowName], 4096),
-        @"rect": rect_object(frame) }, NULL);
+    return json_string(window_object(record, frame), NULL);
 }
 
 char *oink_window_info(uint32_t windowID, int32_t expectedPID) {
@@ -486,6 +493,38 @@ char *oink_window_observed(uint32_t windowID, int32_t expectedPID) {
 char *oink_window_shown(uint32_t windowID, int32_t expectedPID) {
     @autoreleasepool {
         return window_json(owned_window_record(windowID, expectedPID), OinkServerFrame);
+    }
+}
+
+// The windows of applications that stand on the display rectangle right now,
+// also their dialogs and pop-ups. No application is asked.
+char *oink_windows_on(double x, double y, double width, double height) {
+    @autoreleasepool {
+        CGRect display = CGRectMake(x, y, width, height);
+        NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        NSMutableArray *windows = [NSMutableArray array];
+        for (NSDictionary *record in list) {
+            CGRect frame;
+            if (record_rect(record, &frame)
+                && CGRectContainsPoint(display, CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame)))
+                && shareable_record(record)) [windows addObject:window_object(record, frame)];
+        }
+        return json_string(windows, NULL);
+    }
+}
+
+// A window that a person opens and closes, not a dialog, a sheet or a palette.
+bool oink_window_is_standard(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        AXUIElementRef app = NULL, window = NULL;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return false;
+        CFTypeRef subrole = NULL;
+        AXUIElementCopyAttributeValue(window, kAXSubroleAttribute, &subrole);
+        BOOL standard = subrole && CFEqual(subrole, kAXStandardWindowSubrole);
+        if (subrole) CFRelease(subrole);
+        CFRelease(window); CFRelease(app);
+        return standard;
     }
 }
 
@@ -534,6 +573,26 @@ char *oink_window_at_point(double x, double y) {
             return window_json(target, OinkServerFrame);
         }
         return NULL;
+    }
+}
+
+bool oink_window_minimized(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        AXUIElementRef app = NULL, window = NULL;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return false;
+        BOOL minimized = ax_bool(window, kAXMinimizedAttribute);
+        CFRelease(window); CFRelease(app);
+        return minimized;
+    }
+}
+
+// Out of the Dock again, without bringing its application to the front.
+void oink_window_unminimize(uint32_t windowID, int32_t expectedPID) {
+    @autoreleasepool {
+        AXUIElementRef app = NULL, window = NULL;
+        if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return;
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanFalse);
+        CFRelease(window); CFRelease(app);
     }
 }
 

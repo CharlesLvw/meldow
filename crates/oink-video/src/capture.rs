@@ -52,6 +52,18 @@ pub struct CaptureCounters {
 pub type FrameCallback = Arc<dyn Fn(EncodedFrame) + Send + Sync>;
 pub type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Why a window cannot be seen right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absence {
+    Closed,
+    Minimized,
+    /// Its program has taken it off the desktop and goes on without it, for example in the
+    /// notification area. Only Windows tells.
+    Hidden,
+    /// It is on another desktop, or its program does not answer.
+    Unclear,
+}
+
 #[cfg(any(target_os = "macos", windows, test))]
 fn normalized_cursor(rect: WindowRect, x: f64, y: f64) -> Option<(u16, u16)> {
     let x = (x - rect.x) / rect.width;
@@ -165,6 +177,10 @@ mod platform {
         fn oink_window_observed(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_shown(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_still_exists(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_minimized(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_unminimize(window: u32, expected_pid: i32);
+        fn oink_windows_on(x: f64, y: f64, width: f64, height: f64) -> *mut c_char;
+        fn oink_window_is_standard(window: u32, expected_pid: i32) -> bool;
         fn oink_window_ensure_focus(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
         fn oink_window_focus(window: u32, expected_pid: i32, activate: bool) -> bool;
         fn oink_window_resize(window: u32, expected_pid: i32, width: f64, height: f64) -> bool;
@@ -596,6 +612,7 @@ mod platform {
 
     /// Return the original application's current AX frame. A transient
     /// WindowServer thumbnail or a failed AX lookup is not a resize.
+    /// Without one, [`absence`] says why.
     pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
         if !window.valid() {
             return None;
@@ -615,10 +632,35 @@ mod platform {
             .filter(|info| info.id == window.id && info.pid == window.pid)
     }
 
-    /// Probe identity without assuming that Accessibility can currently respond.
-    pub fn window_still_exists(window: &WindowInfo) -> bool {
-        // SAFETY: Only plain IDs are passed to a read-only WindowServer query.
-        window.valid() && unsafe { oink_window_still_exists(window.id, window.pid) }
+    /// Does not assume that Accessibility can currently respond.
+    pub fn absence(window: &WindowInfo) -> Absence {
+        // SAFETY: Only plain IDs are passed to read-only queries.
+        unsafe {
+            if !oink_window_still_exists(window.id, window.pid) {
+                Absence::Closed
+            } else if oink_window_minimized(window.id, window.pid) {
+                Absence::Minimized
+            } else {
+                Absence::Unclear
+            }
+        }
+    }
+
+    /// Brings a minimized window back to where it was, without activating it.
+    pub fn unminimize_window(window: &WindowInfo) {
+        // SAFETY: The native code checks the window ID against its owning process.
+        unsafe { oink_window_unminimize(window.id, window.pid) }
+    }
+
+    /// An application window on `display` that is `wanted`. Only of those the program is asked.
+    pub fn window_on(display: WindowRect, wanted: impl Fn(&WindowInfo) -> bool) -> Option<WindowInfo> {
+        // SAFETY: Plain values go in. The result is either null or a native-owned string transferred once.
+        let json = unsafe { take_string(oink_windows_on(display.x, display.y, display.width, display.height)) }?;
+        let windows: Vec<WindowInfo> = serde_json::from_str(&json).ok()?;
+        windows.into_iter().find(|window| {
+            // SAFETY: Only plain IDs are passed to a read-only query.
+            window.valid() && wanted(window) && unsafe { oink_window_is_standard(window.id, window.pid) }
+        })
     }
 
     /// Raise only the selected window, if needed. Its frame must still
@@ -1053,10 +1095,10 @@ pub(crate) fn start_sender_display(
 }
 #[cfg(target_os = "macos")]
 pub use platform::{
-    CaptureSession, VirtualDisplay, activate_window, application_icon_png, ensure_window_focus, is_extended_display,
-    left_drag_point, move_window_to_display, observed_window, resize_window, restore_window, screenshot, shown_window,
-    start_display, start_window, window_at_point, window_focused, window_geometry, window_info, window_scale,
-    window_still_exists, windows,
+    CaptureSession, VirtualDisplay, absence, activate_window, application_icon_png, ensure_window_focus,
+    is_extended_display, left_drag_point, move_window_to_display, observed_window, resize_window, restore_window,
+    screenshot, shown_window, start_display, start_window, unminimize_window, window_at_point, window_focused,
+    window_geometry, window_info, window_on, window_scale, windows,
 };
 
 #[cfg(windows)]
@@ -1064,10 +1106,10 @@ pub use platform::{
 mod platform;
 #[cfg(windows)]
 pub use platform::{
-    CaptureSession, VirtualDisplay, application_icon_png, captures_menus, display_key, ensure_window_focus,
+    CaptureSession, VirtualDisplay, absence, application_icon_png, captures_menus, display_key, ensure_window_focus,
     is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
-    restore_window, shown_window, start_display, start_window, window_at_point, window_geometry, window_info,
-    window_scale, window_still_exists, windows,
+    restore_window, shown_window, start_display, start_window, unminimize_window, window_at_point, window_geometry,
+    window_info, window_on, window_scale, windows,
 };
 #[cfg(windows)]
 pub(crate) use platform::{CursorSampler, start_sender_display};
