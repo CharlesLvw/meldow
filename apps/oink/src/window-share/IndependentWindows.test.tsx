@@ -72,7 +72,6 @@ beforeEach(() => {
   });
   vi.spyOn(windowShare, 'independentWindows').mockResolvedValue(choices);
   vi.spyOn(windowShare, 'independentWindowIcons').mockResolvedValue([]);
-  vi.spyOn(windowShare, 'independentWindowMenus').mockResolvedValue(true);
   vi.spyOn(api, 'displayDriverStatus').mockResolvedValue(driver('installed', true));
   vi.spyOn(windowShare, 'independentSend').mockImplementation(async (peer, win) => { publish({ ...item(win), peer }); return null; });
   vi.spyOn(windowShare, 'stop').mockImplementation(async id => {
@@ -102,7 +101,6 @@ it.each([
   render(<Workspace platform={source} devices={source === 'win' ? fromPc : [mac, target]} testBuild/>);
   await click(tr('独立窗口'));
   await screen.findByRole('button', { name: tr('发送「{0}」', choices[0].title) });
-  expect(screen.queryByText(/Windows 11 24H2/)).toBeNull();
   expect(windowShare.independentSend).not.toHaveBeenCalled();
   expect(windowShare.independentStart).not.toHaveBeenCalled();
   expect(windowShare.start).not.toHaveBeenCalled();
@@ -271,18 +269,6 @@ it('asks who can take the windows of a Windows source again once its hardware ha
   await act(async () => checked([{ peer: peerMac.id, give: available, show: hidden }]));
   await click('Separate windows');
   expect(await screen.findByRole('button', { name: 'Send Notes 1' })).toBeTruthy();
-});
-
-it.each([
-  ['en', 'On this version of Windows, menus and pop-ups are missing from the picture. Windows 11 24H2 and later include them.'],
-  ['zh-Hans', '这个 Windows 版本投过去的画面里没有下拉菜单和弹出窗口，Windows 11 24H2 起才有。'],
-] as const)('says in the picker that menus stay behind on older versions of Windows in %s', async (language, text) => {
-  setLanguage(language);
-  pcCanGive();
-  vi.mocked(windowShare.independentWindowMenus).mockResolvedValue(false);
-  render(<Workspace platform="win" devices={fromPc}/>);
-  await click(tr('独立窗口'));
-  expect(await screen.findByText(text)).toBeTruthy();
 });
 
 it('keeps a receiving Mac out of source mode until its final window closes', async () => {
@@ -493,13 +479,6 @@ it('passes only the exact session ID when requesting cleanup of a new empty disp
   const call = vi.spyOn(transport, 'call').mockResolvedValue(true);
   await expect(windowShare.independentStopEmpty(host.id)).resolves.toBe(true);
   expect(call).toHaveBeenCalledExactlyOnceWith({ method: 'independent_stop_empty', params: { session_id: host.id } });
-});
-
-it('asks the local shell whether the picture includes menus', async () => {
-  vi.mocked(windowShare.independentWindowMenus).mockRestore();
-  const shell = vi.spyOn(transport, 'shell').mockResolvedValue(false);
-  await expect(windowShare.independentWindowMenus()).resolves.toBe(false);
-  expect(shell).toHaveBeenCalledExactlyOnceWith('independent_window_menus');
 });
 
 it('batches visible app icons by process, maps replies by identity and falls back on failure', async () => {

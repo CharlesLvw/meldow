@@ -6,11 +6,14 @@
 //! posted to it, and their effect is awaited for a limited time.
 mod placement;
 
+pub(super) use placement::Over;
+
 use super::duplication::Dpi;
 use crate::capture::{Absence, geometry_at_scale};
 use anyhow::{Context, Result, bail};
 use oink_foundation::window_share::{WindowGeometry, WindowInfo, WindowRect};
 use oink_vdisplay::window::{cloaked, enabled, identity, switchable, top_level};
+use placement::{InFront, Kind};
 use std::{
     collections::BTreeMap,
     ffi::{OsString, c_void},
@@ -41,12 +44,12 @@ use windows::{
             },
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
-                GA_ROOT, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-                GetLastActivePopup, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_MAXIMIZE,
-                SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-                SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-                WS_THICKFRAME, WindowFromPoint,
+                FindWindowExW, GA_ROOT, GW_OWNER, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos,
+                GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+                SET_WINDOW_POS_FLAGS, SW_MAXIMIZE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+                SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+                WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_THICKFRAME, WindowFromPoint,
             },
         },
     },
@@ -143,6 +146,20 @@ pub(super) fn handle(id: u32, pid: i32) -> Option<HWND> {
     // SAFETY: the query fails for a stale handle. The out-pointer is a u32.
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
     (thread != 0 && owner == pid as u32).then_some(hwnd)
+}
+
+fn process(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: a read-only query. The out-pointer is a u32.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// The window with its invisible borders.
+fn bounds(hwnd: HWND) -> Option<WindowRect> {
+    let mut bounds = RECT::default();
+    // SAFETY: a read-only query with a local rectangle.
+    unsafe { GetWindowRect(hwnd, &mut bounds) }.ok().map(|()| area(bounds))
 }
 
 /// The visible frame. `GetWindowRect` adds invisible borders on three sides.
@@ -249,13 +266,18 @@ fn description(program: &Path) -> Option<String> {
     }
 }
 
-/// Many Store apps have no window of their own. One system process shows them
-/// all, each in a frame.
-pub(super) fn in_store_frame(hwnd: HWND) -> bool {
+/// The beginning of the name. None that this program knows is longer.
+fn class(hwnd: HWND) -> String {
     let mut class = [0u16; 32];
     // SAFETY: a read-only query with a local buffer.
     let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-    String::from_utf16_lossy(&class[..length]) == "ApplicationFrameWindow"
+    String::from_utf16_lossy(&class[..length])
+}
+
+/// Many Store apps have no window of their own. One system process shows them
+/// all, each in a frame.
+pub(super) fn in_store_frame(hwnd: HWND) -> bool {
+    class(hwnd) == "ApplicationFrameWindow"
 }
 
 /// The name of the application as a person knows it.
@@ -361,13 +383,21 @@ pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
 /// disables is still observed, or nobody could answer that dialog.
 /// Without one, [`absence`] says why.
 pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
-    let hwnd = owned(window)?;
+    seen(owned(window)?)?;
+    window_info(window)
+}
+
+/// Where the window can be seen, unless another one covers it.
+pub(super) fn seen(hwnd: HWND) -> Option<WindowRect> {
     // SAFETY: a read-only query.
-    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    if !visible || is_minimized(hwnd) || cloaked(hwnd) {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || is_minimized(hwnd) {
         return None;
     }
-    window_info(window)
+    match frame(hwnd) {
+        Some(frame) => (!cloaked(hwnd)).then_some(frame),
+        // DWM may not know a drop-down list, which is a child of the desktop.
+        None => bounds(hwnd),
+    }
 }
 
 pub(super) fn window_still_exists(window: &WindowInfo) -> bool {
@@ -400,6 +430,88 @@ pub fn unminimize_window(window: &WindowInfo) {
     }
 }
 
+/// The part of a monitor on which a window stands.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Part {
+    pub(super) monitor: HMONITOR,
+    pub(super) monitor_size: (u32, u32),
+    pub(super) corner: (u32, u32),
+    pub(super) size: (u32, u32),
+}
+
+/// What lies over the window, and where on its monitor it stands. `None` when
+/// it does not stand on one monitor as a whole.
+pub(super) fn over(window: &WindowInfo) -> Option<(Part, Over<HWND>)> {
+    let hwnd = owned(window)?;
+    let shared = frame(hwnd)?;
+    let monitor = Monitor::of(hwnd).filter(|monitor| placement::contains(monitor.bounds, shared))?;
+    let in_front = above(hwnd)?.into_iter().filter_map(|front| {
+        let frame = seen(front).filter(|frame| placement::touch(*frame, shared))?;
+        let owner = root_owner(front);
+        let kind = match class(front).as_str() {
+            // The desktop comes to the front when a person asks for it, and a
+            // hidden taskbar leaves a strip at the edge of its monitor.
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => return None,
+            // The emoji panel and the lists of some input methods. The system
+            // shows them in a layer that is as large as the monitor.
+            "Windows.UI.Core.CoreWindow" => Kind::Own,
+            _ if owner == hwnd => Kind::Own,
+            _ if switchable(owner).is_some() => Kind::Ordinary,
+            _ if process(front) == window.pid as u32 => Kind::Own,
+            _ => Kind::Foreign,
+        };
+        Some(InFront {
+            window: front,
+            frame,
+            kind,
+        })
+    });
+    let over = placement::over(shared, in_front);
+    let part = Part {
+        monitor: monitor.handle,
+        monitor_size: (monitor.bounds.width as u32, monitor.bounds.height as u32),
+        corner: (
+            (shared.x - monitor.bounds.x) as u32,
+            (shared.y - monitor.bounds.y) as u32,
+        ),
+        size: (shared.width as u32, shared.height as u32),
+    };
+    Some((part, over))
+}
+
+/// The windows in front of this one, from front to back. `None` when it has
+/// gone, or when one of the others closes during every attempt.
+fn above(hwnd: HWND) -> Option<Vec<HWND>> {
+    (0..3).find_map(|_| {
+        let mut windows = Vec::new();
+        loop {
+            // `EnumWindows` leaves out windows of the system, like the list of
+            // an input method.
+            // SAFETY: a read-only query. It fails after a window that has gone.
+            let next = unsafe { FindWindowExW(None, windows.last().copied(), None, None) }.ok()?;
+            if next == hwnd {
+                return Some(windows);
+            }
+            windows.push(next);
+        }
+    })
+}
+
+/// The window that this one belongs to in the end. `GA_ROOTOWNER` stops at a
+/// dialog without `WS_POPUP`, although that has an owner.
+fn root_owner(mut hwnd: HWND) -> HWND {
+    loop {
+        // SAFETY: read-only queries. The second one fails without an owner.
+        unsafe {
+            hwnd = GetAncestor(hwnd, GA_ROOT);
+            match GetWindow(hwnd, GW_OWNER) {
+                Ok(owner) => hwnd = owner,
+                Err(_) => return hwnd,
+            }
+        }
+    }
+}
+
 /// The application window that a click here reaches. A menu, a drop-down list,
 /// a tooltip or a dialog counts as the window it belongs to.
 fn application_at(point: POINT) -> Option<(HWND, u32)> {
@@ -410,10 +522,10 @@ fn application_at(point: POINT) -> Option<(HWND, u32)> {
         let same_thread = GetWindowThreadProcessId(hit, None) == GetWindowThreadProcessId(front, None);
         [
             GetAncestor(hit, GA_ROOT),
-            GetAncestor(hit, GA_ROOTOWNER),
+            root_owner(hit),
             // Some context menus and tooltips have no owner.
             if same_thread {
-                GetAncestor(front, GA_ROOTOWNER)
+                root_owner(front)
             } else {
                 HWND::default()
             },
@@ -501,15 +613,10 @@ fn resizable(hwnd: HWND) -> bool {
 /// The window with its invisible borders, and its visible frame. A move between
 /// the two queries would pass for a border, so that is measured again.
 fn borders(hwnd: HWND) -> Option<(WindowRect, WindowRect)> {
-    let window = || {
-        let mut bounds = RECT::default();
-        // SAFETY: a read-only query with a local rectangle.
-        unsafe { GetWindowRect(hwnd, &mut bounds) }.ok().map(|()| area(bounds))
-    };
     (0..MOVE).find_map(|_| {
-        let before = window()?;
+        let before = bounds(hwnd)?;
         let frame = frame(hwnd)?;
-        (window()? == before).then_some((before, frame))
+        (bounds(hwnd)? == before).then_some((before, frame))
     })
 }
 
@@ -796,11 +903,15 @@ mod tests {
             None,
         );
         let menu = show(popup, WS_POPUP, (120, 110, 60, 40), Some(window));
-        let found = application_at(POINT { x: 150, y: 130 });
+        // An owner alone, without `WS_POPUP`.
+        let dialog = show(WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, (200, 110, 150, 120), Some(window));
+        let on_menu = application_at(POINT { x: 150, y: 130 });
+        let on_dialog = application_at(POINT { x: 270, y: 190 });
         let listed = selectable(window);
-        // SAFETY: the windows of this thread. The menu goes with its owner.
+        // SAFETY: the windows of this thread. The other two go with their owner.
         let _ = unsafe { DestroyWindow(window) };
-        assert_eq!(found, Some((window, std::process::id())), "menu {menu:?}");
+        let me = Some((window, std::process::id()));
+        assert_eq!((on_menu, on_dialog), (me, me), "menu {menu:?}, dialog {dialog:?}");
         assert_eq!(listed, None);
         note(&format!("RAN: {NAME}"));
     }
