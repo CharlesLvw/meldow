@@ -1142,6 +1142,7 @@ impl Owner {
             action,
             Action::AppOffer { .. }
                 | Action::AppReleased { .. }
+                | Action::AppIcon { .. }
                 | Action::AppVisibility { .. }
                 | Action::AppResume { .. }
         ) || self.apps.active()
@@ -1310,6 +1311,7 @@ impl Owner {
             | Action::RequestDisplay { .. }
             | Action::AppOffer { .. }
             | Action::AppReleased { .. }
+            | Action::AppIcon { .. }
             | Action::AppVisibility { .. }
             | Action::AppResume { .. } => {}
         }
