@@ -186,6 +186,7 @@ export interface PointerSettings { reference: PointerReference; scaling: Pointer
 export type HotkeyAction = "lock_remote_windows" | "toggle_microphone_mute" | "lock_escape" | "lock_focus" | "return_pointer_home" | "toggle_sharing" | "open_window" | "toggle_game_mode" | "pause_all" | "move_pointer_to";
 export interface Hotkey { action: HotkeyAction; device?: DeviceKey; keys: string[]; enabled: boolean }
 export type EventFrequency = "hz125" | "unlimited";
+export type WindowDrag = "key_at_edge" | "key_held" | "push";
 export interface KeySupport { macos: number[]; windows: number[] }
 export interface InputSettings {
   /** Read-only recovery chord provided by the router. */
@@ -201,6 +202,8 @@ export interface InputSettings {
   contacts_injection_available: boolean;
   mac_scroll_feel: boolean;
   forward_wheel_by_lines?: boolean;
+  /** The gesture that takes a dragged window to another computer. */
+  window_drag?: WindowDrag;
   /** Windows capture-local opt-in; false keeps other apps' injected input local. */
   forward_injected_input: boolean;
   /** AI programs on paired computers may operate this one; off after a restart or a locked screen. */

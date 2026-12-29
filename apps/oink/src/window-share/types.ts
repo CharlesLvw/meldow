@@ -29,6 +29,8 @@ export interface WindowSession {
   source_display_key?: string | null;
   /** The viewer's monitor that shows a live session, and whether the picture covers all of it. */
   place?: ViewerPlace | null;
+  /** Viewer only: the window hangs on the pointer, held at this share of its width, until the person lets go. */
+  held?: number | null;
 }
 /** `monitor` is a display key of the viewing computer. */
 export interface ViewerPlace { monitor: string; covers: boolean }

@@ -984,6 +984,7 @@ pub struct Hotkey {
 }
 
 pub use oink_display::layout::EventFrequency;
+pub use oink_routing::WindowDrag;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeySupport {
     pub macos: Vec<oink_foundation::input::KeyCode>,
@@ -1037,6 +1038,9 @@ pub struct InputSettings {
     /// Physical source preference, persisted only by this device.
     #[serde(default = "default_true")]
     pub forward_wheel_by_lines: bool,
+    /// The gesture that takes a dragged window to another computer. Kept on this one only.
+    #[serde(default)]
+    pub window_drag: WindowDrag,
     /// Read-only live native injector availability; absent means unavailable.
     #[serde(default)]
     pub contacts_injection_available: bool,
@@ -3434,6 +3438,7 @@ fn test_input_settings() -> InputSettings {
         computer_use: false,
         take_foreground_on_leave: false,
         forward_wheel_by_lines: true,
+        window_drag: WindowDrag::KeyAtEdge,
         emergency_hold_ms: 5000,
         device_gain: 1.,
         scroll: ScrollSettings { speed: 1. },

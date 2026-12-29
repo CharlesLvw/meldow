@@ -802,6 +802,7 @@ pub(crate) fn input_settings(node: &Node) -> InputSettings {
         computer_use: node.computer_use(),
         take_foreground_on_leave: s.routing.take_foreground_on_leave,
         forward_wheel_by_lines: s.routing.forward_wheel_by_lines,
+        window_drag: s.routing.window_drag,
         emergency_hold_ms: s.emergency_hold_ms.get(),
         device_gain: s.screen_preferences.device_gain,
         scroll: ScrollSettings {
@@ -1596,6 +1597,7 @@ impl AgentApi for Node {
             "forward_injected_input",
             "forward_wheel_by_lines",
             "take_foreground_on_leave",
+            "window_drag",
         ] {
             if let Some(value) = local_patch.as_object_mut().and_then(|p| p.remove(key)) {
                 let routing = local_patch
@@ -1626,6 +1628,7 @@ impl AgentApi for Node {
             routing.forward_injected_input = s.forward_injected_input;
             routing.take_foreground_on_leave = s.take_foreground_on_leave;
             routing.forward_wheel_by_lines = s.forward_wheel_by_lines;
+            routing.window_drag = s.window_drag;
             routing.remote_scroll_speed = s.scroll.speed;
             routing.fixed_reference_display = match s.pointer.reference {
                 PointerReference::Fixed { display } => Some(display),

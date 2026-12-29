@@ -39,6 +39,7 @@ fn session(peer: DeviceId, direction: WindowDirection) -> WindowSession {
         display: true,
         source_display_key: Some(EXTENDED.into()),
         place: None,
+        held: None,
     }
 }
 

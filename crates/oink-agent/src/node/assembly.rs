@@ -385,6 +385,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::INDEPENDENT_MAC_VIEWER_CAPABILITY,
             oink_foundation::window_share::WINDOW_GROUPS_CAPABILITY,
             oink_foundation::window_share::WINDOW_RESUME_CAPABILITY,
+            oink_foundation::window_share::WINDOW_CARRY_CAPABILITY,
             crate::computer_use::CAPABILITY,
             "oink.wallpaper/1",
             "oink.layout.projection/1",
@@ -467,6 +468,9 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
         profile
             .capabilities
             .push(oink_foundation::window_share::WINDOW_RESUME_CAPABILITY.into());
+        profile
+            .capabilities
+            .push(oink_foundation::window_share::WINDOW_CARRY_CAPABILITY.into());
         #[cfg(target_os = "macos")]
         profile
             .capabilities
@@ -498,6 +502,10 @@ mod tests {
             ),
             (
                 oink_foundation::window_share::WINDOW_GROUPS_CAPABILITY,
+                cfg!(any(windows, target_os = "macos")),
+            ),
+            (
+                oink_foundation::window_share::WINDOW_CARRY_CAPABILITY,
                 cfg!(any(windows, target_os = "macos")),
             ),
         ] {

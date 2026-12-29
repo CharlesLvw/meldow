@@ -24,6 +24,14 @@ pub(crate) enum Action {
         window: WindowInfo,
         geometry: WindowGeometry,
         sdp: Option<String>,
+        /// The person drags the window across at this moment. It is offered
+        /// before there is a picture, with the size that it has now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<f64>,
+    },
+    /// Source → viewer: the person let go of a window that was offered as held.
+    AppReleased {
+        id: String,
     },
     /// Reconfirm a specific live window after its control lane was replaced.
     /// This message never opens, selects or authorizes a new window.
@@ -71,6 +79,7 @@ impl Action {
         match self {
             Self::RequestDisplay { id }
             | Self::AppOffer { id, .. }
+            | Self::AppReleased { id }
             | Self::AppResume { id, .. }
             | Self::AppVisibility { id, .. }
             | Self::Offer { id, .. }
@@ -91,6 +100,7 @@ impl Action {
                     window,
                     geometry,
                     sdp,
+                    held,
                 } => {
                     independent_slot(id).is_some()
                         && window.valid()
@@ -98,7 +108,9 @@ impl Action {
                         && geometry.valid()
                         && geometry.rect == window.rect
                         && sdp.as_deref().is_none_or(valid_sdp)
+                        && held.is_none_or(valid_hold)
                 }
+                Self::AppReleased { id } => independent_slot(id).is_some(),
                 Self::AppResume { id, ticket, .. } => independent_slot(id).is_some() && valid_session_id(ticket),
                 Self::AppVisibility { id, .. } => independent_slot(id).is_some(),
                 Self::Offer {
@@ -290,6 +302,48 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_window_is_offered_as_before_unless_it_hangs_on_the_pointer() {
+        let id = "af0123456789abcdef012345000001a0".to_owned();
+        let rect = WindowRect {
+            x: 10.,
+            y: -10.,
+            width: 640.,
+            height: 480.,
+        };
+        let offer = |held| Action::AppOffer {
+            id: id.clone(),
+            window: WindowInfo {
+                id: 7,
+                pid: 7,
+                app_name: "Notes".into(),
+                title: "List".into(),
+                rect,
+            },
+            geometry: WindowGeometry {
+                revision: 1,
+                rtp_timestamp: None,
+                rect,
+                width: 1280,
+                height: 960,
+            },
+            sdp: None,
+            held,
+        };
+        // An earlier viewer refuses a field that it does not know.
+        assert!(serde_json::to_value(offer(None)).unwrap().get("held").is_none());
+        for held in [Some(0.), Some(0.4), Some(1.)] {
+            let action = offer(held);
+            assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        }
+        for held in [-0.1, 1.1, f64::NAN] {
+            assert!(encode(&offer(Some(held))).is_err());
+        }
+        let released = Action::AppReleased { id: id.clone() };
+        assert_eq!(decode(encode(&released).unwrap()).unwrap(), released);
+        assert!(encode(&Action::AppReleased { id: "a".repeat(32) }).is_err());
     }
 
     #[test]

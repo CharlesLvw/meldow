@@ -1719,6 +1719,7 @@ mod tests {
             display: false,
             source_display_key: None,
             place: None,
+            held: None,
         }
     }
 

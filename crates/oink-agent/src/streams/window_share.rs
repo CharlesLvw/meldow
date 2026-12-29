@@ -294,11 +294,18 @@ impl WindowStreams {
             .collect()
     }
 
+    /// The peer takes a window out of a drag: it follows the pointer there.
+    pub fn window_carry(&self, peer: DeviceId, sending: bool) -> bool {
+        self.independent(peer, sending) && self.agreed(peer, display::WINDOW_CARRY_CAPABILITY)
+    }
+
     fn permits(&self, peer: DeviceId, action: &Action, outbound: bool) -> bool {
         match action {
             // Deliver a disallowed incoming offer or request to its owner so
             // that it can send Close rather than leaving the peer waiting.
+            Action::AppOffer { held: Some(_), .. } if outbound => self.window_carry(peer, true),
             Action::AppOffer { .. } => self.independent(peer, outbound),
+            Action::AppReleased { .. } => self.window_carry(peer, outbound),
             Action::AppResume { .. } => self.resume_peer(peer).is_some(),
             Action::AppVisibility { .. } => self.independent(peer, !outbound),
             Action::ViewerPlace { .. } => self.agreed(peer, display::VIEWER_PLACE_CAPABILITY),
@@ -681,6 +688,7 @@ mod tests {
                         rect,
                     },
                     sdp: (slot == 0).then(|| "v=0".into()),
+                    held: None,
                 };
                 sender.send(peer, &offer(0)).unwrap();
                 let sessions = || viewer.window_share_sessions().unwrap();

@@ -463,6 +463,7 @@ mod startup_tests {
             display: true,
             source_display_key: None,
             place: None,
+            held: None,
         }
     }
 

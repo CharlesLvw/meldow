@@ -596,6 +596,7 @@ impl Owner {
             window,
             geometry,
             sdp,
+            held,
         } = action
         {
             if self.retired.contains(&id) {
@@ -633,6 +634,7 @@ impl Owner {
                 display: false,
                 source_display_key: None,
                 place: None,
+                held,
             };
             if self.apps.windows.is_empty() {
                 self.apps.bound = self.streams.resume_peer(peer);
@@ -673,6 +675,12 @@ impl Owner {
             Action::Close { reason, .. } => {
                 tracing::info!(slot=?independent_slot(&id),failed=reason.is_some(),"remote independent window close");
                 self.close_app(&id, reason, false).await;
+            }
+            Action::AppReleased { .. } if !sending && v.held.is_some() => {
+                let view = &mut self.apps.windows[index].session.view;
+                view.held = None;
+                let view = view.clone();
+                self.publish_app(&view);
             }
             Action::Geometry {
                 geometry,
@@ -763,6 +771,7 @@ mod tests {
                 window: view.source_window.clone(),
                 geometry: view.geometry,
                 sdp: None,
+                held: None,
             };
             assert_eq!(wire::decode(wire::encode(&action).unwrap()).unwrap(), action);
             desk.windows.push(App::new(view));

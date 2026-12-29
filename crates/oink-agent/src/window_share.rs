@@ -187,6 +187,7 @@ fn placeholder(peer: DeviceId, id: String, name: &str, direction: WindowDirectio
         display: true,
         source_display_key: None,
         place: None,
+        held: None,
     }
 }
 
@@ -1138,7 +1139,10 @@ impl Owner {
     async fn receive(&mut self, peer: DeviceId, action: Action) {
         if matches!(
             action,
-            Action::AppOffer { .. } | Action::AppVisibility { .. } | Action::AppResume { .. }
+            Action::AppOffer { .. }
+                | Action::AppReleased { .. }
+                | Action::AppVisibility { .. }
+                | Action::AppResume { .. }
         ) || self.apps.active()
         {
             if matches!(action, Action::Offer { .. } | Action::RequestDisplay { .. }) {
@@ -1205,6 +1209,7 @@ impl Owner {
                 display: true,
                 source_display_key: None,
                 place: None,
+                held: None,
             };
             self.session = Some(Session::new(view, false));
             self.publish();
@@ -1302,6 +1307,7 @@ impl Owner {
             Action::Offer { .. }
             | Action::RequestDisplay { .. }
             | Action::AppOffer { .. }
+            | Action::AppReleased { .. }
             | Action::AppVisibility { .. }
             | Action::AppResume { .. } => {}
         }
@@ -2068,6 +2074,7 @@ mod tests {
             display: true,
             source_display_key: None,
             place: None,
+            held: None,
         };
         let input = WindowInput {
             session_id: id,

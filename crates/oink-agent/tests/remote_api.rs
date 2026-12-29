@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oink_agent::api::{AgentApi, ApiError, ApiEvent};
+use oink_agent::api::{AgentApi, ApiError, ApiEvent, WindowDrag};
 use oink_agent::ipc::{Client, Server};
 use oink_agent::node::{Node, NodeOptions};
 use oink_agent::remote::{EventsEnd, RemoteApi};
@@ -361,6 +361,7 @@ fn partial_preference_commands_persist_only_explicit_local_choices() {
         || -> Value { serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap() };
     let before = read();
     assert!(remote.input_settings().unwrap().forward_wheel_by_lines);
+    assert_eq!(remote.input_settings().unwrap().window_drag, WindowDrag::KeyAtEdge);
     assert_eq!(before["local"], json!({}));
     remote
         .set_ui_preferences(serde_json::from_value(json!({"show_status_icon":true})).unwrap())
@@ -387,7 +388,7 @@ fn partial_preference_commands_persist_only_explicit_local_choices() {
         .unwrap();
     remote
         .set_input_settings(
-            serde_json::from_value(json!({"event_frequency":"hz125","emergency_hold_ms":5000,"forward_wheel_by_lines":false,"forward_injected_input":true})).unwrap(),
+            serde_json::from_value(json!({"event_frequency":"hz125","emergency_hold_ms":5000,"forward_wheel_by_lines":false,"forward_injected_input":true,"window_drag":"push"})).unwrap(),
         )
         .unwrap();
     let applied = read();
@@ -397,11 +398,12 @@ fn partial_preference_commands_persist_only_explicit_local_choices() {
             "show_status_icon":true,"confirm_quit":false,"theme_accent":{"dark":"#112233"},
             "clipboard":{"send":false},"audio":{"keep_local_playback":false,"receive_output":null},
             "event_frequency":"hz125","emergency_hold_ms":5000,
-            "routing":{"forward_wheel_by_lines":false,"forward_injected_input":true}
+            "routing":{"forward_wheel_by_lines":false,"forward_injected_input":true,"window_drag":"push"}
         })
     );
     assert_eq!(applied["device_options_cbor"], before["device_options_cbor"]);
     assert!(!remote.input_settings().unwrap().forward_wheel_by_lines);
+    assert_eq!(remote.input_settings().unwrap().window_drag, WindowDrag::Push);
     assert!(remote.input_settings().unwrap().forward_injected_input);
     assert_eq!(remote.ui_preferences().unwrap().theme_accent.light.as_str(), "#ED5A34");
     assert!(!remote.clipboard_settings().unwrap().send);

@@ -447,6 +447,7 @@ fn session(i: usize) -> WindowSession {
         display: false,
         source_display_key: None,
         place: None,
+        held: None,
     }
 }
 

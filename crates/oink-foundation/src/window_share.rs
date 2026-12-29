@@ -39,6 +39,8 @@ pub const WINDOW_RESUME_CAPABILITY: &str = "meldow.window-resume/1";
 pub const WINDOW_GROUPS_CAPABILITY: &str = "meldow.window-groups/1";
 /// The viewer reports which of its monitors shows the picture.
 pub const VIEWER_PLACE_CAPABILITY: &str = "meldow.display-place/1";
+/// The viewer takes a window that is still under the pointer's button.
+pub const WINDOW_CARRY_CAPABILITY: &str = "meldow.window-carry/1";
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets
 /// a fresh suffix, so an old viewer cannot issue commands for its successor.
@@ -329,6 +331,14 @@ pub struct WindowSession {
     /// Where the viewer shows a live session, known to both ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<ViewerPlace>,
+    /// Viewer only: the window hangs on the pointer until the person lets go. See [`valid_hold`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<f64>,
+}
+
+/// Where along the width of its title bar the pointer holds a window, from 0 to 1.
+pub fn valid_hold(share: f64) -> bool {
+    (0.0..=1.0).contains(&share)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

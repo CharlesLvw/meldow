@@ -424,6 +424,7 @@ impl Owner {
             display: false,
             source_display_key: None,
             place: None,
+            held: None,
         };
         let mut app = App::new(view.clone());
         app.original = Some(home);
@@ -434,6 +435,7 @@ impl Owner {
             window,
             geometry,
             sdp: offer,
+            held: None,
         };
         if request::source_paused(&self.node)
             || !lock(&self.handle.catalog).accepts(&source.marker.id)
