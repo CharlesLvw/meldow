@@ -180,7 +180,8 @@ mod platform {
         fn oink_window_minimized(window: u32, expected_pid: i32) -> bool;
         fn oink_window_unminimize(window: u32, expected_pid: i32);
         fn oink_windows_on(x: f64, y: f64, width: f64, height: f64) -> *mut c_char;
-        fn oink_window_is_standard(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_stands_alone(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_takes(window: u32, expected_pid: i32, x: f64, y: f64) -> bool;
         fn oink_window_ensure_focus(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
         fn oink_window_focus(window: u32, expected_pid: i32, activate: bool) -> bool;
         fn oink_window_park(window: u32, expected_pid: i32, place: u32) -> bool;
@@ -253,6 +254,7 @@ mod platform {
             hot_y: *mut u16,
         ) -> bool;
         fn oink_video_set_window_visible(handle: *mut c_void, visible: bool);
+        fn oink_video_look(handle: *mut c_void, seconds: f64);
         fn oink_video_keyframe(handle: *mut c_void);
         fn oink_video_counters(handle: *mut c_void, out: *mut CaptureCounters);
         fn oink_video_stop(handle: *mut c_void);
@@ -322,6 +324,12 @@ mod platform {
         pub fn set_window_visible(&self, visible: bool) {
             // SAFETY: The owner is alive. The native queue takes only a copy of the flag.
             unsafe { oink_video_set_window_visible(self.native.as_ptr(), visible) };
+        }
+        /// Something may open over the window from now on, for that long: a menu or a sheet. As
+        /// long as it is there, the picture shows it.
+        pub fn look(&self, time: Duration) {
+            // SAFETY: The owner is alive. The native queue takes only a copy of the number.
+            unsafe { oink_video_look(self.native.as_ptr(), time.as_secs_f64()) };
         }
         pub fn request_keyframe(&self) {
             // SAFETY: The native owner remains alive for the lifetime of self.
@@ -660,8 +668,15 @@ mod platform {
         let windows: Vec<WindowInfo> = serde_json::from_str(&json).ok()?;
         windows.into_iter().find(|window| {
             // SAFETY: Only plain IDs are passed to a read-only query.
-            window.valid() && wanted(window) && unsafe { oink_window_is_standard(window.id, window.pid) }
+            window.valid() && wanted(window) && unsafe { oink_window_stands_alone(window.id, window.pid) }
         })
+    }
+
+    /// Whether a click at this point goes to `window`, which has the focus, or to what has been
+    /// opened over it: a menu, a sheet or the list of an input method.
+    pub fn window_takes(window: &WindowInfo, x: f64, y: f64) -> bool {
+        // SAFETY: Only plain values are passed to a read-only query.
+        window.valid() && unsafe { oink_window_takes(window.id, window.pid, x, y) }
     }
 
     /// Raise only the selected window, if needed. Its frame must still
@@ -710,7 +725,7 @@ mod platform {
         window.valid() && unsafe { oink_window_focus(window.id, window.pid, false) }
     }
 
-    /// Puts a window back at the upper left of its display, as far away from the corner as its
+    /// Puts a window back into the lower right corner of its display, as far away from it as its
     /// `place` in the row of windows there asks. Says whether it had to move.
     pub fn park_window(window: &WindowInfo, place: u32) -> bool {
         // SAFETY: The native code validates the identity before moving the window.
@@ -1106,7 +1121,7 @@ pub use platform::{
     CaptureSession, VirtualDisplay, absence, activate_window, application_icon_png, ensure_window_focus,
     is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
     restore_window, screenshot, shown_window, start_display, start_window, unminimize_window, window_at_point,
-    window_focused, window_geometry, window_info, window_on, window_scale, windows,
+    window_focused, window_geometry, window_info, window_on, window_scale, window_takes, windows,
 };
 
 #[cfg(windows)]
@@ -1117,7 +1132,7 @@ pub use platform::{
     CaptureSession, VirtualDisplay, absence, application_icon_png, captures_menus, display_key, ensure_window_focus,
     is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
     restore_window, shown_window, start_display, start_window, unminimize_window, window_at_point, window_geometry,
-    window_info, window_on, window_scale, windows,
+    window_info, window_on, window_scale, window_takes, windows,
 };
 #[cfg(windows)]
 pub(crate) use platform::{CursorSampler, start_sender_display};

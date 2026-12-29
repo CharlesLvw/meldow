@@ -224,6 +224,9 @@ impl CaptureSession {
         self.request_keyframe();
     }
 
+    /// The worker looks by itself for what opens over its window.
+    pub fn look(&self, _: Duration) {}
+
     pub(crate) fn set_embedded_cursor(&self, embedded: bool) -> Result<()> {
         lock(&self.shared.settings).embedded = embedded;
         self.request_keyframe();

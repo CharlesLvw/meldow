@@ -449,6 +449,12 @@ pub fn window_at_point(x: f64, y: f64) -> Option<WindowInfo> {
     describe(hwnd, pid, app_name(hwnd, &program))
 }
 
+/// Whether a click at this point goes to `window` or to something that belongs to it, a menu or a
+/// dialog for example.
+pub fn window_takes(window: &WindowInfo, x: f64, y: f64) -> bool {
+    window_at_point(x, y).is_some_and(|found| found.id == window.id && found.pid == window.pid)
+}
+
 /// Bring only the selected window or its open dialog to the front, if needed.
 /// Its frame must still match the input mapping both before and after that.
 pub fn ensure_window_focus(window: &WindowInfo, expected: WindowRect) -> bool {

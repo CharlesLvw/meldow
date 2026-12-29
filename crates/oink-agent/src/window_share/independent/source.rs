@@ -17,6 +17,8 @@ const CONNECTING: &str = "independent_connecting: waiting for the first window";
 const WATCH: Duration = Duration::from_millis(250);
 /// How often the unseen screen is searched for windows that nobody has sent there.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long after a key or a button a menu or a sheet may still open over its window.
+const OPENS: Duration = Duration::from_millis(500);
 // On a Mac a Space or Stage Manager transition briefly changes or removes AX frames.
 // Withdraw input immediately. A single empty snapshot cannot retire a session.
 const WINDOW_GRACE: Duration = Duration::from_secs(3);
@@ -889,7 +891,7 @@ impl Owner {
                 if !capture::ensure_window_focus(&window, geometry.rect) {
                     return false;
                 }
-                point.is_none_or(|(x, y)| capture::window_at_point(x, y).is_some_and(|w| same_window(&w, &window)))
+                point.is_none_or(|(x, y)| capture::window_takes(&window, x, y))
             })
             .await
             .unwrap_or(false);
@@ -915,12 +917,19 @@ impl Owner {
                 source.focus(&id);
             }
             self.input(InputCommand::WindowShareSource {
-                session_id: id,
+                session_id: id.clone(),
                 peer,
                 geometry,
             });
         }
+        let opens = matches!(
+            input.event,
+            WindowInputEvent::Key { .. } | WindowInputEvent::ResolvedKey { .. } | WindowInputEvent::Button { .. }
+        );
         self.input(InputCommand::WindowShareInput(input));
+        if opens && let Some(sender) = self.apps.source.as_ref().and_then(|source| source.sender(&id)) {
+            sender.look(independent_slot(&id).unwrap(), OPENS);
+        }
     }
     pub(in crate::window_share) async fn poll_apps(&mut self) {
         if self.apps.recovery.is_some() {
@@ -1220,6 +1229,8 @@ impl Owner {
             return Ok(());
         }
         let window = observed.expect("on-screen observation has bounds");
+        // A sheet can come late, and a menu without an input from the viewer.
+        group.sender.look(slot, Duration::ZERO);
         app.minimized = Minimized::default();
         if let Some(place) = place {
             app.parked = Some((window.rect, display, place));

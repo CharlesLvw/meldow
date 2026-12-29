@@ -498,6 +498,15 @@ impl WindowSender {
         }
     }
 
+    /// Something may open over the window from now on, for that long: a menu or a sheet.
+    pub fn look(&self, index: usize, time: Duration) {
+        if let Ok(slot) = self.slot(index)
+            && let Some(capture) = lock(&slot.capture).as_ref()
+        {
+            capture.look(time);
+        }
+    }
+
     pub fn resize_slot(&self, index: usize, geometry: WindowGeometry) -> Result<()> {
         let slot = self.slot(index)?;
         let _control = lock(&slot.control);
