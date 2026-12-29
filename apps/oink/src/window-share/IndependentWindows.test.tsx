@@ -142,25 +142,6 @@ it('adopts dragged windows and waits for the initial media handshake before send
   expect(windowShare.independentSend).toHaveBeenCalledExactlyOnceWith(pc.id, choices[0]);
 });
 
-it('keeps the host live after a rejected drop, reporting once in the manager or as a notice', async () => {
-  const warning = vi.spyOn(toast, 'warning');
-  vi.mocked(windowShare.sessions).mockResolvedValue([host]);
-  render(<Workspace/>);
-  await click('Manage windows');
-  await screen.findByRole('button', { name: 'Send Notes 1' });
-  const rejected = { ...host, error: 'independent_unavailable: cannot move window' };
-  act(() => publish(rejected));
-  expect((await screen.findByRole('alert')).textContent).toContain('still open');
-  expect(warning).not.toHaveBeenCalled();
-  act(() => publish(item(choices[0])));
-  expect(screen.queryByRole('alert')).toBeNull();
-  await click('Done');
-  act(() => publish({ ...host, error: 'independent_limit: unavailable' }));
-  expect(warning).toHaveBeenCalledWith(expect.objectContaining({ title: 'Could not send window',
-    description: 'The window limit has been reached. Return a window before sending another.' }));
-  expect(screen.getByRole('button', { name: 'Manage windows' })).toBeTruthy();
-});
-
 it('requires a compatible Windows peer and keeps the existing extended display independent', async () => {
   vi.mocked(windowShare.independentPeers).mockResolvedValue([]);
   render(<Workspace/>);
@@ -225,6 +206,7 @@ it.each(['en', 'zh-Hans'] as const)('asks a Windows source for its driver before
   await screen.findByRole('dialog', { name: tr('检查扩展屏兼容性') });
   // The desktop goes nowhere, so neither the dialog nor the other button may say so.
   expect(screen.queryByText(tr('点击“保留”后，本机桌面将扩展到「{0}」。', peerMac.name))).toBeNull();
+  expect(screen.getByText(tr('独立窗口也要用虚拟显示器。点击“保留”后，就可以选择要发送的窗口。'))).toBeTruthy();
   expect(screen.queryByText(labels[language].waiting)).toBeNull();
   expect(screen.getByRole('button', { name: tr('独立窗口'), hidden: true }).hasAttribute('disabled')).toBe(true);
   expect(windowShare.independentWindows).not.toHaveBeenCalled();

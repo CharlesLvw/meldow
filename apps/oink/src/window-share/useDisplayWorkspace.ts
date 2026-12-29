@@ -74,8 +74,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
   const [status, setStatus] = useState<ReadonlyMap<string, DisplayDirections>>(new Map());
   const [independentPeers, setIndependentPeers] = useState<readonly string[]>();
   const [windowPeer, setWindowPeer] = useState<string | null>(null);
-  const managingPeer = useRef<string | null>(null);
-  managingPeer.current = windowPeer;
   const [lookup, setLookup] = useState<'checking' | 'unavailable' | 'ready'>('checking');
   const [grants, setGrants] = useState<DisplayAccess[]>([]);
   const [pending, setPending] = useState<{ peer: string; use: 'windows' | DisplayDirection } | null>(null);
@@ -102,15 +100,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
       if (event.type === 'emergency_stop') preparing.current?.abort();
       if (event.type !== 'window_share') return;
       const session = event.data.session;
-      // A rejected drop is a one-shot local notice. Keep the host open,
-      // and do not let the notice replace a newer snapshot or revive a closed host.
-      if (!session.display && session.direction === 'source' && session.state === 'ready'
-        && session.source_window.id === HOST_WINDOW_ID && session.error) {
-        if (managingPeer.current !== session.peer) toast.warning({
-          id: 'independent-window-drop', title: tr('未能发送窗口'), description: shareErrorText(session.error),
-        });
-        return;
-      }
       if (loading) changed.add(session.id);
       setLive(previous => {
         const next = new Map(previous);
@@ -276,7 +265,6 @@ export function useDisplayWorkspace(enabled: boolean, platform: 'mac' | 'win', d
     }
   }, [pending, devices, status, live, lookup]);
 
-  // `peerName` is where the desktop goes. Single windows leave it out.
   const prepareSource = async (failed: string, peerName?: string) => {
     const check = new AbortController();
     preparing.current = check;

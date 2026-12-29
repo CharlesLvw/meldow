@@ -112,20 +112,6 @@ export function IndependentDialog({ control, peer, devices, permissions, contain
   const shown = new Set(sent.map(s => windowKey(s.source_window)));
   const available = windows?.filter(w => !shown.has(windowKey(w)));
 
-  useEffect(() => {
-    if (!host) return;
-    return agent.onEvent(event => {
-      if (event.type !== 'window_share') return;
-      const session = event.data.session;
-      if (session.peer !== peer || session.display || session.direction !== 'source') return;
-      if (session.id === host.id && session.state === 'ready' && session.error) {
-        setError(shareErrorText(session.error));
-      } else if (session.id !== host.id && session.state === 'ready') {
-        setError(null);
-      }
-    });
-  }, [host?.id, peer]);
-
   // An interrupted established host closes its manager. If first-send
   // preparation fails, leave the picker open so another row can be chosen.
   useEffect(() => {

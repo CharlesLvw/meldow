@@ -8,9 +8,10 @@ import './display-check.css';
 
 /** The real monitor's native prompt owns both the Keep button and the
  * timeout. Opening this explanation alone must never change any display. */
-export function DisplayCheckDialog({ container, peerName, onClose }: {
+export function DisplayCheckDialog({ container, next, onClose }: {
   container: HTMLElement | null;
-  peerName?: string;
+  /** What follows once the person has chosen Keep. */
+  next?: string;
   onClose: (confirmed: boolean) => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -47,7 +48,7 @@ export function DisplayCheckDialog({ container, peerName, onClose }: {
       <Button variant="accent" disabled={busy} loading={busy} onClick={() => void start()}>{tr('开始检查')}</Button>
     </>}>
     <section className="display-check">
-      {peerName && <p>{tr('点击“保留”后，本机桌面将扩展到「{0}」。', peerName)}</p>}
+      {next && <p>{next}</p>}
       {busy && <p role="status">{tr('请在这台电脑的主屏上确认。看不见提示时，请等待自动恢复。')}</p>}
       <h3>{tr('如果原有屏幕变黑')}</h3>
       <ol>
