@@ -316,7 +316,7 @@ pub(crate) fn extended_display_title(source: &str, language: oink_agent::config:
 /// excluding the OS frame. Leave the title bars accessible when opening
 /// several large windows together. The desktop position is local to Windows.
 #[cfg(any(windows, test))]
-fn app_placement(
+pub(crate) fn app_placement(
     slot: usize,
     picture: (u32, u32),
     work: (u32, u32),
@@ -508,12 +508,25 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     let builder = builder
         .center()
         .data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+    // The person waits for this one under their pointer. It is shown there as
+    // soon as it exists, before its page is ready.
+    if let Some(share) = session.held {
+        crate::viewer::held::follow(app, label, share, session.geometry);
+    }
+    #[cfg(windows)]
+    let builder = if session.held.is_some() {
+        builder.window_classname(crate::viewer::held::window_class(label))
+    } else {
+        builder
+    };
     let window = builder.build()?;
     if let Some(slot) = slot {
         #[cfg(target_os = "macos")]
         crate::viewer::macos::prepare_application(&window, slot, session.geometry.rect);
         #[cfg(windows)]
-        if let Err(error) = place_app_window(&window, slot, (session.geometry.width, session.geometry.height)) {
+        if session.held.is_none()
+            && let Err(error) = place_app_window(&window, slot, (session.geometry.width, session.geometry.height))
+        {
             tracing::warn!(%error, "could not position application window on the selected monitor");
         }
     }
@@ -698,14 +711,15 @@ fn finish_normal_windows(
 }
 
 fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    // First, because a viewer that hung on the pointer may have the focus already.
+    #[cfg(windows)]
+    crate::app_icon::prepare_window(_app, window);
     // Startup, retained ShowWindow and LaunchServices Reopen can request the
     // same view. Restore only when needed; an already focused window needs no
     // further activation (and no second initial reveal).
     if window.is_visible()? && window.is_focused()? {
         return Ok(());
     }
-    #[cfg(windows)]
-    crate::app_icon::prepare_window(_app, window);
     #[cfg(target_os = "macos")]
     if crate::viewer::macos::reveal_application(_app, window) {
         return Ok(());
@@ -769,7 +783,7 @@ fn show_windows(window: &tauri::WebviewWindow, activation: Activation) -> tauri:
     Ok(())
 }
 
-fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     #[cfg(windows)]
     {
         // Tao's set_focus falls back to injecting Alt down/up when Windows

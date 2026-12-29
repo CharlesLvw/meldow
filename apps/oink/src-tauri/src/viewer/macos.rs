@@ -1,15 +1,16 @@
 //! AppKit delivers screen and full-screen changes even when the WebView
 //! keeps the same dimensions. Native objects never leave the main thread.
-use super::{Away, Viewers, monitor_hz, refresh_surface};
+use super::{Away, Viewers, held::corner, monitor_hz, refresh_surface};
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSScreen, NSWindow, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowTabbingMode,
+    NSApplication, NSEvent, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSWindow, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowTabbingMode,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
 };
-use oink_foundation::window_share::{WINDOW_SLOTS, WindowRect};
+use oink_foundation::window_share::{WINDOW_SLOTS, WindowGeometry, WindowRect};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 
 fn native_window(window: &WebviewWindow) -> Option<Retained<NSWindow>> {
@@ -57,25 +58,85 @@ pub(crate) fn prepare_application(window: &WebviewWindow, slot: usize, source: W
     // A user's "always prefer tabs" setting must not merge different tracks.
     native.setTabbingMode(NSWindowTabbingMode::Disallowed);
     native.setTitlebarAppearsTransparent(false);
-    let pointer = NSEvent::mouseLocation();
-    let screens = NSScreen::screens(mtm);
-    let screen = screens
+    let screen = screen_at(mtm, NSEvent::mouseLocation()).or_else(|| native.screen());
+    let Some(screen) = screen else { return };
+    native.setFrame_display(
+        application_frame(slot, source, screen.visibleFrame(), chrome(&native)),
+        false,
+    );
+}
+
+/// AppKit's y points up, and the pointer at the upper edge of a screen has
+/// the y of that edge.
+fn screen_at(mtm: MainThreadMarker, pointer: NSPoint) -> Option<Retained<NSScreen>> {
+    NSScreen::screens(mtm)
         .iter()
         .find(|screen| {
             let r = screen.frame();
             (r.origin.x..r.origin.x + r.size.width).contains(&pointer.x)
-                && (r.origin.y..r.origin.y + r.size.height).contains(&pointer.y)
+                && r.origin.y < pointer.y
+                && pointer.y <= r.origin.y + r.size.height
         })
         .or_else(|| NSScreen::mainScreen(mtm))
-        .or_else(|| native.screen());
-    let Some(screen) = screen else { return };
+}
+
+/// What the title bar and the borders add to the content.
+fn chrome(native: &NSWindow) -> NSSize {
     let frame = native.frame();
     let content = native.contentRectForFrameRect(frame);
-    let chrome = NSSize::new(
+    NSSize::new(
         frame.size.width - content.size.width,
         frame.size.height - content.size.height,
-    );
-    native.setFrame_display(application_frame(slot, source, screen.visibleFrame(), chrome), false);
+    )
+}
+
+/// The three buttons on the left.
+const ENDS: (f64, f64) = (80., 12.);
+
+fn held_frame(pointer: (f64, f64), share: f64, source: WindowRect, work: NSRect, chrome: NSSize) -> NSRect {
+    let size = application_frame(0, source, work, chrome).size;
+    let top = -(work.origin.y + work.size.height);
+    let (x, y) = corner(pointer, share, size.width, chrome.height, ENDS, top);
+    NSRect::new(NSPoint::new(x, -y - size.height), size)
+}
+
+pub(super) fn pointer() -> Option<(f64, f64)> {
+    let point = NSEvent::mouseLocation();
+    Some((point.x, -point.y))
+}
+
+/// `true` once the window is in its place.
+pub(super) fn hang(app: &AppHandle, label: &str, pointer: (f64, f64), share: f64, geometry: WindowGeometry) -> bool {
+    let Some(window) = app.get_webview_window(label) else {
+        return false;
+    };
+    let (done, placed) = std::sync::mpsc::sync_channel(1);
+    crate::app::on_main(app, move |_| {
+        let _ = done.send(place_held(&window, pointer, share, geometry.rect).is_some());
+    });
+    placed.recv().unwrap_or(false)
+}
+
+fn place_held(window: &WebviewWindow, pointer: (f64, f64), share: f64, source: WindowRect) -> Option<()> {
+    let mtm = MainThreadMarker::new()?;
+    let native = native_window(window)?;
+    let screen = screen_at(mtm, NSPoint::new(pointer.0, -pointer.1)).or_else(|| native.screen())?;
+    let frame = held_frame(pointer, share, source, screen.visibleFrame(), chrome(&native));
+    native.setFrame_display(frame, false);
+    if !native.isVisible() {
+        // Nobody would see a window of a hidden application.
+        NSApplication::sharedApplication(mtm).unhideWithoutActivation();
+        native.setLevel(NSFloatingWindowLevel);
+        native.orderFrontRegardless();
+    }
+    Some(())
+}
+
+pub(super) fn lower(window: &WebviewWindow) {
+    if let Some(native) = native_window(window) {
+        native.setLevel(NSNormalWindowLevel);
+        native.orderFrontRegardless();
+    }
 }
 
 /// Tao's show() makes the new window key, even when it was built unfocused.
@@ -101,6 +162,10 @@ pub(crate) fn reveal_application(app: &AppHandle, window: &WebviewWindow) -> boo
     let Some(native) = native_window(window) else {
         return false;
     };
+    // It came here in the person's hand and is where they want it.
+    if native.isVisible() {
+        return true;
+    }
     // Do not cover an already focused viewer: its input surface is still live.
     let application = NSApplication::sharedApplication(mtm);
     if let Some(key) = application.keyWindow()
@@ -403,6 +468,19 @@ mod tests {
             let small = application_frame(slot, source(160., 100.), work, chrome);
             assert_eq!(small.size, NSSize::new(320., 268.));
         }
+    }
+
+    #[test]
+    fn a_held_window_hangs_by_its_title_bar_on_the_screen_under_the_pointer() {
+        let work = NSRect::new(NSPoint::new(-1920., 320.), NSSize::new(1920., 1000.));
+        let held = |y: f64| held_frame((-1000., -y), 0.5, source(750., 470.), work, NSSize::new(0., 28.));
+        let frame = held(900.);
+        assert_eq!(frame.size, NSSize::new(750., 542.));
+        assert_eq!(frame.origin.x, -1375.);
+        assert_eq!(frame.origin.y + frame.size.height, 914.);
+        // In the menu bar the pointer is above the window.
+        let frame = held(1340.);
+        assert_eq!(frame.origin.y + frame.size.height, 1320.);
     }
 
     #[test]

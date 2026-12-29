@@ -1,4 +1,5 @@
 //! A native viewer owns exactly one remote session and a narrow IPC surface.
+pub(crate) mod held;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
@@ -72,6 +73,18 @@ struct Entry {
     toolbar_watch: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(target_os = "macos")]
     away: Option<Away>,
+}
+
+impl Entry {
+    fn live(&self) -> bool {
+        !self.closing && matches!(self.session.state, WindowState::Connecting | WindowState::Ready)
+    }
+
+    /// Whether the window hangs on the pointer. A session that ends meanwhile
+    /// keeps its `held`, and no release follows.
+    fn held(&self) -> bool {
+        self.session.held.is_some() && self.live()
+    }
 }
 
 /// Where a Mac's viewer is between minimizing in full screen and full screen.
@@ -1324,7 +1337,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     let on_active_space = macos::on_active_space(&window);
     #[cfg(target_os = "macos")]
     let in_front = macos::in_front(&window);
-    let (surface, covers, sequence, sending, resize, notify, waiting_visibility) = {
+    let (surface, covers, sequence, sending, resize, notify, waiting_visibility, held) = {
         let registry = app.state::<Viewers>();
         let mut entries = registry.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
@@ -1456,11 +1469,13 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             tracing::info!(view = %label, fullscreen, covers, in_front, visible, "viewer over its monitor");
         }
         entry.surface_sequence = entry.surface_sequence.wrapping_add(1);
+        let held = entry.held();
         let resize = requested_size(bounds, scale, pixels, entry.refresh_hz)
             .filter(|size| {
                 // The source would move the windows on its display to fit a
                 // size that the viewer only passes through.
                 !away
+                    && !held
                     && !entry.closing
                     && (entry.group.is_none() || visible)
                     && matches!(entry.session.state, WindowState::Connecting | WindowState::Ready)
@@ -1485,6 +1500,7 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
             resize,
             change.notify,
             waiting_visibility,
+            held,
         )
     };
     if let Some(visible) = waiting_visibility {
@@ -1492,6 +1508,11 @@ pub(crate) fn refresh_surface(app: &AppHandle, label: &str) {
     }
     if notify {
         let _ = app.emit_to(EventTarget::webview_window(label), "viewer-paused", &surface.session_id);
+    }
+    // The source hears where the person puts the window, not of the way there.
+    // Their letting go comes with a new state of the session, which calls this.
+    if held {
+        return;
     }
     let Ok(api) = api(app) else {
         return;
