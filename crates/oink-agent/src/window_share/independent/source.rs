@@ -1,5 +1,6 @@
 //! Only this Mac can select a window. A peer can control or return a
 //! selected window, never enumerate local applications or replace a slot.
+mod drops;
 use super::*;
 use oink_video::{WindowSender, capture};
 
@@ -24,8 +25,7 @@ pub(super) struct Source {
     serial: u32,
     revision: [u64; WINDOW_SLOTS],
     updates: Arc<Mutex<Updates>>,
-    drag: Option<(WindowInfo, f64, f64)>,
-    pressed: bool,
+    drops: drops::Drops,
     watch: Instant,
 }
 
@@ -82,6 +82,7 @@ impl Source {
         }
     }
     pub(super) async fn finish(mut self, error: Option<String>) -> WindowSession {
+        self.drops.finish().await;
         if let Some(sender) = self.sender.take() {
             sender.close().await;
         }
@@ -183,8 +184,7 @@ impl Owner {
             serial: 0,
             revision: Default::default(),
             updates: Default::default(),
-            drag: None,
-            pressed: capture::left_drag_point().is_some(),
+            drops: drops::Drops::start(self.node.clone(), self.handle.catalog.clone(), marker.clone()),
             watch: Instant::now(),
         });
         if request::source_paused(&self.node) || !self.streams.independent(peer, true) {
@@ -217,11 +217,14 @@ impl Owner {
         if self.apps.windows.iter().any(|s| s.session.view.source_window.id == id) {
             return Err(state_error(UNAVAILABLE));
         }
-        if self
-            .apps
-            .windows
-            .iter()
-            .any(|s| s.session.view.state == WindowState::Connecting)
+        // A picker request must not race an earlier title-bar drop and
+        // accidentally remember the virtual display as its original position.
+        if (original.is_none() && source.drops.waiting())
+            || self
+                .apps
+                .windows
+                .iter()
+                .any(|s| s.session.view.state == WindowState::Connecting)
         {
             return Err(state_error(CONNECTING));
         }
@@ -266,11 +269,17 @@ impl Owner {
             if !allowed() {
                 return Err(request::INTERRUPTED.into());
             }
-            let selected = capture::windows()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|w| w.id == id && w.pid == pid)
-                .ok_or(UNAVAILABLE)?;
+            // A queued drop may have been closed or dragged back during the
+            // first negotiation. Recheck just the original process and window.
+            let selected = capture::window_info(&WindowInfo {
+                id,
+                pid,
+                app_name: String::new(),
+                title: String::new(),
+                rect: original.unwrap_or(display),
+            })
+            .filter(|window| original.is_none_or(|from| drop_inside(from, window.rect, display)))
+            .ok_or(UNAVAILABLE)?;
             let before = capture::move_window_to_display(&selected, display).map_err(|e| e.to_string())?;
             let home = original.unwrap_or(before);
             let placed = (|| {
@@ -530,49 +539,15 @@ impl Owner {
             self.close_app(&id, Some(UNAVAILABLE.into()), true).await;
         }
         let source = self.apps.source.as_mut().unwrap();
-        // A drop is accepted only for a title bar that started off the receiving
-        // display and actually moved there. Never publish existing windows by scan.
-        if let Some((x, y)) = capture::left_drag_point() {
-            if !source.pressed {
-                source.pressed = true;
-                if !contains(display, x, y) {
-                    source.drag = capture::window_at_point(x, y)
-                        .filter(|w| y - w.rect.y < 56. && !on_screen(w.rect, display))
-                        .map(|w| (w, x, y));
-                }
-            }
-        } else if source.pressed {
-            source.pressed = false;
-            if let Some((before, x, y)) = source.drag.take()
-                && let Some(after) = capture::window_info(&before)
-                && drop_inside(before.rect, after.rect, display)
-                && !self
-                    .apps
-                    .windows
-                    .iter()
-                    .any(|app| same_window(&before, &app.session.view.source_window))
-            {
-                capture::return_drop_pointer(display, x, y);
-                if let Err(error) = self.send_app(peer, before.id, before.pid, Some(before.rect)).await {
-                    let _ = tokio::task::spawn_blocking(move || capture::restore_window(&before, before.rect)).await;
-                    tracing::warn!(?error, "independent window drop returned");
-                    if let Some(s) = &mut self.apps.source {
-                        let mut report = s.marker.clone();
-                        report.error = Some(match error {
-                            ApiError::InvalidState { message } | ApiError::Unavailable { message } => message,
-                            _ => UNAVAILABLE.into(),
-                        });
-                        self.node.emit(ApiEvent::WindowShare { session: report });
-                    }
-                }
-                return;
-            }
-        }
         let now = Instant::now();
-        if now.duration_since(source.watch) < WATCH {
+        let pending = source.drops.next(&self.apps.windows);
+        let due = now.duration_since(source.watch) >= WATCH;
+        if !due && pending.is_none() {
             return;
         }
-        source.watch = now;
+        if due {
+            source.watch = now;
+        }
         if source.screen.verify_binding().is_err()
             || !capture::is_extended_display(source.screen.display_id())
             || !request::recording::allowed()
@@ -585,8 +560,30 @@ impl Owner {
         {
             source.marker.geometry.rect = rect;
             source.marker.source_window.rect = rect;
-            source.drag = None;
+            source.drops.reposition(rect);
             self.publish_app(&self.apps.source.as_ref().unwrap().marker);
+        }
+        if let Some(window) = pending {
+            let source = self.apps.source.as_ref().unwrap();
+            let bounds = source.marker.geometry.rect;
+            let already_sent = self
+                .apps
+                .windows
+                .iter()
+                .any(|a| same_window(&a.session.view.source_window, &window));
+            if !already_sent
+                && drops::still_dropped(&window, bounds)
+                && let Err(error) = self.send_app(peer, window.id, window.pid, Some(window.rect)).await
+            {
+                drops::restore(window, bounds).await;
+                if let Some(s) = &self.apps.source {
+                    drops::rejected(&self.node, &s.marker, error);
+                }
+            }
+            self.apps.source.as_ref().unwrap().drops.pop();
+        }
+        if !due {
+            return;
         }
         for i in (0..self.apps.windows.len()).rev() {
             if let Err(error) = self.refresh_window(i).await {

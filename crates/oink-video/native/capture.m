@@ -383,13 +383,24 @@ bool oink_window_left_drag_point(double *x, double *y) {
 // WindowServer snapshots are cheap enough to poll during a drag. Do not
 // enumerate every application's AX windows or restart a shareable-content
 // enumeration on the input path. Capture rechecks both IDs with ScreenCaptureKit.
-static char *window_json(NSDictionary *record) {
+static char *window_json(NSDictionary *record, BOOL useApplicationFrame) {
     pid_t pid = [record[(id)kCGWindowOwnerPID] intValue];
     CGWindowID wid = [record[(id)kCGWindowNumber] unsignedIntValue];
     CGRect frame;
     if (!wid || pid <= 0 || [record[(id)kCGWindowLayer] intValue] != 0 || !record_rect(record, &frame)) return NULL;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!app || !shareable_owner(pid, app.bundleIdentifier)) return NULL;
+    // WindowServer reports a Stage Manager thumbnail for a shelved
+    // window. Preserve the actual document size and return position.
+    if (useApplicationFrame) {
+        AXUIElementRef owner = NULL, target = NULL;
+        CGRect document;
+        if (copy_ax_window(wid, pid, &owner, &target, &document, NULL)) {
+            frame = document;
+            CFRelease(target);
+            CFRelease(owner);
+        }
+    }
     return json_string(@{ @"id": @(wid), @"pid": @(pid),
         @"app_name": bounded_string(record[(id)kCGWindowOwnerName], 1024),
         @"title": bounded_string(record[(id)kCGWindowName], 4096),
@@ -400,8 +411,32 @@ char *oink_window_info(uint32_t windowID, int32_t expectedPID) {
     @autoreleasepool {
         NSDictionary *record = window_record(windowID);
         if ([record[(id)kCGWindowOwnerPID] intValue] != expectedPID) return NULL;
-        return window_json(record);
+        return window_json(record, YES);
     }
+}
+
+// A transparent status overlay can cover the whole display in the Quartz
+// list even though it ignores clicks. Ask accessibility for the actual hit.
+// A menu, popup or another process must never select the window behind it.
+static CGWindowID hit_window(CGPoint point, pid_t *owner) {
+    OinkGetWindow identify = window_id_function();
+    if (!identify || !AXIsProcessTrusted()) return 0;
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    AXUIElementSetMessagingTimeout(system, 0.15f);
+    AXUIElementRef hit = NULL;
+    AXUIElementCopyElementAtPosition(system, point.x, point.y, &hit);
+    CFRelease(system);
+    if (!hit) return 0;
+    CFTypeRef window = NULL;
+    AXUIElementGetPid(hit, owner);
+    AXUIElementCopyAttributeValue(hit, kAXWindowAttribute, &window);
+    CGWindowID wid = 0;
+    AXUIElementRef target = window && CFGetTypeID(window) == AXUIElementGetTypeID()
+        ? (AXUIElementRef)window : hit;
+    if (identify(target, &wid) != kAXErrorSuccess) wid = 0;
+    if (window) CFRelease(window);
+    CFRelease(hit);
+    return wid;
 }
 
 char *oink_window_at_point(double x, double y) {
@@ -415,8 +450,14 @@ char *oink_window_at_point(double x, double y) {
             if (!record_rect(record, &frame) || !CGRectContainsPoint(frame, point)) continue;
             NSNumber *alpha = record[(id)kCGWindowAlpha];
             if (alpha && alpha.doubleValue <= 0) continue;
-            // Never select a lower window underneath a menu or the viewer.
-            return window_json(record);
+            if ([record[(id)kCGWindowLayer] intValue] == 0) return window_json(record, NO);
+            pid_t owner = 0;
+            CGWindowID wid = hit_window(point, &owner);
+            if (!wid || owner <= 0) return NULL;
+            NSDictionary *target = window_record(wid);
+            if ([target[(id)kCGWindowOwnerPID] intValue] != owner || !record_rect(target, &frame)
+                || !CGRectContainsPoint(frame, point)) return NULL;
+            return window_json(target, NO);
         }
         return NULL;
     }
@@ -1357,6 +1398,46 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     if ([NSThread isMainThread]) verify(); else dispatch_async(dispatch_get_main_queue(), verify);
 }
 
+// A desktop-independent SCStream can flag every refresh as Complete even
+// when an occluding window is the only thing that changed. The invalidation
+// rectangles need not describe changes to this window's own pixels. Compare
+// the actual coded area of both planes, never row padding or a sparse hash.
+bool oink_window_plane_equal(const uint8_t *a, size_t aStride, const uint8_t *b, size_t bStride,
+                             size_t bytes, size_t rows) {
+    if (!a || !b || !bytes || !rows || aStride < bytes || bStride < bytes) return false;
+    if (aStride == bytes && bStride == bytes) return memcmp(a, b, bytes * rows) == 0;
+    for (size_t y = 0; y < rows; y++) {
+        if (memcmp(a + y * aStride, b + y * bStride, bytes)) return false;
+    }
+    return true;
+}
+
+static BOOL same_window_picture(CVPixelBufferRef current, CVPixelBufferRef previous) {
+    if (!previous || current == previous
+        || CVPixelBufferGetPixelFormatType(current) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        || CVPixelBufferGetPixelFormatType(previous) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        || CVPixelBufferGetWidth(previous) != CVPixelBufferGetWidth(current)
+        || CVPixelBufferGetHeight(previous) != CVPixelBufferGetHeight(current)) return NO;
+    // The capture queue keeps a single preceding sample alive. Compare in
+    // place and fail open on a lock failure: a one-pixel change still matters.
+    CVPixelBufferLockFlags flags = kCVPixelBufferLock_ReadOnly;
+    if (CVPixelBufferLockBaseAddress(current, flags) != kCVReturnSuccess) return NO;
+    BOOL same = NO;
+    if (CVPixelBufferLockBaseAddress(previous, flags) == kCVReturnSuccess) {
+        same = YES;
+        for (size_t i = 0; i < 2 && same; i++) {
+            same = oink_window_plane_equal(CVPixelBufferGetBaseAddressOfPlane(current, i),
+                                           CVPixelBufferGetBytesPerRowOfPlane(current, i),
+                                           CVPixelBufferGetBaseAddressOfPlane(previous, i),
+                                           CVPixelBufferGetBytesPerRowOfPlane(previous, i),
+                                           CVPixelBufferGetWidth(current), CVPixelBufferGetHeight(current) >> i);
+        }
+        CVPixelBufferUnlockBaseAddress(previous, flags);
+    }
+    CVPixelBufferUnlockBaseAddress(current, flags);
+    return same;
+}
+
 @implementation OinkDisplayCapture
 - (instancetype)init {
     self = [super init];
@@ -1498,6 +1579,13 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     if (!image) return;
     // Frames produced before a resize took effect belong to the old geometry.
     if (CVPixelBufferGetWidth(image) != self.geometry.width || CVPixelBufferGetHeight(image) != self.geometry.height) return;
+    if (self.independentWindow && status.integerValue == SCFrameStatusComplete && self.encoder
+        && !atomic_load(&windowHidden) && same_window_picture(image, self.latest)) {
+        // Do not displace a pending update, suppress a recovery, or use an
+        // unchanged refresh as a reason to encode another video frame.
+        if (self.fresh || atomic_load(&forceKeyframe)) [self encodeLatest];
+        return;
+    }
     if (!self.encoder) {
         NSString *failure = nil;
         if (![self makeEncoder:&failure]) { [self report:failure]; return; }
@@ -1778,6 +1866,26 @@ static void display_reconfigured(__unused CGDirectDisplayID display, CGDisplayCh
     [self.callbackLock lock];
     self.onFrame = NULL; self.onError = NULL; self.callbackContext = NULL;
     [self.callbackLock unlock];
+    if (self.independentWindow) {
+        // Stop can race a slow reconfiguration. Revoke the Rust callbacks
+        // above, then keep only the native owner alive until its queues drain.
+        dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+        dispatch_async(self.configurationQueue, ^{
+            if (self.started) {
+                dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+                [self.stream stopCaptureWithCompletionHandler:^(__unused NSError *error) {
+                    dispatch_semaphore_signal(stopped);
+                }];
+                dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            }
+            dispatch_async(self.queue, ^{
+                [self cleanup];
+                dispatch_semaphore_signal(drained);
+            });
+        });
+        dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        return;
+    }
     dispatch_sync(self.configurationQueue, ^{});
     if (self.started) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -1836,13 +1944,31 @@ static BOOL start_stream(OinkDisplayCapture *capture, SCContentFilter *filter, O
     }
     dispatch_semaphore_t started = dispatch_semaphore_create(0);
     __block NSError *startFailure = nil;
+    __block BOOL completed = NO, abandoned = NO;
+    __weak SCStream *pending = capture.stream;
     [capture.stream startCaptureWithCompletionHandler:^(NSError *problem) {
-        startFailure = problem;
+        BOOL stopLate;
+        @synchronized (started) {
+            completed = YES;
+            startFailure = problem;
+            stopLate = abandoned && !problem;
+        }
+        if (stopLate) [pending stopCaptureWithCompletionHandler:^(__unused NSError *ignored) {}];
         dispatch_semaphore_signal(started);
     }];
-    // A dedicated blocking worker owns startup; no main-queue wait or UI
-    // run-loop dependency is introduced here.
-    dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+    // Only one side of the timeout race is responsible for stopping a
+    // successful stream. A late start never touches the Rust callback context.
+    dispatch_time_t deadline = capture.independentWindow
+        ? dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC) : DISPATCH_TIME_FOREVER;
+    if (dispatch_semaphore_wait(started, deadline) != 0) {
+        @synchronized (started) {
+            abandoned = YES;
+            capture.started = completed && !startFailure;
+        }
+        [capture stop];
+        set_error(error, @"window capture start timed out");
+        return NO;
+    }
     if (startFailure) { [capture stop]; set_error(error, startFailure.localizedDescription); return NO; }
     capture.started = YES;
     return YES;

@@ -1309,6 +1309,41 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn independent_windows_ignore_only_padding_not_a_single_changed_pixel() {
+        unsafe extern "C" {
+            fn oink_window_plane_equal(
+                a: *const u8,
+                a_stride: usize,
+                b: *const u8,
+                b_stride: usize,
+                bytes: usize,
+                rows: usize,
+            ) -> bool;
+        }
+        let same = |a: &[u8], a_stride, b: &[u8], b_stride, width, rows| {
+            assert!(a.len() >= a_stride * rows && b.len() >= b_stride * rows);
+            // SAFETY: Both slices contain the indicated rows. The native function
+            // rejects invalid strides and reads no bytes beyond the active width.
+            unsafe { oink_window_plane_equal(a.as_ptr(), a_stride, b.as_ptr(), b_stride, width, rows) }
+        };
+        let reference = [16; 96];
+        // Y and interleaved UV have the same active byte width but different heights.
+        for rows in [4, 2] {
+            for stride in [16, 24] {
+                let mut sample = [255; 96];
+                for row in 0..rows {
+                    sample[row * stride..row * stride + 16].fill(16);
+                }
+                assert!(same(&reference, 16, &sample, stride, 16, rows));
+                sample[(rows - 1) * stride + 15] = 17;
+                assert!(!same(&reference, 16, &sample, stride, 16, rows));
+            }
+        }
+        assert!(!same(&reference, 16, &reference, 16, 17, 4));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn keepalives_yield_to_encoder_work_and_recovery_does_not_wait_for_idle() {
         unsafe extern "C" {
             fn oink_video_repeat_due(elapsed_us: u64, in_flight: u32, keyframe: bool, independent: bool) -> bool;
