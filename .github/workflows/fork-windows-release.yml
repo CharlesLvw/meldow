@@ -1,5 +1,8 @@
 name: Fork Windows release
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       build:
@@ -22,7 +25,7 @@ env:
   PYTHONUTF8: '1'
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
   MELDOW_REPORT_REGION: eu
-  BUILD: ${{ inputs.build }}
+  BUILD: ${{ inputs.build || '100' }}
 jobs:
   windows-release:
     runs-on: windows-2022
