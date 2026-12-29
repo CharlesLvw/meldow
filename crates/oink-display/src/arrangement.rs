@@ -131,22 +131,26 @@ impl NativeConfiguration {
 /// Closest integer position for a moved rectangle. The whole graph, including
 /// stationary components disconnected by moving a bridge, must remain connected.
 pub fn snap(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point, ArrangementError> {
-    nearest(rectangles, moving, desired, |_| 1.0)
+    nearest(rectangles, moving, desired, |_| 1.0, None)
 }
 
 /// Like `snap`, but joined to a neighbour along at least half of the shorter side, so that a
-/// window can be dragged across. Any contact counts where there is no such position.
+/// window can be dragged across. It slides along the side that `snap` finds. Another side
+/// counts where there is no such position, and then any contact.
 pub fn snap_beside(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point, ArrangementError> {
-    nearest(rectangles, moving, desired, |side| (side / 2.0).ceil()).or_else(|_| snap(rectangles, moving, desired))
+    let snapped = snap(rectangles, moving, desired)?;
+    let half = |along| nearest(rectangles, moving, desired, |side| (side / 2.0).ceil(), along);
+    Ok(half(Some(snapped)).or_else(|_| half(None)).unwrap_or(snapped))
 }
 
 /// `contact` gives the length of the common edge that one neighbour needs at least, for the
-/// shorter one of the two sides.
+/// shorter one of the two sides. The result shares a coordinate with `along`, if given.
 fn nearest(
     rectangles: &[Rect],
     moving: usize,
     desired: Point,
     contact: impl Fn(f64) -> f64,
+    along: Option<Point>,
 ) -> Result<Point, ArrangementError> {
     if moving >= rectangles.len() || rectangles.len() > 256 || rectangles.iter().any(|r| !valid_rect(*r)) {
         return Err(ArrangementError::Invalid);
@@ -182,6 +186,9 @@ fn nearest(
     for x in xs {
         for y in &ys {
             let position = Point::new(x, *y);
+            if along.is_some_and(|p| p.x != x && p.y != *y) {
+                continue;
+            }
             let cost = (x - desired.x).powi(2) + (*y - desired.y).powi(2);
             if best.as_ref().is_some_and(|(c, _)| cost >= *c) {
                 continue;
@@ -239,6 +246,10 @@ mod tests {
         let above = Point::new(2461.0, -1560.0);
         assert_eq!(snap(&rs, 1, above), Ok(Point::new(1512.0, -1439.0)));
         assert_eq!(snap_beside(&rs, 1, above), Ok(Point::new(1512.0, -949.0)));
+        // Above its right end it stays above, although the right side is nearer.
+        let above = Point::new(1427.0, -1561.0);
+        assert_eq!(snap(&rs, 1, above), Ok(Point::new(1427.0, -1440.0)));
+        assert_eq!(snap_beside(&rs, 1, above), Ok(Point::new(756.0, -1440.0)));
         let beside = Point::new(1900.0, -300.0);
         assert_eq!(snap(&rs, 1, beside), Ok(Point::new(1512.0, -300.0)));
         assert_eq!(snap_beside(&rs, 1, beside), Ok(Point::new(1512.0, -300.0)));
@@ -249,6 +260,7 @@ mod tests {
             Ok(Point::new(100.0, 99.0))
         );
         assert_eq!(snap(&rs[..1], 0, above), Ok(above));
+        assert_eq!(snap_beside(&rs[..1], 0, above), Ok(above));
     }
 
     #[test]
