@@ -209,6 +209,10 @@ impl Desk {
     fn index(&self, id: &str) -> Option<usize> {
         self.windows.iter().position(|s| s.session.view.id == id)
     }
+    pub(super) fn session(&mut self, id: &str) -> Option<&mut Session> {
+        let mut sessions = self.windows.iter_mut().map(|app| &mut app.session);
+        sessions.find(|s| s.view.id == id)
+    }
     pub(super) fn new_input(&self, input: &WindowInput) -> bool {
         self.index(&input.session_id)
             .is_some_and(|i| input.sequence > self.windows[i].session.last_input)
@@ -462,23 +466,18 @@ impl Owner {
             self.interrupted_control().await;
         }
     }
-    pub(super) fn app_place(&mut self, id: String, area: WindowRect, covers: bool) {
-        let Some(index) = self.apps.index(&id) else {
-            return;
-        };
-        let known = self.apps.windows[index].session.view.place.as_ref();
-        let Some(place) = self.viewer_place(area, covers, known) else {
-            return;
-        };
-        let view = &mut self.apps.windows[index].session.view;
-        if view.direction != WindowDirection::Viewer || view.place.as_ref() == Some(&place) {
-            return;
-        }
-        view.place = Some(place.clone());
-        let peer = view.peer;
-        if self.apps.recovery.is_none() {
-            // A source of an earlier version has no use for it.
-            let _ = self.streams.send(peer, &Action::ViewerPlace { id, place });
+    pub(super) fn tell_app_places(&mut self, monitors: &[DisplayInfo]) {
+        for app in &mut self.apps.windows {
+            let Some(place) = app.session.new_place(monitors) else {
+                continue;
+            };
+            let view = &mut app.session.view;
+            view.place = Some(place.clone());
+            if self.apps.recovery.is_none() {
+                // A source of an earlier version has no use for it.
+                let id = view.id.clone();
+                let _ = self.streams.send(view.peer, &Action::ViewerPlace { id, place });
+            }
         }
     }
     // The input thread has already cleared its key/button ledgers and

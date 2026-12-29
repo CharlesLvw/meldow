@@ -322,6 +322,40 @@ fn the_own_pointer_enters_the_picture_where_the_screens_do_not_touch_natively() 
     assert!(near(desk.cursor[W], -1920., 100. + 220. / 3.));
 }
 
+/// The system joins the picture and the monitor at one height, the desk at another one.
+#[test]
+fn the_own_pointer_keeps_its_height_on_the_desk_where_the_screens_touch_natively() {
+    let mut desk = Desk::new(W, left_of_windows());
+    for gap_travel in [false, true] {
+        desk.canvas.settings.gap_travel = gap_travel;
+        desk.show(Some("external"));
+        for step in [1., 40.] {
+            desk.start(W, -2., 600.);
+            assert_eq!(desk.push(W, step, 0.), "virtual > windows");
+            assert!((desk.cursor[W].y - 690.).abs() < 0.01);
+            desk.start(W, 1., 600.);
+            assert_eq!(desk.push(W, -step, 0.), "windows > virtual");
+            assert!((desk.cursor[W].y - 540.).abs() < 0.01);
+        }
+    }
+    // What a button drags stays under the cursor of the system.
+    desk.start(W, -2., 600.);
+    desk.button(W, true);
+    assert_eq!(desk.push(W, 40., 0.), "virtual > windows");
+    assert!((desk.cursor[W].y - 600.).abs() < 0.01);
+}
+
+/// Natively the laptop's screen touches the lower end of the picture. On the desk the
+/// external monitor stands there.
+#[test]
+fn the_own_pointer_leaves_the_picture_for_the_screen_beside_it_on_the_desk() {
+    let mut desk = Desk::new(M, Rect::new(1470., -1280., 2560., 1440.));
+    desk.show(Some("windows"));
+    desk.start(M, 1600., 80.);
+    assert_eq!(desk.push(M, -40., 0.), "virtual > external");
+    assert!((desk.cursor[M].y + 400. / 3.).abs() < 0.01);
+}
+
 #[test]
 fn a_held_button_drags_onto_the_picture_and_back() {
     let mut desk = Desk::new(W, left_of_windows());

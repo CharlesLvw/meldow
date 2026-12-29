@@ -4,6 +4,8 @@ use crate::{
     api::DeviceKey,
     node::{Node, lock},
 };
+use oink_display::layout::Layout;
+use oink_foundation::DeviceId;
 use oink_protocol::v1::dto;
 use serde::{Deserialize, Serialize};
 
@@ -25,11 +27,25 @@ pub struct PhysicalDevice {
 }
 pub type PhysicalTopology = Vec<PhysicalDevice>;
 
-pub fn from_facts(table: &crate::config_module::MemberTable) -> Option<PhysicalTopology> {
+/// The displays that a computer has on its desk. It also reports the virtual display of a
+/// running session, which has no place on the canvas and is gone afterwards.
+pub(super) fn on_desk(device: DeviceId, facts: &dto::DeviceFacts, layout: &Layout) -> Option<Vec<dto::DisplayFact>> {
+    let mut displays = facts.displays().ok()?.0;
+    displays.retain(|d| {
+        let placed = |key: &str| {
+            let mut screens = layout.screens.iter();
+            screens.any(|s| s.id.device == device && s.id.display == key)
+        };
+        !d.is_virtual().is_ok_and(|v| v) || d.key().is_ok_and(|key| placed(&key.0))
+    });
+    Some(displays)
+}
+
+pub fn from_facts(table: &crate::config_module::MemberTable, layout: &Layout) -> Option<PhysicalTopology> {
     let mut topology = Vec::new();
     for member in &table.members {
         let mut screens = Vec::new();
-        for display in member.facts.as_ref()?.displays().ok()?.0 {
+        for display in on_desk(member.device, member.facts.as_ref()?, layout)? {
             let bounds = display.bounds().ok()?;
             screens.push(PhysicalScreen {
                 id: display.key().ok()?.0,

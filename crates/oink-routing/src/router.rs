@@ -1961,6 +1961,13 @@ impl Router {
         let cur = ScreenPos::new(ScreenId::new(me, key), bounds.clamp(c));
         self.pointer = Some(cur.clone());
         self.local_cursor = Some(cur.clone());
+        if let Some(dst) = prev.as_ref().and_then(|prev| self.across_picture(prev, &cur, (dx, dy))) {
+            self.resistance = None;
+            self.dnd_off_edge();
+            self.out.push(Output::Inject(InjectEvent::MoveTo { pos: dst.local }));
+            self.pointer = Some(dst);
+            return Disposition::Swallow;
+        }
         // Gap geometry owns edge decisions even when this step stayed on the
         // screen. The legacy edge band below would otherwise hand off one pixel
         // early (or at the inclusive left/top edge), skipping the entire gap.

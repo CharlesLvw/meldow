@@ -168,8 +168,8 @@ impl Node {
             let device = DeviceKey(member.device);
             let facts = member.facts.as_ref();
             let connected = facts
-                .and_then(|f| f.displays().ok())
-                .map(|d| d.0.into_iter().filter_map(|d| d.key().ok().map(|s| s.0)).collect());
+                .and_then(|f| super::topology::on_desk(member.device, f, layout))
+                .map(|d| d.into_iter().filter_map(|d| d.key().ok().map(|s| s.0)).collect());
             connected_screens.insert(device, connected);
             if member.online {
                 std::collections::BTreeSet::insert(&mut online_devices, device);
@@ -275,7 +275,7 @@ impl Node {
         }
         Ok(Observation {
             layout_version: applied.version.clone(),
-            physical_topology: super::topology::from_facts(&table),
+            physical_topology: super::topology::from_facts(&table, layout),
             snapshot,
             devices,
             device_state: DeviceState {
