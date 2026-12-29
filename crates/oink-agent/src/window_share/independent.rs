@@ -462,8 +462,12 @@ impl Owner {
             self.interrupted_control().await;
         }
     }
-    pub(super) fn app_place(&mut self, id: String, place: ViewerPlace) {
+    pub(super) fn app_place(&mut self, id: String, area: WindowRect, covers: bool) {
         let Some(index) = self.apps.index(&id) else {
+            return;
+        };
+        let known = self.apps.windows[index].session.view.place.as_ref();
+        let Some(place) = self.viewer_place(area, covers, known) else {
             return;
         };
         let view = &mut self.apps.windows[index].session.view;

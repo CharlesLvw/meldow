@@ -999,14 +999,12 @@ impl Owner {
                     session.viewer = Some(size);
                 }
             }
+            Command::ViewerPlace { id, area, covers } if self.apps.active() => self.app_place(id, area, covers),
             Command::ViewerPlace { id, area, covers } => {
-                let Some(place) = self.viewer_place(area, covers) else {
+                let known = self.session.as_ref().and_then(|s| s.view.place.as_ref());
+                let Some(place) = self.viewer_place(area, covers, known) else {
                     return;
                 };
-                if self.apps.active() {
-                    self.app_place(id, place);
-                    return;
-                }
                 let Some(session) = self.session.as_mut().filter(|s| {
                     s.view.id == id
                         && s.view.direction == WindowDirection::Viewer
@@ -1126,10 +1124,16 @@ impl Owner {
             }
         }
     }
-    fn viewer_place(&self, area: WindowRect, covers: bool) -> Option<ViewerPlace> {
+    /// A picture that is on no monitor any more covers none, and the last one stays known.
+    fn viewer_place(&self, area: WindowRect, covers: bool, known: Option<&ViewerPlace>) -> Option<ViewerPlace> {
         let displays = self.node.link_config().ok()?.local_displays();
-        let monitor = monitor_under(&displays.displays, area)?;
-        Some(ViewerPlace { monitor, covers })
+        match monitor_under(&displays.displays, area) {
+            Some(monitor) => Some(ViewerPlace { monitor, covers }),
+            None => known.map(|place| ViewerPlace {
+                monitor: place.monitor.clone(),
+                covers: false,
+            }),
+        }
     }
     async fn receive(&mut self, peer: DeviceId, action: Action) {
         if matches!(
@@ -1231,6 +1235,7 @@ impl Owner {
                         && s.view.display
                         && s.view.place.as_ref() != Some(&place)
                 }) {
+                    tracing::info!(monitor = %place.monitor, covers = place.covers, "extended display shown on a monitor");
                     session.view.place = Some(place);
                     publish_place(&self.node, &session.view);
                     self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
