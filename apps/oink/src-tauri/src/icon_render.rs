@@ -1,6 +1,5 @@
 //! Desktop icons follow light/dark mode. Tray indicators also use the accent.
 use oink_agent::config::{ThemeAccent, ThemeMode};
-#[cfg(any(windows, test))]
 use resvg::{tiny_skia, usvg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +17,6 @@ impl Appearance {
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn render_windows(dark: bool, size: u32) -> Result<tiny_skia::Pixmap, String> {
     let source = if dark {
         include_str!("../icons/appicon-windows-dark.svg")
@@ -28,8 +26,7 @@ pub(crate) fn render_windows(dark: bool, size: u32) -> Result<tiny_skia::Pixmap,
     render_svg(source, size)
 }
 
-/// What a window shows as its icon.
-#[cfg(any(windows, test))]
+/// What a window shows as its icon, or a Mac's Dock for a whole process.
 #[derive(PartialEq)]
 pub(crate) enum Picture {
     Meldow,
@@ -61,9 +58,39 @@ pub(crate) fn render_window(picture: &Picture, dark: bool, small: u32) -> Result
     }
 }
 
+/// The icon in a Mac's Dock for an application on another computer, as a PNG.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_dock(icon: &str, dark: bool) -> Result<Vec<u8>, String> {
+    let icon = with_margin(foreign_icon(icon)?)?;
+    mark(icon, dark)?.encode_png().map_err(|e| e.to_string())
+}
+
+/// Icons on a Mac leave about a tenth free on each side. One that fills its
+/// square, as many do on Windows, would look too large beside them.
+#[cfg(any(target_os = "macos", test))]
+fn with_margin(icon: tiny_skia::Pixmap) -> Result<tiny_skia::Pixmap, String> {
+    let edge = icon.width();
+    let border = |at: u32| !(edge / 16..edge - edge / 16).contains(&at);
+    let mut opaque = icon.pixels().iter().zip(0..).filter(|(pixel, _)| pixel.alpha() >= 128);
+    if !opaque.any(|(_, at)| border(at % edge) || border(at / edge)) {
+        return Ok(icon);
+    }
+    let icon = scale_down(icon, edge * 4 / 5)?;
+    let margin = (edge - icon.width()) as i32 / 2;
+    let mut framed = tiny_skia::Pixmap::new(edge, edge).ok_or("invalid icon dimensions")?;
+    framed.draw_pixmap(
+        margin,
+        margin,
+        icon.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    Ok(framed)
+}
+
 /// Another computer sent this picture. Its size is read before the decoder
 /// reserves memory for it.
-#[cfg(any(windows, test))]
 fn foreign_icon(icon: &str) -> Result<tiny_skia::Pixmap, String> {
     use base64::Engine;
     let png = base64::engine::general_purpose::STANDARD
@@ -82,7 +109,6 @@ fn foreign_icon(icon: &str) -> Result<tiny_skia::Pixmap, String> {
 
 /// Goes down in halves. A single large step skips most pixels, and fine detail
 /// becomes noise.
-#[cfg(any(windows, test))]
 fn scale_down(mut image: tiny_skia::Pixmap, size: u32) -> Result<tiny_skia::Pixmap, String> {
     while image.width() > size {
         let edge = size.max(image.width() / 2);
@@ -107,7 +133,6 @@ fn scale_down(mut image: tiny_skia::Pixmap, size: u32) -> Result<tiny_skia::Pixm
 
 /// Meldow's icon on the corner, with a clear ring around it, tells the window
 /// from those of the same application on this computer.
-#[cfg(any(windows, test))]
 fn mark(mut icon: tiny_skia::Pixmap, dark: bool) -> Result<tiny_skia::Pixmap, String> {
     let size = icon.width() * 45 / 100;
     let ring = (icon.width() / 32).max(1);
@@ -142,7 +167,6 @@ pub(crate) fn render_tray(
     render_svg(&svg, size)
 }
 
-#[cfg(any(windows, test))]
 fn render_svg(svg: &str, size: u32) -> Result<tiny_skia::Pixmap, String> {
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).map_err(|e| e.to_string())?;
     let mut pixels = tiny_skia::Pixmap::new(size, size).ok_or("invalid icon dimensions")?;
@@ -288,6 +312,36 @@ mod tests {
         for (x, y) in [(75, 99), (99, 75), (99, 99), (124, 99)] {
             let pixel = large.pixel(x, y).unwrap();
             assert!(pixel.alpha() == 255 && !red(&large, x, y), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn an_icon_that_fills_its_square_gets_a_margin_in_the_dock() {
+        let dock = |icon: &tiny_skia::Pixmap| {
+            let png = render_dock(&base64_png(icon), false).unwrap();
+            tiny_skia::Pixmap::decode_png(&png).unwrap()
+        };
+        let alpha = |image: &tiny_skia::Pixmap, x, y| image.pixel(x, y).unwrap().alpha();
+        let mut icon = tiny_skia::Pixmap::new(100, 100).unwrap();
+        icon.fill(tiny_skia::Color::from_rgba8(200, 0, 0, 255));
+        let framed = dock(&icon);
+        assert_eq!((framed.width(), framed.height()), (100, 100));
+        for (at, seen) in [(8, 0), (12, 255)] {
+            assert_eq!((alpha(&framed, at, 40), alpha(&framed, 40, at)), (seen, seen));
+        }
+        assert_eq!((alpha(&framed, 88, 20), alpha(&framed, 92, 20)), (255, 0));
+        // Meldow's mark lies on the corner of the whole square.
+        assert_eq!(alpha(&framed, 95, 80), 255);
+
+        // One with a margin of its own keeps its size. A faint shadow does not count.
+        for (at, pixel) in icon.pixels_mut().iter_mut().enumerate() {
+            if !(8..92).contains(&(at % 100)) || !(8..92).contains(&(at / 100)) {
+                *pixel = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 60).unwrap();
+            }
+        }
+        let kept = dock(&icon);
+        for (at, seen) in [(7, 60), (8, 255)] {
+            assert_eq!((alpha(&kept, at, 40), alpha(&kept, 40, at)), (seen, seen));
         }
     }
 

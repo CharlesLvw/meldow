@@ -12,8 +12,9 @@ use crate::icon_render::Appearance;
 #[derive(Default)]
 pub(crate) struct AppIcon {
     settings: Mutex<Settings>,
+    /// What the Dock shows, and whether in the dark appearance.
     #[cfg(target_os = "macos")]
-    applied_dark: Mutex<Option<bool>>,
+    applied: Mutex<Option<(crate::icon_render::Picture, bool)>>,
     #[cfg(windows)]
     windows: Mutex<std::collections::HashMap<String, platform::WindowIcons>>,
     #[cfg(windows)]
@@ -123,12 +124,12 @@ pub(crate) fn dock(app: &AppHandle, force: bool) {
     let state = app.state::<AppIcon>();
     let mut settings = state.settings.lock().unwrap();
     settings.system_dark = oink_agent::appearance::system_dark(mtm);
-    let dark = settings.appearance().dark;
+    let look = (crate::viewer::dock_picture(app), settings.appearance().dark);
     drop(settings);
-    let mut applied = state.applied_dark.lock().unwrap();
-    if force || *applied != Some(dark) {
-        match platform::apply(mtm, crate::viewer::own_process(app), dark) {
-            Ok(()) => *applied = Some(dark),
+    let mut applied = state.applied.lock().unwrap();
+    if force || applied.as_ref() != Some(&look) {
+        match platform::apply(mtm, &look.0, look.1) {
+            Ok(()) => *applied = Some(look),
             Err(error) => tracing::warn!(%error, "could not update Dock icon"),
         }
     }
@@ -199,17 +200,29 @@ pub(crate) fn closed(app: &AppHandle, label: &str) {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use crate::icon_render::{Picture, render_dock};
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
 
-    pub(super) fn apply(mtm: MainThreadMarker, display: bool, dark: bool) -> Result<(), String> {
-        // Let AppKit pick a resolution instead of rasterizing filters on the main thread.
-        let icon: &[u8] = match (display, dark) {
-            (false, false) => include_bytes!("../icons/icon.icns"),
-            (false, true) => include_bytes!("../icons/icon-dark.icns"),
-            (true, false) => include_bytes!("../icons/display-macos.png"),
-            (true, true) => include_bytes!("../icons/display-macos-dark.png"),
+    pub(super) fn apply(mtm: MainThreadMarker, picture: &Picture, dark: bool) -> Result<(), String> {
+        let drawn;
+        // Let AppKit pick a resolution of our artwork instead of rasterizing filters on the main thread.
+        let icon: &[u8] = match (picture, dark) {
+            (Picture::Meldow, false) => include_bytes!("../icons/icon.icns"),
+            (Picture::Meldow, true) => include_bytes!("../icons/icon-dark.icns"),
+            (Picture::ExtendedDisplay, false) => include_bytes!("../icons/display-macos.png"),
+            (Picture::ExtendedDisplay, true) => include_bytes!("../icons/display-macos-dark.png"),
+            (Picture::Application(icon), _) => match render_dock(icon, dark) {
+                Ok(png) => {
+                    drawn = png;
+                    &drawn
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an application without a usable icon shows Meldow's in the Dock");
+                    return apply(mtm, &Picture::Meldow, dark);
+                }
+            },
         };
         let data = NSData::with_bytes(icon);
         let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or("could not decode application icon")?;

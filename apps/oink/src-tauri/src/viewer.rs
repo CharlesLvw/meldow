@@ -31,6 +31,9 @@ pub(crate) struct Viewers {
     retired: Mutex<VecDeque<(oink_foundation::DeviceId, String)>>,
     /// Stop requests on their way to the backend. Such a process ends after them.
     stopping: AtomicUsize,
+    /// The icon of the first window's application. It stays when that window goes.
+    #[cfg(target_os = "macos")]
+    icon: std::sync::OnceLock<Arc<str>>,
 }
 impl Viewers {
     pub(crate) fn new(only: Option<String>) -> Self {
@@ -267,6 +270,17 @@ pub(crate) fn picture(app: &AppHandle, label: &str) -> crate::icon_render::Pictu
     }
 }
 
+/// What the Dock shows for this process, by the same rule.
+#[cfg(target_os = "macos")]
+pub(crate) fn dock_picture(app: &AppHandle) -> crate::icon_render::Picture {
+    use crate::icon_render::Picture;
+    if display_process(app) {
+        return Picture::ExtendedDisplay;
+    }
+    let icon = app.state::<Viewers>().icon.get().cloned();
+    icon.map_or(Picture::Meldow, Picture::Application)
+}
+
 pub(crate) fn allows_command(command: &str) -> bool {
     matches!(
         command,
@@ -489,6 +503,13 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
             (label, true, None, false)
         }
     };
+    // The backend named the process after the application of its first window.
+    #[cfg(target_os = "macos")]
+    if label == "viewer-1"
+        && let Some(icon) = &value.icon
+    {
+        let _ = app.state::<Viewers>().icon.set(icon.clone());
+    }
     // Outside the registry's lock: a changed status refreshes the surface.
     if let Some(native) = native_geometry {
         native.changed(value.geometry);
@@ -505,6 +526,8 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
             let _ = window.set_title(&title);
         }
         // The icon of an application arrives after its window.
+        #[cfg(target_os = "macos")]
+        crate::app_icon::dock(app, false);
         #[cfg(windows)]
         if let Some(window) = app.get_webview_window(&label) {
             crate::app_icon::prepare_window(app, &window);
