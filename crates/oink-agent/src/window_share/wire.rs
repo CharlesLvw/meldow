@@ -52,6 +52,12 @@ pub(crate) enum Action {
         id: String,
         size: ViewerSize,
     },
+    /// Viewer → source: the monitor that shows the picture. Not part of the
+    /// pointer's surface, as it matters just as much without focus.
+    ViewerPlace {
+        id: String,
+        place: ViewerPlace,
+    },
     Input {
         input: WindowInput,
     },
@@ -71,6 +77,7 @@ impl Action {
             | Self::Answer { id, .. }
             | Self::Geometry { id, .. }
             | Self::ViewerSize { id, .. }
+            | Self::ViewerPlace { id, .. }
             | Self::Close { id, .. } => id,
             Self::Input { input } => &input.session_id,
         }
@@ -104,6 +111,7 @@ impl Action {
                     ..
                 } => geometry.valid() && source_display_key.as_deref().is_none_or(valid_source_display_key),
                 Self::ViewerSize { size, .. } => size.valid(),
+                Self::ViewerPlace { place, .. } => place.valid(),
                 Self::Input { input } => input.valid(),
                 Self::Close { reason, .. } => reason.as_ref().is_none_or(|r| r.len() <= 1024),
             }
@@ -259,6 +267,31 @@ mod tests {
         };
         assert!(encode(&action).is_err());
     }
+    #[test]
+    fn viewer_place_names_one_monitor_and_nothing_else() {
+        let action = Action::ViewerPlace {
+            id: "a".repeat(32),
+            place: ViewerPlace {
+                monitor: "12345678-90AB-CDEF-0123-456789ABCDEF".into(),
+                covers: true,
+            },
+        };
+        assert_eq!(decode(encode(&action).unwrap()).unwrap(), action);
+        let mut value = serde_json::to_value(&action).unwrap();
+        value["place"]["display"] = serde_json::json!("other");
+        assert!(serde_json::from_value::<Action>(value).is_err());
+        for monitor in [String::new(), "x".repeat(513)] {
+            let place = ViewerPlace { monitor, covers: false };
+            assert!(
+                encode(&Action::ViewerPlace {
+                    id: "a".repeat(32),
+                    place
+                })
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn viewer_size_roundtrips_and_rejects_unbounded_values() {
         let action = Action::ViewerSize {

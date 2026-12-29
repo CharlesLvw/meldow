@@ -380,6 +380,7 @@ fn offer_profile(components: super::Components) -> oink_network::negotiation::Of
             oink_foundation::window_share::WINDOWS_SOURCE_CAPABILITY,
             oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
             oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
+            oink_foundation::window_share::VIEWER_PLACE_CAPABILITY,
             oink_foundation::window_share::INDEPENDENT_CAPABILITY,
             oink_foundation::window_share::INDEPENDENT_MAC_VIEWER_CAPABILITY,
             oink_foundation::window_share::WINDOW_GROUPS_CAPABILITY,
@@ -443,6 +444,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
                 oink_foundation::window_share::WINDOWS_SOURCE_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_KEY_CAPABILITY,
                 oink_foundation::window_share::DISPLAY_REQUEST_CAPABILITY,
+                oink_foundation::window_share::VIEWER_PLACE_CAPABILITY,
                 crate::computer_use::CAPABILITY,
                 "oink.wallpaper/1",
                 "oink.layout.projection/1",
@@ -480,7 +482,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oink_foundation::window_share::{MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY};
+    use oink_foundation::window_share::{MAC_VIEWER_CAPABILITY, VIEWER_PLACE_CAPABILITY, WINDOWS_SOURCE_CAPABILITY};
 
     #[test]
     fn independent_window_roles_require_a_test_build_and_companions() {
@@ -513,7 +515,11 @@ mod tests {
     fn display_directions_are_optional_and_require_companions() {
         let user = application_profile();
         let prelogin = offer_profile(Profile::Prelogin.components());
-        for capability in [MAC_VIEWER_CAPABILITY, WINDOWS_SOURCE_CAPABILITY] {
+        for capability in [
+            MAC_VIEWER_CAPABILITY,
+            WINDOWS_SOURCE_CAPABILITY,
+            VIEWER_PLACE_CAPABILITY,
+        ] {
             assert!(user.capabilities.iter().any(|id| id == capability));
             assert!(oink_protocol::v1::registry::CAPABILITIES.contains(&capability));
             assert!(!oink_protocol::v1::registry::BASELINE.contains(&capability));

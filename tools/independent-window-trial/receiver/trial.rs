@@ -399,6 +399,12 @@ impl Api {
         // The prerecorded source is fixed. The renderer follows the actual client area.
         independent_slot(&id).map(|_| ()).ok_or_else(invalid)
     }
+    pub(crate) fn window_share_viewer_place(&self, id: String, area: WindowRect, _: bool) -> Result<(), ApiError> {
+        independent_slot(&id)
+            .filter(|_| area.valid())
+            .map(|_| ())
+            .ok_or_else(invalid)
+    }
     pub(crate) fn window_share_surface(&self, surface: WindowSurface) -> Result<(), ApiError> {
         if !surface.valid() {
             return Err(invalid());
@@ -440,6 +446,7 @@ fn session(i: usize) -> WindowSession {
         error: None,
         display: false,
         source_display_key: None,
+        place: None,
     }
 }
 

@@ -16,7 +16,7 @@ use crate::{
     threads::input::InputCommand,
 };
 use layout_restore::LayoutGuard;
-use oink_foundation::{DeviceId, input::MouseButton, session::Boot, window_share::*};
+use oink_foundation::{DeviceId, display::DisplayInfo, input::MouseButton, session::Boot, window_share::*};
 use oink_network::link::{ModuleEvent, ModulePort};
 #[cfg(target_os = "macos")]
 pub(crate) use request::recording;
@@ -83,6 +83,21 @@ fn accept_viewer_key(view: &mut WindowSession, key: Option<String>) -> Result<bo
     }
     view.source_display_key = key;
     Ok(true)
+}
+
+/// The monitor that shows most of a window, if any.
+fn monitor_under(displays: &[DisplayInfo], area: WindowRect) -> Option<String> {
+    let shared = |d: &DisplayInfo| {
+        let w = (area.x + area.width).min(d.bounds.right()) - area.x.max(d.bounds.x);
+        let h = (area.y + area.height).min(d.bounds.bottom()) - area.y.max(d.bounds.y);
+        w.max(0.) * h.max(0.)
+    };
+    displays
+        .iter()
+        .map(|d| (shared(d), d))
+        .filter(|(area, _)| *area > 0.)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, d)| d.key.clone())
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -157,6 +172,7 @@ fn placeholder(peer: DeviceId, id: String, name: &str, direction: WindowDirectio
         error: None,
         display: true,
         source_display_key: None,
+        place: None,
     }
 }
 
@@ -203,6 +219,12 @@ enum Command {
     ViewerSize {
         id: String,
         size: ViewerSize,
+    },
+    /// Viewer side: the window moved, or began or stopped to cover a monitor.
+    ViewerPlace {
+        id: String,
+        area: WindowRect,
+        covers: bool,
     },
     /// Source side: the extended display finished resizing.
     Resized {
@@ -284,6 +306,14 @@ impl Handle {
         }
         self.tx
             .try_send(Command::ViewerSize { id, size })
+            .map_err(|_| unavailable("Window sharing is busy or stopped"))
+    }
+    pub fn viewer_place(&self, id: String, area: WindowRect, covers: bool) -> ApiResult<()> {
+        if !valid_session_id(&id) || !area.valid() {
+            return Err(invalid("Invalid viewer position"));
+        }
+        self.tx
+            .try_send(Command::ViewerPlace { id, area, covers })
             .map_err(|_| unavailable("Window sharing is busy or stopped"))
     }
     pub fn surface(&self, mut surface: WindowSurface) -> ApiResult<()> {
@@ -613,6 +643,7 @@ impl Owner {
         );
         lock(&self.handle.snapshot).revoke(&session.view.id);
         session.view.source_display_key = None;
+        session.view.place = None;
         session.drag.finish(Instant::now());
         if let Some(task) = session.preparing.take() {
             task.abort();
@@ -966,6 +997,29 @@ impl Owner {
                     session.viewer = Some(size);
                 }
             }
+            Command::ViewerPlace { id, area, covers } => {
+                let Some(place) = self.viewer_place(area, covers) else {
+                    return;
+                };
+                if self.apps.active() {
+                    self.app_place(id, place);
+                    return;
+                }
+                let Some(session) = self.session.as_mut().filter(|s| {
+                    s.view.id == id
+                        && s.view.direction == WindowDirection::Viewer
+                        && !s.pending_offer()
+                        && matches!(s.view.state, WindowState::Connecting | WindowState::Ready)
+                        && s.view.place.as_ref() != Some(&place)
+                }) else {
+                    return;
+                };
+                session.view.place = Some(place.clone());
+                let peer = session.view.peer;
+                self.publish();
+                // A source of an earlier version has no use for it.
+                let _ = self.streams.send(peer, &Action::ViewerPlace { id, place });
+            }
             Command::Resized { id, result } => self.resized(id, result).await,
             Command::Answered { id, result } => {
                 if !self.session.as_ref().is_some_and(|s| {
@@ -1070,6 +1124,11 @@ impl Owner {
             }
         }
     }
+    fn viewer_place(&self, area: WindowRect, covers: bool) -> Option<ViewerPlace> {
+        let displays = self.node.link_config().ok()?.local_displays();
+        let monitor = monitor_under(&displays.displays, area)?;
+        Some(ViewerPlace { monitor, covers })
+    }
     async fn receive(&mut self, peer: DeviceId, action: Action) {
         if matches!(
             action,
@@ -1139,6 +1198,7 @@ impl Owner {
                 error: None,
                 display: true,
                 source_display_key: None,
+                place: None,
             };
             self.session = Some(Session::new(view, false));
             self.publish();
@@ -1161,6 +1221,16 @@ impl Owner {
                 {
                     session.viewer = Some(size);
                     self.resize_deadline = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
+                }
+            }
+            Action::ViewerPlace { place, .. } => {
+                if let Some(session) = self.session.as_mut().filter(|s| {
+                    s.view.direction == WindowDirection::Source
+                        && s.view.display
+                        && s.view.place.as_ref() != Some(&place)
+                }) {
+                    session.view.place = Some(place);
+                    self.publish();
                 }
             }
             Action::Answer { sdp, .. } => {
@@ -1977,6 +2047,7 @@ mod tests {
             error: None,
             display: true,
             source_display_key: None,
+            place: None,
         };
         let input = WindowInput {
             session_id: id,

@@ -1557,6 +1557,7 @@ mod tests {
             error: None,
             display: false,
             source_display_key: None,
+            place: None,
         }
     }
 

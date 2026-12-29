@@ -37,6 +37,8 @@ pub const WINDOW_SLOTS: usize = 4;
 pub const MAX_INDEPENDENT_WINDOWS: usize = 4 * WINDOW_SLOTS;
 pub const WINDOW_RESUME_CAPABILITY: &str = "meldow.window-resume/1";
 pub const WINDOW_GROUPS_CAPABILITY: &str = "meldow.window-groups/1";
+/// The viewer reports which of its monitors shows the picture.
+pub const VIEWER_PLACE_CAPABILITY: &str = "meldow.display-place/1";
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets
 /// a fresh suffix, so an old viewer cannot issue commands for its successor.
@@ -157,6 +159,22 @@ pub struct ViewerSize {
     /// Zero when the monitor rate is unknown or the peer predates negotiation.
     #[serde(default, skip_serializing_if = "unknown_refresh")]
     pub refresh_hz: u32,
+}
+
+/// Which monitor of the viewing computer shows the picture. The picture covers
+/// it only in full screen and in front of the person: not in a window, while
+/// minimized, on another Space or behind another window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerPlace {
+    /// The monitor's key in the viewing computer's display inventory.
+    pub monitor: String,
+    pub covers: bool,
+}
+impl ViewerPlace {
+    pub fn valid(&self) -> bool {
+        !self.monitor.is_empty() && self.monitor.len() <= 512
+    }
 }
 
 fn unknown_refresh(hz: &u32) -> bool {
@@ -308,6 +326,9 @@ pub struct WindowSession {
     /// Only exposed while a dedicated display is ready and its binding is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_display_key: Option<String>,
+    /// Where the viewer shows a live session, known to both ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<ViewerPlace>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -134,6 +134,11 @@ impl Owner {
                     .streams
                     .send(view.peer, &Action::ViewerSize { id: id.clone(), size });
             }
+            if let Some(place) = view.place.clone() {
+                let _ = self
+                    .streams
+                    .send(view.peer, &Action::ViewerPlace { id: id.clone(), place });
+            }
             let (visible, focused) = app.visibility.unwrap_or((false, false));
             let _ = self
                 .streams

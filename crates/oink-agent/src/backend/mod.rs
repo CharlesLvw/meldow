@@ -462,6 +462,7 @@ mod startup_tests {
             error: None,
             display: true,
             source_display_key: None,
+            place: None,
         }
     }
 

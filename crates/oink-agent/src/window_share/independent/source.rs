@@ -398,6 +398,7 @@ impl Owner {
             error: None,
             display: false,
             source_display_key: None,
+            place: None,
         };
         let mut app = App::new(view.clone());
         app.original = Some(home);
@@ -453,6 +454,7 @@ impl Owner {
                 app.resize_after = Some(at);
                 app.probe_at = app.probe_at.min(at);
             }
+            Action::ViewerPlace { place, .. } => app.session.view.place = Some(place),
             Action::AppVisibility { visible, focused, .. } => {
                 let session_id = v.id.clone();
                 app.visibility = Some((visible, focused));

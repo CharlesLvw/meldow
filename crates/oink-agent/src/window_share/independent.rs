@@ -462,6 +462,21 @@ impl Owner {
             self.interrupted_control().await;
         }
     }
+    pub(super) fn app_place(&mut self, id: String, place: ViewerPlace) {
+        let Some(index) = self.apps.index(&id) else {
+            return;
+        };
+        let view = &mut self.apps.windows[index].session.view;
+        if view.direction != WindowDirection::Viewer || view.place.as_ref() == Some(&place) {
+            return;
+        }
+        view.place = Some(place.clone());
+        let peer = view.peer;
+        if self.apps.recovery.is_none() {
+            // A source of an earlier version has no use for it.
+            let _ = self.streams.send(peer, &Action::ViewerPlace { id, place });
+        }
+    }
     // The input thread has already cleared its key/button ledgers and
     // stopped posting. Disarm each remote input target before reinstalling
     // only the currently focused, still authorized viewer on the new channel.
@@ -613,6 +628,7 @@ impl Owner {
                 error: None,
                 display: false,
                 source_display_key: None,
+                place: None,
             };
             if self.apps.windows.is_empty() {
                 self.apps.bound = self.streams.resume_peer(peer);

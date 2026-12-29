@@ -27,7 +27,11 @@ export interface WindowSession {
   display: boolean;
   /** Native display key on the desktop source, valid for this live session only. */
   source_display_key?: string | null;
+  /** The viewer's monitor that shows a live session, and whether the picture covers all of it. */
+  place?: ViewerPlace | null;
 }
+/** `monitor` is a display key of the viewing computer. */
+export interface ViewerPlace { monitor: string; covers: boolean }
 export interface ViewerBounds {
   rect: WindowRect;
   viewport_width: number;

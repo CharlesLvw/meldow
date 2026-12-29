@@ -301,6 +301,7 @@ impl WindowStreams {
             Action::AppOffer { .. } => self.independent(peer, outbound),
             Action::AppResume { .. } => self.resume_peer(peer).is_some(),
             Action::AppVisibility { .. } => self.independent(peer, !outbound),
+            Action::ViewerPlace { .. } => self.agreed(peer, display::VIEWER_PLACE_CAPABILITY),
             Action::Offer { .. } if outbound => self.can_give(peer),
             Action::RequestDisplay { .. } if outbound => self.display_source(peer),
             Action::RequestDisplay { .. } => self.display_request(peer),

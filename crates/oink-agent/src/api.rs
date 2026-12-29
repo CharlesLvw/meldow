@@ -1944,6 +1944,18 @@ pub trait AgentApi: Send + Sync {
             message: "Window sharing unavailable".into(),
         })
     }
+    /// `area` is the viewer window's content in this computer's desktop
+    /// coordinates. `covers`: see [`oink_foundation::window_share::ViewerPlace`].
+    fn window_share_viewer_place(
+        &self,
+        _session_id: String,
+        _area: oink_foundation::window_share::WindowRect,
+        _covers: bool,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
     fn window_share_stop(&self, _session_id: String) -> ApiResult<()> {
         Err(ApiError::Unsupported {
             message: "Window sharing unavailable".into(),
@@ -2310,6 +2322,11 @@ pub enum Request {
     WindowShareViewerSize {
         session_id: String,
         size: oink_foundation::window_share::ViewerSize,
+    },
+    WindowShareViewerPlace {
+        session_id: String,
+        area: oink_foundation::window_share::WindowRect,
+        covers: bool,
     },
     WindowShareStop {
         session_id: String,
@@ -2713,6 +2730,11 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
         R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),
         R::WindowShareViewerSize { session_id, size } => unit(api.window_share_viewer_size(session_id, size)),
+        R::WindowShareViewerPlace {
+            session_id,
+            area,
+            covers,
+        } => unit(api.window_share_viewer_place(session_id, area, covers)),
         R::WindowShareStop { session_id } => unit(api.window_share_stop(session_id)),
         R::LayoutProfiles => api
             .layout_profile_command(crate::layout_profiles::types::Command::Query)
