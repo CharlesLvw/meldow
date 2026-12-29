@@ -14,6 +14,8 @@ pub(crate) struct ExtendedScreen {
     /// The computer that shows it, and the monitor there that it was last placed for.
     viewer: DeviceId,
     monitor: Option<String>,
+    /// Holds independent windows. Nobody sees the screen itself.
+    parked: bool,
     // A native mode can differ from the request. Repeating the same
     // ViewerSize must not cause repeated mode switches.
     requested: (DisplayMode, u32),
@@ -76,6 +78,7 @@ impl ExtendedScreen {
         node: &Node,
         viewer: DeviceId,
         points: (u32, u32),
+        parked: bool,
         active: &impl Fn() -> Result<(), String>,
     ) -> Result<(Self, WindowRect), String> {
         // The new display must not be observed before the shared layout knows
@@ -95,6 +98,7 @@ impl ExtendedScreen {
         let screen = Self {
             viewer,
             monitor: None,
+            parked,
             key: initial_key(
                 || native_key(display.id()),
                 || std::thread::sleep(std::time::Duration::from_millis(40)),
@@ -128,7 +132,8 @@ impl ExtendedScreen {
             .ok_or_else(|| "The extended display has no position".to_string())
     }
 
-    fn place(&self, node: &Node) -> Result<WindowRect, String> {
+    /// Stands the display where it belongs among the displays of this computer.
+    pub(super) fn place(&self, node: &Node) -> Result<WindowRect, String> {
         self.verify_binding()?;
         let current = self.bounds()?;
         let Some(key) = self.key.as_deref() else {
@@ -137,7 +142,8 @@ impl ExtendedScreen {
         if !oink_video::capture::is_extended_display(self.display_id()) {
             return Ok(current);
         }
-        placement::arrange(node, key, current, self.viewer, self.monitor.as_deref());
+        let shown = (!self.parked).then(|| (self.viewer, self.monitor.as_deref()));
+        placement::arrange(node, key, current, shown);
         self.verify_binding()?;
         // Never feed predicted coordinates to the video or input paths.
         self.bounds()
@@ -167,7 +173,7 @@ impl ExtendedScreen {
         self.monitor.as_deref()
     }
 
-    /// Gives the display its mode and stands it towards the monitor that shows it.
+    /// Gives the display its mode and stands it towards the monitor that shows it, if any.
     pub(crate) fn resize(
         &mut self,
         node: &Node,
