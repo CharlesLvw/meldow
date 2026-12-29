@@ -63,6 +63,7 @@ pub(crate) fn setup(app: &AppHandle, key: String) -> tauri::Result<()> {
                 leave(&events);
             }
         }
+        ApiEvent::WindowShare { session } if crate::viewer::replaced_by(&events, session) => events.exit(0),
         ApiEvent::UiPreferences(preferences) => apply(&events, preferences),
         ApiEvent::ExitForUpdate => events.exit(0),
         _ => {}

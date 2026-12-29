@@ -231,6 +231,31 @@ pub(crate) fn busy(app: &AppHandle) -> bool {
     registry.stopping.load(Ordering::Relaxed) > 0 || entries.values().any(Entry::live)
 }
 
+/// Whether only ended sessions are left here when `next` arrives and gets an
+/// icon in the Dock that would stand beside this one.
+#[cfg(target_os = "macos")]
+pub(crate) fn replaced_by(app: &AppHandle, next: &WindowSession) -> bool {
+    let arrives =
+        next.direction == WindowDirection::Viewer && next.state == WindowState::Connecting && next.offer_sdp.is_some();
+    let registry = app.state::<Viewers>();
+    arrives
+        && !busy(app)
+        && registry
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .any(|entry| succeeds(next, &entry.session))
+}
+
+/// The next display takes the place of an ended one, and so does a window of the
+/// same application.
+#[cfg(any(target_os = "macos", test))]
+fn succeeds(next: &WindowSession, ended: &WindowSession) -> bool {
+    let same_application = next.peer == ended.peer && next.source_window.app_name == ended.source_window.app_name;
+    next.display == ended.display && (next.display || same_application)
+}
+
 /// The id of the taskbar button. The windows of one application share it.
 #[cfg(any(windows, test))]
 fn button_id(product: &str, session: &WindowSession) -> String {
@@ -1884,6 +1909,25 @@ pub(crate) mod tests {
         assert!(!shown(&first, &other) && !shown(&first, &display));
         assert!(shown(&display, &display));
         assert!(!shown(&display, &first) && !shown(&display, &sibling));
+    }
+
+    #[test]
+    fn the_next_display_or_window_of_an_application_takes_the_place_of_an_ended_one() {
+        let window = application("a".repeat(32));
+        let display = WindowSession {
+            display: true,
+            ..window.clone()
+        };
+        let elsewhere = |session: &WindowSession| WindowSession {
+            peer: oink_foundation::DeviceId([2; 32]),
+            ..session.clone()
+        };
+        assert!(succeeds(&window, &window) && !succeeds(&elsewhere(&window), &window));
+        assert!(succeeds(&display, &display) && succeeds(&elsewhere(&display), &display));
+        assert!(!succeeds(&display, &window) && !succeeds(&window, &display));
+        let mut other = window.clone();
+        other.source_window.app_name = "Browser".into();
+        assert!(!succeeds(&other, &window));
     }
 
     #[test]
