@@ -147,7 +147,8 @@ impl WindowWorker {
         if size.0 < 2 || size.1 < 2 {
             return Ok(false);
         }
-        if capture.outgrown(size)? {
+        if !image.is_whole()? {
+            capture.make_room(size)?;
             self.latest = None;
             return Ok(false);
         }

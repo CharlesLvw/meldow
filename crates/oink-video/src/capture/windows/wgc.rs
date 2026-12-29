@@ -84,7 +84,7 @@ impl Capture {
         Self::start(device, item, size, false)
     }
 
-    /// The window can change its size at any time, see [`Self::outgrown`].
+    /// The window can change its size at any time, see [`Self::make_room`].
     pub(super) fn open_window(device: &ID3D11Device, window: HWND) -> Result<Self> {
         let factory = interop()?;
         // SAFETY: a window that has gone by now fails the call.
@@ -149,19 +149,18 @@ impl Capture {
         pixels(self.size)
     }
 
-    /// True when a picture of this size was cut off because the window has
-    /// grown. The next pictures have the room for it.
-    pub(super) fn outgrown(&mut self, (width, height): (u32, u32)) -> Result<bool> {
+    /// For a window that has grown to this size. Pictures from before that can
+    /// still follow, see [`Frame::is_whole`].
+    pub(super) fn make_room(&mut self, (width, height): (u32, u32)) -> Result<()> {
         let room = SizeInt32 {
             Width: self.size.Width.max(width.try_into()?),
             Height: self.size.Height.max(height.try_into()?),
         };
-        if room == self.size {
-            return Ok(false);
+        if room != self.size {
+            self.pool.Recreate(&self.device, FORMAT, BUFFERS, room)?;
+            self.size = room;
         }
-        self.pool.Recreate(&self.device, FORMAT, BUFFERS, room)?;
-        self.size = room;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn next(&self, timeout: Duration) -> Result<Option<(Frame, u32)>> {
@@ -206,6 +205,14 @@ impl Frame {
     /// is undefined.
     pub(super) fn size(&self) -> Result<(u32, u32)> {
         Ok(pixels(self.0.ContentSize()?))
+    }
+
+    /// False when the window is larger than the texture. To copy from beyond
+    /// its border costs the graphics device, and that ends the whole process.
+    pub(super) fn is_whole(&self) -> Result<bool> {
+        let picture = self.0.ContentSize()?;
+        let texture = self.0.Surface()?.Description()?;
+        Ok(picture.Width <= texture.Width && picture.Height <= texture.Height)
     }
 
     pub(super) fn texture(&self) -> Result<ID3D11Texture2D> {
