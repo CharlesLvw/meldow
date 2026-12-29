@@ -30,7 +30,12 @@ pub const INDEPENDENT_CAPABILITY: &str = "meldow.independent-windows/1";
 /// The original four-track capability also covers Mac senders that cannot
 /// receive independent windows. A Mac viewer needs this additional agreement.
 pub const INDEPENDENT_MAC_VIEWER_CAPABILITY: &str = "meldow.independent-mac-viewer/1";
+/// Tracks per connection are part of the SDP contract, independent of the
+/// number of windows the owner can admit.
 pub const WINDOW_SLOTS: usize = 4;
+/// A resource guard on both ends. Allocate another connection only on demand.
+pub const MAX_INDEPENDENT_WINDOWS: usize = 4 * WINDOW_SLOTS;
+pub const WINDOW_GROUPS_CAPABILITY: &str = "meldow.window-groups/1";
 
 /// The prefix identifies one WebRTC connection. Each reuse of a track gets
 /// a fresh suffix, so an old viewer cannot issue commands for its successor.

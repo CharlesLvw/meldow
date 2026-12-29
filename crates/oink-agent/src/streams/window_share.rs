@@ -274,6 +274,9 @@ impl WindowStreams {
             })
     }
 
+    pub fn multiple_window_groups(&self, peer: DeviceId) -> bool {
+        self.agreed(peer, display::WINDOW_GROUPS_CAPABILITY)
+    }
     pub fn independent_peers(&self) -> Vec<DeviceId> {
         self.peers
             .keys()

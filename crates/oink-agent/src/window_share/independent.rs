@@ -1,4 +1,4 @@
-//! One paired connection carries a bounded set of independent application
+//! One paired peer can receive multiple groups of independent application
 //! windows. The extended desktop retains its original owner and protocol.
 use super::*;
 #[cfg(target_os = "macos")]
@@ -13,7 +13,7 @@ pub(super) struct Catalog {
     pub(super) peers: Vec<DeviceId>,
     views: Vec<WindowSession>,
     stopping: Vec<String>,
-    focused: Option<String>,
+    focused: Option<WindowSurface>,
 }
 
 impl Catalog {
@@ -25,7 +25,7 @@ impl Catalog {
         self.views.retain(|v| v.id != view.id);
         if matches!(view.state, WindowState::Failed | WindowState::Closed) {
             self.stopping.retain(|v| v != &view.id);
-            if self.focused.as_ref() == Some(&view.id) {
+            if self.focused.as_ref().is_some_and(|s| s.session_id == view.id) {
                 self.focused = None;
             }
         } else {
@@ -43,13 +43,27 @@ impl Catalog {
         self.views.iter().any(|v| v.id == id) && !self.blocked(id)
     }
 
+    fn live_focus(&self) -> Option<(DeviceId, WindowSurface)> {
+        let surface = self.focused.as_ref()?;
+        let view = self.views.iter().find(|view| view.id == surface.session_id)?;
+        (view.direction == WindowDirection::Viewer
+            && view.state == WindowState::Ready
+            && !self.blocked(&view.id)
+            && view.geometry.revision == surface.geometry_revision)
+            .then(|| (view.peer, surface.clone()))
+    }
+
     fn focus(&mut self, surface: &WindowSurface) -> bool {
         if !self.accepts(&surface.session_id) {
             return false;
         }
         if surface.focused && surface.visible && surface.media_ready {
-            self.focused = Some(surface.session_id.clone());
-        } else if self.focused.as_ref() == Some(&surface.session_id) {
+            self.focused = Some(surface.clone());
+        } else if self
+            .focused
+            .as_ref()
+            .is_some_and(|s| s.session_id == surface.session_id)
+        {
             self.focused = None;
         } else {
             // A delayed blur from A must not replace a newly focused B.
@@ -125,6 +139,10 @@ struct App {
     point: Option<(f64, f64)>,
     #[cfg(target_os = "macos")]
     resize_after: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    missing_since: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    probe_at: Instant,
 }
 impl App {
     fn new(view: WindowSession) -> Self {
@@ -137,6 +155,10 @@ impl App {
             point: None,
             #[cfg(target_os = "macos")]
             resize_after: None,
+            #[cfg(target_os = "macos")]
+            missing_since: None,
+            #[cfg(target_os = "macos")]
+            probe_at: Instant::now(),
         }
     }
 }
@@ -172,21 +194,39 @@ impl Desk {
     fn index(&self, id: &str) -> Option<usize> {
         self.windows.iter().position(|s| s.session.view.id == id)
     }
-    fn accept_offer(&self, peer: DeviceId, id: &str, first: bool) -> bool {
-        let Some(slot) = independent_slot(id) else { return false };
-        if self.windows.is_empty() {
-            return first && !self.source_active();
+    fn accept_offer(&self, peer: DeviceId, id: &str, first: bool, multiple: bool) -> bool {
+        let Some(slot) = independent_slot(id) else {
+            return false;
+        };
+        if self.source_active() || self.windows.len() >= MAX_INDEPENDENT_WINDOWS {
+            return false;
         }
-        !first
-            && self.windows.len() < WINDOW_SLOTS
-            && self.windows.iter().all(|s| {
-                let v = &s.session.view;
-                v.direction == WindowDirection::Viewer
-                    && v.peer == peer
-                    && v.state == WindowState::Ready
-                    && independent_group(&v.id) == independent_group(id)
-                    && independent_slot(&v.id) != Some(slot)
-            })
+        let mut groups = std::collections::HashSet::new();
+        let mut existing = false;
+        for app in &self.windows {
+            let view = &app.session.view;
+            if view.peer != peer || view.direction != WindowDirection::Viewer || view.state != WindowState::Ready {
+                return false;
+            }
+            let Some(group) = independent_group(&view.id) else {
+                return false;
+            };
+            groups.insert(group);
+            if Some(group) == independent_group(id) {
+                if independent_slot(&view.id) == Some(slot) {
+                    return false;
+                }
+                existing = true;
+            }
+        }
+        if existing {
+            return !first;
+        }
+        first && (groups.is_empty() || multiple) && groups.len() < MAX_INDEPENDENT_WINDOWS / WINDOW_SLOTS
+    }
+
+    pub(super) fn drag_at(&self) -> Option<Instant> {
+        self.windows.iter().filter_map(|w| w.session.drag.deadline()).min()
     }
 }
 
@@ -201,6 +241,7 @@ impl Owner {
         };
         let mut app = self.apps.windows.remove(index);
         let view = &mut app.session.view;
+        tracing::info!(slot=?independent_slot(id), source=view.direction==WindowDirection::Source, notify, failed=reason.is_some(), remaining=self.apps.windows.len(), "independent window retired");
         self.input(InputCommand::WindowShareRelease { session_id: id.into() });
         if notify {
             let _ = self.streams.send(
@@ -213,7 +254,12 @@ impl Owner {
         }
         #[cfg(target_os = "macos")]
         if let Some(s) = self.apps.source.as_mut() {
-            s.remove(view, app.original, self.apps.windows.is_empty()).await;
+            let last = !self
+                .apps
+                .windows
+                .iter()
+                .any(|a| independent_group(&a.session.view.id) == independent_group(&view.id));
+            s.remove(view, app.original, last).await;
         }
         view.offer_sdp = None;
         view.state = if reason.is_some() {
@@ -229,6 +275,14 @@ impl Owner {
         }
     }
     pub(super) async fn close_apps(&mut self, reason: Option<String>, notify: bool) {
+        if self.apps.active() {
+            tracing::info!(
+                windows = self.apps.windows.len(),
+                notify,
+                failed = reason.is_some(),
+                "independent desk stopping"
+            );
+        }
         while let Some(app) = self.apps.windows.last() {
             let id = app.session.view.id.clone();
             self.close_app(&id, reason.clone(), notify).await;
@@ -256,6 +310,10 @@ impl Owner {
             None
         };
         if let Some(reason) = reason {
+            tracing::warn!(
+                paused = reason == request::PAUSED,
+                "independent link or sharing state changed"
+            );
             self.close_apps(Some(reason.into()), true).await;
             return;
         }
@@ -264,8 +322,11 @@ impl Owner {
             if self.apps.index(&id).is_some() {
                 self.close_app(&id, None, true).await;
             } else {
-                self.close_apps(None, true).await;
-                break;
+                #[cfg(target_os = "macos")]
+                if self.apps.source.as_ref().is_some_and(|source| source.marker.id == id) {
+                    self.close_apps(None, true).await;
+                    break;
+                }
             }
         }
         if let Some(app) = self.apps.windows.iter().find(|app| {
@@ -332,22 +393,104 @@ impl Owner {
             s.viewer = Some(size);
         }
     }
+    // The input thread has already cleared its key/button ledgers and
+    // stopped posting. Disarm each remote input target before reinstalling
+    // only the currently focused, still authorized viewer on the new channel.
+    pub(super) fn recover_app_input(&mut self) {
+        tracing::warn!(
+            count = self.apps.windows.len(),
+            "resetting independent input after queue pressure"
+        );
+        for app in &mut self.apps.windows {
+            let s = &mut app.session;
+            s.drag.finish(Instant::now());
+            if s.view.direction == WindowDirection::Source {
+                s.input_active = false;
+                if let Some(input) = self.handle.input.upgrade() {
+                    input.send(InputCommand::WindowShareRelease {
+                        session_id: s.view.id.clone(),
+                    });
+                }
+                continue;
+            }
+            if s.view.state != WindowState::Ready {
+                continue;
+            }
+            let visible = app.visibility.is_none_or(|v| v.0);
+            let id = s.view.id.clone();
+            if self
+                .streams
+                .send(
+                    s.view.peer,
+                    &Action::AppVisibility {
+                        id,
+                        visible,
+                        focused: false,
+                    },
+                )
+                .is_ok()
+            {
+                app.visibility = Some((visible, false));
+            }
+        }
+        let catalog = lock(&self.handle.catalog);
+        if let Some((peer, surface)) = catalog.live_focus() {
+            let id = surface.session_id.clone();
+            if let Some(index) = self.apps.index(&id)
+                && let Some(input) = self.handle.input.upgrade()
+                && self
+                    .streams
+                    .send(
+                        peer,
+                        &Action::AppVisibility {
+                            id,
+                            visible: true,
+                            focused: true,
+                        },
+                    )
+                    .is_ok()
+            {
+                self.apps.windows[index].visibility = Some((true, true));
+                input.send(InputCommand::WindowShareSurface { peer, surface });
+            }
+        }
+    }
+
     pub(super) async fn app_output(&mut self, peer: DeviceId, input: WindowInput) {
         let Some(index) = self.apps.index(&input.session_id) else {
             return;
         };
-        let s = &mut self.apps.windows[index].session;
-        if s.view.direction != WindowDirection::Viewer
-            || s.view.peer != peer
-            || s.view.state != WindowState::Ready
-            || s.view.geometry.revision != input.geometry_revision
-            || s.last_input >= input.sequence
-        {
+        if !input.valid() {
+            tracing::warn!("invalid independent input dropped");
             return;
         }
-        s.last_input = input.sequence;
-        if self.streams.send(peer, &Action::Input { input }).is_err() {
-            self.close_apps(Some(request::INTERRUPTED.into()), false).await;
+        let events = self.apps.windows[index]
+            .session
+            .viewer_input(self.node.id(), peer, input, Instant::now());
+        for event in events.into_iter().flatten() {
+            self.send_app_input(peer, event).await;
+        }
+    }
+
+    async fn send_app_input(&mut self, peer: DeviceId, input: WindowInput) {
+        let action = Action::Input { input };
+        if self.streams.send(peer, &action).is_err() {
+            tracing::warn!(slot=?independent_slot(action.id()),"independent input post failed");
+            self.close_app(action.id(), Some(request::INTERRUPTED.into()), true)
+                .await;
+        }
+    }
+
+    pub(super) async fn app_tails(&mut self) {
+        let now = Instant::now();
+        let mut tails = vec![];
+        for w in &mut self.apps.windows {
+            if let Some(input) = w.session.viewer_tail(now) {
+                tails.push((w.session.view.peer, input));
+            }
+        }
+        for (peer, input) in tails {
+            self.send_app_input(peer, input).await;
         }
     }
 
@@ -364,7 +507,9 @@ impl Owner {
             }
             if self.session.is_some()
                 || !self.streams.independent(peer, false)
-                || !self.apps.accept_offer(peer, &id, sdp.is_some())
+                || !self
+                    .apps
+                    .accept_offer(peer, &id, sdp.is_some(), self.streams.multiple_window_groups(peer))
             {
                 let _ = self.streams.send(
                     peer,
@@ -408,7 +553,10 @@ impl Owner {
             return;
         }
         match action {
-            Action::Close { reason, .. } => self.close_app(&id, reason, false).await,
+            Action::Close { reason, .. } => {
+                tracing::info!(slot=?independent_slot(&id),failed=reason.is_some(),"remote independent window close");
+                self.close_app(&id, reason, false).await;
+            }
             Action::Geometry {
                 geometry,
                 source_display_key: None,
@@ -467,16 +615,16 @@ mod tests {
     #[test]
     fn only_one_offer_with_sdp_per_group_and_one_window_per_slot() {
         let mut desk = Desk::default();
-        assert!(!desk.accept_offer(PC, &slot(1).id, false));
-        assert!(desk.accept_offer(PC, &slot(0).id, true));
+        assert!(!desk.accept_offer(PC, &slot(1).id, false, false));
+        assert!(desk.accept_offer(PC, &slot(0).id, true, false));
         desk.windows.push(App::new(slot(0)));
-        assert!(!desk.accept_offer(PC, &slot(0).id, false));
-        assert!(!desk.accept_offer(PC, &slot(1).id, true));
-        assert!(!desk.accept_offer(DeviceId([8; 32]), &slot(2).id, false));
-        assert!(!desk.accept_offer(PC, &format!("af{:022x}000001a1", 77), false));
+        assert!(!desk.accept_offer(PC, &slot(0).id, false, false));
+        assert!(!desk.accept_offer(PC, &slot(1).id, true, false));
+        assert!(!desk.accept_offer(DeviceId([8; 32]), &slot(2).id, false, false));
+        assert!(!desk.accept_offer(PC, &format!("af{:022x}000001a1", 77), false, false));
         for i in 1..4 {
             let view = slot(i);
-            assert!(desk.accept_offer(PC, &view.id, false));
+            assert!(desk.accept_offer(PC, &view.id, false, false));
             let action = Action::AppOffer {
                 id: view.id.clone(),
                 window: view.source_window.clone(),
@@ -486,17 +634,36 @@ mod tests {
             assert_eq!(wire::decode(wire::encode(&action).unwrap()).unwrap(), action);
             desk.windows.push(App::new(view));
         }
-        assert!(!desk.accept_offer(PC, &slot(4).id, false));
+        assert!(!desk.accept_offer(PC, &slot(4).id, false, false));
         desk.windows.remove(0);
         let new = format!("af{:022x}000002a0", 54);
-        assert!(desk.accept_offer(PC, &new, false));
+        assert!(desk.accept_offer(PC, &new, false, false));
         assert_ne!(new, slot(0).id);
+    }
+    #[test]
+    fn another_connection_requires_consent_and_retains_siblings_with_the_same_slot() {
+        let mut desk = Desk::default();
+        for i in 0..WINDOW_SLOTS {
+            desk.windows.push(App::new(slot(i)));
+        }
+        let mut fifth = slot(0);
+        fifth.id = format!("af{:022x}000001a0", 77);
+        assert!(!desk.accept_offer(PC, &fifth.id, true, false));
+        assert!(!desk.accept_offer(PC, &fifth.id, false, true));
+        assert!(!desk.accept_offer(DeviceId([9; 32]), &fifth.id, true, true));
+        assert!(desk.accept_offer(PC, &fifth.id, true, true));
+        desk.windows.push(App::new(fifth.clone()));
+        assert!(!desk.accept_offer(PC, &fifth.id, true, true));
+        assert!(desk.accept_offer(PC, &format!("af{:022x}000002a1", 77), false, true));
+        desk.windows.drain(..WINDOW_SLOTS);
+        assert!(desk.index(&fifth.id).is_some());
+        assert!(desk.index(&slot(0).id).is_none());
     }
     #[test]
     fn late_blur_and_close_do_not_retire_the_front_window() {
         let mut c = Catalog::default();
         let mut a = slot(0);
-        let b = slot(1);
+        let mut b = slot(1);
         c.publish(&a);
         c.publish(&b);
         assert!(c.focus(&surface(&a, true)));
@@ -507,8 +674,15 @@ mod tests {
         assert!(c.accepts(&b.id));
         a.state = WindowState::Closed;
         c.publish(&a);
-        assert_eq!(c.focused, Some(b.id.clone()));
-        assert_eq!(c.views(), &[b]);
+        assert_eq!(c.focused.as_ref().map(|s| &s.session_id), Some(&b.id));
+        assert_eq!(c.live_focus(), Some((PC, surface(&b, true))));
+        assert_eq!(c.views(), std::slice::from_ref(&b));
+        b.geometry.revision += 1;
+        c.publish(&b);
+        assert!(c.live_focus().is_none());
+        assert!(c.focus(&surface(&b, true)));
+        c.stopping.push(b.id);
+        assert!(c.live_focus().is_none());
     }
     #[test]
     fn stopping_the_mac_host_blocks_every_slot_before_cleanup() {

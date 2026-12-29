@@ -8,6 +8,9 @@ const UNAVAILABLE: &str = "independent_unavailable: the window is no longer avai
 const LIMIT: &str = "independent_limit: return a window before sending another";
 const CONNECTING: &str = "independent_connecting: waiting for the first window";
 const WATCH: Duration = Duration::from_millis(250);
+// A Space or Stage Manager transition briefly changes or removes AX frames.
+// Withdraw input immediately. A single empty snapshot cannot retire a session.
+const WINDOW_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Updates {
@@ -20,20 +23,25 @@ pub(super) struct Source {
     pub(super) marker: WindowSession,
     screen: ExtendedScreen,
     layout: LayoutGuard,
-    sender: Option<Arc<WindowSender>>,
-    group: String,
-    serial: u32,
-    revision: [u64; WINDOW_SLOTS],
-    updates: Arc<Mutex<Updates>>,
+    groups: Vec<MediaGroup>,
     drops: drops::Drops,
     watch: Instant,
 }
 
-impl Source {
-    async fn connect(&mut self, addr: std::net::SocketAddr) -> ApiResult<String> {
-        self.updates = Default::default();
-        let updates = Arc::clone(&self.updates);
-        let errors = Arc::clone(&self.updates);
+struct MediaGroup {
+    id: String,
+    sender: Arc<WindowSender>,
+    serial: u32,
+    revision: [u64; WINDOW_SLOTS],
+    updates: Arc<Mutex<Updates>>,
+}
+
+impl MediaGroup {
+    async fn connect(addr: std::net::SocketAddr) -> ApiResult<(Self, String)> {
+        let id = format!("af{}", &session_id()?[..22]);
+        let events = Arc::new(Mutex::new(Updates::default()));
+        let updates = Arc::clone(&events);
+        let errors = Arc::clone(&events);
         let sender = WindowSender::new(
             addr,
             Arc::new(move |slot, g| {
@@ -55,36 +63,84 @@ impl Source {
             sender.close().await;
             return Err(unavailable("Invalid window video offer"));
         }
-        self.group = format!("af{}", &session_id()?[..22]);
-        self.serial = 0;
-        self.sender = Some(Arc::new(sender));
-        Ok(sdp)
+        Ok((
+            Self {
+                id,
+                sender: Arc::new(sender),
+                serial: 0,
+                revision: Default::default(),
+                updates: events,
+            },
+            sdp,
+        ))
     }
 
-    pub(super) async fn remove(&mut self, view: &WindowSession, original: Option<WindowRect>, last: bool) {
+    fn next_revision(&mut self, slot: usize) -> u64 {
+        self.revision[slot] += 1;
+        self.revision[slot]
+    }
+
+    fn vacant(&self, windows: &[App]) -> Option<usize> {
+        (0..WINDOW_SLOTS).find(|&slot| {
+            self.sender.available(slot)
+                && !windows.iter().any(|w| {
+                    let id = &w.session.view.id;
+                    independent_group(id) == Some(self.id.as_str()) && independent_slot(id) == Some(slot)
+                })
+        })
+    }
+}
+
+impl Source {
+    fn group_index(&self, id: &str) -> Option<usize> {
+        let group = independent_group(id)?;
+        self.groups.iter().position(|g| g.id == group)
+    }
+
+    fn sender(&self, id: &str) -> Option<Arc<WindowSender>> {
+        self.groups.get(self.group_index(id)?).map(|g| Arc::clone(&g.sender))
+    }
+
+    fn focus(&self, id: &str) {
+        let Some(index) = self.group_index(id) else {
+            return;
+        };
+        for (i, g) in self.groups.iter().enumerate() {
+            if i == index {
+                g.sender.focus(independent_slot(id).unwrap());
+            } else {
+                for slot in 0..WINDOW_SLOTS {
+                    g.sender.blur(slot);
+                }
+            }
+        }
+    }
+
+    pub(super) async fn remove(&mut self, view: &WindowSession, original: Option<WindowRect>, last_in_group: bool) {
         let slot = independent_slot(&view.id).expect("independent sender slot");
-        let sender = self.sender.clone();
+        let sender = self.sender(&view.id);
         let win = view.source_window.clone();
+        let display = self.marker.geometry.rect;
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(sender) = sender {
                 sender.stop_slot(slot);
             }
             if let Some(rect) = original
+                && capture::observed_window(&win).is_some_and(|w| on_screen(w.rect, display))
                 && !capture::restore_window(&win, rect)
             {
                 tracing::warn!(slot, "original window unavailable during return");
             }
         })
         .await;
-        // A subsequent first window gets a new offer and a different group ID.
-        if last && let Some(sender) = self.sender.take() {
-            sender.close().await;
+        if last_in_group && let Some(index) = self.group_index(&view.id) {
+            self.groups.remove(index).sender.close().await;
         }
     }
     pub(super) async fn finish(mut self, error: Option<String>) -> WindowSession {
         self.drops.finish().await;
-        if let Some(sender) = self.sender.take() {
-            sender.close().await;
+        for group in self.groups.drain(..) {
+            group.sender.close().await;
         }
         let _ = tokio::task::spawn_blocking(move || drop(self.screen)).await;
         drop(self.layout);
@@ -96,11 +152,10 @@ impl Source {
         self.marker.error = error;
         self.marker
     }
+}
 
-    fn next_revision(&mut self, slot: usize) -> u64 {
-        self.revision[slot] += 1;
-        self.revision[slot]
-    }
+fn observation_expired(since: Instant, now: Instant, exists: bool, observed_elsewhere: bool) -> bool {
+    now.saturating_duration_since(since) >= WINDOW_GRACE && (!exists || observed_elsewhere)
 }
 
 fn contains(r: WindowRect, x: f64, y: f64) -> bool {
@@ -179,11 +234,7 @@ impl Owner {
             marker: marker.clone(),
             screen,
             layout,
-            sender: None,
-            group: String::new(),
-            serial: 0,
-            revision: Default::default(),
-            updates: Default::default(),
+            groups: Vec::new(),
             drops: drops::Drops::start(self.node.clone(), self.handle.catalog.clone(), marker.clone()),
             watch: Instant::now(),
         });
@@ -228,14 +279,18 @@ impl Owner {
         {
             return Err(state_error(CONNECTING));
         }
-        let slot = (0..WINDOW_SLOTS)
-            .find(|slot| {
-                self.apps
-                    .windows
-                    .iter()
-                    .all(|a| independent_slot(&a.session.view.id) != Some(*slot))
-            })
-            .ok_or_else(|| state_error(LIMIT))?;
+        let vacant = source
+            .groups
+            .iter()
+            .enumerate()
+            .find_map(|(i, group)| group.vacant(&self.apps.windows).map(|slot| (i, slot)));
+        let multi = self.streams.multiple_window_groups(peer);
+        if self.apps.windows.len() >= MAX_INDEPENDENT_WINDOWS
+            || (vacant.is_none() && !source.groups.is_empty() && !multi)
+            || (vacant.is_none() && source.groups.len() >= MAX_INDEPENDENT_WINDOWS / WINDOW_SLOTS)
+        {
+            return Err(state_error(LIMIT));
+        }
         let display = source.marker.geometry.rect;
         let addr = self
             .node
@@ -245,14 +300,22 @@ impl Owner {
             .and_then(|l| l.remote_address)
             .ok_or_else(|| unavailable(request::INTERRUPTED))?;
         let source = self.apps.source.as_mut().unwrap();
-        let first = self.apps.windows.is_empty();
-        let offer = if first { Some(source.connect(addr).await?) } else { None };
-        let sender = source.sender.clone().ok_or_else(|| unavailable(UNAVAILABLE))?;
-        let revision = source.next_revision(slot);
-        source.serial += 1;
-        let session_id = format!("{}{:06x}a{slot}", source.group, source.serial);
+        let (group_index, slot, offer) = if let Some((index, slot)) = vacant {
+            (index, slot, None)
+        } else {
+            let (next, sdp) = MediaGroup::connect(addr).await?;
+            let index = source.groups.len();
+            source.groups.push(next);
+            (index, 0, Some(sdp))
+        };
+        let first = offer.is_some();
+        let group = &mut source.groups[group_index];
+        let sender = Arc::clone(&group.sender);
+        let revision = group.next_revision(slot);
+        group.serial += 1;
+        let session_id = format!("{}{:06x}a{slot}", group.id, group.serial);
         {
-            let mut updates = lock(&source.updates);
+            let mut updates = lock(&group.updates);
             updates.anchor[slot] = None;
             updates.failed[slot] = false;
         }
@@ -307,8 +370,8 @@ impl Owner {
         let (window, geometry, home) = match opened {
             Ok(ok) => ok,
             Err(error) => {
-                if first && let Some(sender) = source.sender.take() {
-                    sender.close().await;
+                if first {
+                    source.groups.remove(group_index).sender.close().await;
                 }
                 tracing::warn!(slot,reason=%error,"unable to send window");
                 return Err(unavailable(UNAVAILABLE));
@@ -347,7 +410,7 @@ impl Owner {
                 .await;
             return Err(unavailable(request::INTERRUPTED));
         }
-        source.sender.as_ref().unwrap().publish_slot(slot);
+        source.groups[group_index].sender.publish_slot(slot);
         tracing::info!(
             slot,
             width = geometry.width,
@@ -360,11 +423,11 @@ impl Owner {
 
     pub(super) async fn app_control(&mut self, index: usize, action: Action) {
         let Some(source) = &mut self.apps.source else { return };
-        let Some(sender) = source.sender.clone() else {
-            return;
-        };
         let app = &mut self.apps.windows[index];
         let v = &app.session.view;
+        let Some(sender) = source.sender(&v.id) else {
+            return;
+        };
         let slot = independent_slot(&v.id).unwrap();
         match action {
             Action::Answer { id, sdp } if v.state == WindowState::Connecting => {
@@ -379,13 +442,21 @@ impl Owner {
             }
             Action::ViewerSize { size, .. } if app.session.viewer != Some(size) => {
                 app.session.viewer = Some(size);
-                app.resize_after = Some(Instant::now() + Duration::from_millis(180));
+                let at = Instant::now() + Duration::from_millis(250);
+                app.resize_after = Some(at);
+                app.probe_at = app.probe_at.min(at);
             }
             Action::AppVisibility { visible, focused, .. } => {
                 let session_id = v.id.clone();
                 app.visibility = Some((visible, focused));
-                if focused {
-                    sender.focus(slot);
+                let display_frame = visible && app.missing_since.is_none();
+                if visible {
+                    app.probe_at = Instant::now();
+                }
+                if focused && visible {
+                    source.focus(&session_id);
+                } else {
+                    sender.blur(slot);
                 }
                 if !focused || !visible {
                     app.session.input_active = false;
@@ -394,7 +465,7 @@ impl Owner {
                         session_id: session_id.clone(),
                     });
                 }
-                let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, visible)).await;
+                let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, display_frame)).await;
             }
             Action::Input { input } => self.app_input(index, input).await,
             _ => {}
@@ -416,7 +487,8 @@ impl Owner {
         let active = app.session.input_active;
         let release = release_only(&input.event);
         let dragging = self.node.input_thread().is_ok_and(|t| t.status().dnd_active);
-        let stop = matches!(input.event, WindowInputEvent::Release)
+        let stop = app.missing_since.is_some()
+            || matches!(input.event, WindowInputEvent::Release)
             || drag_blocks_input(dragging, &input.event)
             || app.visibility.is_some_and(|(vis, _)| !vis)
             || (!active && release);
@@ -449,10 +521,7 @@ impl Owner {
         let check = !active || (!release && !matches!(input.event, WindowInputEvent::Pointer { .. }));
         if check {
             let ok = tokio::task::spawn_blocking(move || {
-                if !capture::window_info(&window).is_some_and(|w| w.rect == geometry.rect) {
-                    return false;
-                }
-                if !capture::window_focused(&window) && !capture::activate_window(&window) {
+                if !capture::ensure_window_focus(&window, geometry.rect) {
                     return false;
                 }
                 point.is_none_or(|(x, y)| capture::window_at_point(x, y).is_some_and(|w| same_window(&w, &window)))
@@ -477,8 +546,8 @@ impl Owner {
                 a.session.input_active = false;
             }
             self.apps.windows[index].session.input_active = true;
-            if let Some(s) = self.apps.source.as_ref().and_then(|s| s.sender.as_ref()) {
-                s.focus(independent_slot(&id).unwrap());
+            if let Some(source) = &self.apps.source {
+                source.focus(&id);
             }
             self.input(InputCommand::WindowShareSource {
                 session_id: id,
@@ -497,71 +566,84 @@ impl Owner {
         if request::source_paused(&self.node) || lock(&self.handle.catalog).blocked(&source.marker.id) {
             return;
         }
-        let updates = std::mem::take(&mut *lock(&source.updates));
-        if updates.interrupted {
-            self.close_apps(Some(request::INTERRUPTED.into()), true).await;
-            return;
-        }
         let mut close = vec![];
-        for app in &mut self.apps.windows {
-            let v = &mut app.session.view;
-            let slot = independent_slot(&v.id).unwrap();
-            if updates.failed[slot] {
-                close.push(v.id.clone());
-                continue;
-            }
-            if let Some(g) = updates.anchor[slot]
-                && g.rtp_timestamp.is_some()
-                && g.revision == v.geometry.revision
-                && geometry_newer(v.geometry, g)
-            {
-                v.geometry = g;
-                if self
-                    .streams
-                    .send(
-                        peer,
-                        &Action::Geometry {
-                            id: v.id.clone(),
-                            geometry: g,
-                            source_display_key: None,
-                        },
-                    )
-                    .is_err()
-                {
-                    close.push(v.id.clone());
+        for group in &source.groups {
+            let updates = std::mem::take(&mut *lock(&group.updates));
+            for app in &mut self.apps.windows {
+                let v = &mut app.session.view;
+                if independent_group(&v.id) != Some(group.id.as_str()) {
                     continue;
                 }
-                lock(&self.handle.catalog).publish(v);
-                self.node.emit(ApiEvent::WindowShare { session: v.clone() });
+                let slot = independent_slot(&v.id).unwrap();
+                if updates.interrupted || updates.failed[slot] {
+                    tracing::warn!(slot, transport = updates.interrupted, "independent media path ended");
+                    close.push((
+                        v.id.clone(),
+                        if updates.interrupted {
+                            request::INTERRUPTED
+                        } else {
+                            UNAVAILABLE
+                        },
+                    ));
+                    continue;
+                }
+                if let Some(g) = updates.anchor[slot]
+                    && g.rtp_timestamp.is_some()
+                    && g.revision == v.geometry.revision
+                    && geometry_newer(v.geometry, g)
+                {
+                    v.geometry = g;
+                    if self
+                        .streams
+                        .send(
+                            peer,
+                            &Action::Geometry {
+                                id: v.id.clone(),
+                                geometry: g,
+                                source_display_key: None,
+                            },
+                        )
+                        .is_err()
+                    {
+                        tracing::warn!(slot, "independent geometry could not be posted");
+                        close.push((v.id.clone(), request::INTERRUPTED));
+                        continue;
+                    }
+                    lock(&self.handle.catalog).publish(v);
+                    self.node.emit(ApiEvent::WindowShare { session: v.clone() });
+                }
             }
         }
-        for id in close {
-            self.close_app(&id, Some(UNAVAILABLE.into()), true).await;
+        for (id, reason) in close {
+            self.close_app(&id, Some(reason.into()), true).await;
         }
         let source = self.apps.source.as_mut().unwrap();
         let now = Instant::now();
         let pending = source.drops.next(&self.apps.windows);
         let due = now.duration_since(source.watch) >= WATCH;
-        if !due && pending.is_none() {
-            return;
-        }
         if due {
             source.watch = now;
+            let active: usize = source.groups.iter().map(|g| g.sender.active_count()).sum();
+            for g in &source.groups {
+                g.sender.set_competing(active > 1);
+            }
         }
-        if source.screen.verify_binding().is_err()
-            || !capture::is_extended_display(source.screen.display_id())
-            || !request::recording::allowed()
-        {
-            self.close_apps(Some(screen::IDENTITY_LOST.into()), true).await;
-            return;
-        }
-        if let Ok(rect) = source.screen.bounds()
-            && rect != display
-        {
-            source.marker.geometry.rect = rect;
-            source.marker.source_window.rect = rect;
-            source.drops.reposition(rect);
-            self.publish_app(&self.apps.source.as_ref().unwrap().marker);
+        if due || pending.is_some() {
+            if source.screen.verify_binding().is_err()
+                || !capture::is_extended_display(source.screen.display_id())
+                || !request::recording::allowed()
+            {
+                self.close_apps(Some(screen::IDENTITY_LOST.into()), true).await;
+                return;
+            }
+            if let Ok(rect) = source.screen.bounds()
+                && rect != display
+            {
+                source.marker.geometry.rect = rect;
+                source.marker.source_window.rect = rect;
+                source.drops.reposition(rect);
+                self.publish_app(&self.apps.source.as_ref().unwrap().marker);
+            }
         }
         if let Some(window) = pending {
             let source = self.apps.source.as_ref().unwrap();
@@ -582,12 +664,23 @@ impl Owner {
             }
             self.apps.source.as_ref().unwrap().drops.pop();
         }
-        if !due {
-            return;
-        }
-        for i in (0..self.apps.windows.len()).rev() {
-            if let Err(error) = self.refresh_window(i).await {
-                let id = self.apps.windows[i].session.view.id.clone();
+        // Never run every application's AX query back-to-back on the
+        // signaling owner. Check one due window per tick; the earliest
+        // deadline also gives each background window a turn.
+        let due_index = self
+            .apps
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| app.session.view.state == WindowState::Ready && app.probe_at <= now)
+            .min_by_key(|(_, app)| app.probe_at)
+            .map(|(i, _)| i);
+        if let Some(index) = due_index {
+            let app = &mut self.apps.windows[index];
+            let idle = matches!(app.visibility, Some((false, _))) || app.missing_since.is_some();
+            app.probe_at = now + if idle { Duration::from_secs(1) } else { WATCH };
+            if let Err(error) = self.refresh_window(index).await {
+                let id = self.apps.windows[index].session.view.id.clone();
                 self.close_app(&id, error, true).await;
             }
         }
@@ -603,37 +696,84 @@ impl Owner {
         }
         let display = source.marker.geometry.rect;
         let slot = independent_slot(&v.id).unwrap();
+        let group_index = source
+            .group_index(&v.id)
+            .ok_or_else(|| Some(request::INTERRUPTED.into()))?;
+        let group = &mut source.groups[group_index];
         let old = v.source_window.clone();
-        let requested = if app.resize_after.is_some_and(|at| at <= Instant::now()) {
-            app.resize_after = None;
-            s.viewer
-        } else {
-            None
-        };
-        let window = tokio::task::spawn_blocking(move || {
-            if let Some(size) = requested {
+        let requested =
+            if !matches!(app.visibility, Some((false, _))) && app.resize_after.is_some_and(|at| at <= Instant::now()) {
+                app.resize_after = None;
+                s.viewer
+            } else {
+                None
+            };
+        let (observed, exists) = tokio::task::spawn_blocking(move || {
+            let mut observed = capture::observed_window(&old);
+            if let Some(size) = requested
+                && let Some(current) = observed.as_ref().filter(|w| on_screen(w.rect, display))
+            {
                 let w = (f64::from(size.width) / size.scale).round();
                 let h = (f64::from(size.height) / size.scale).round();
-                if w >= 100. && h >= 60. && ((old.rect.width - w).abs() > 1. || (old.rect.height - h).abs() > 1.) {
-                    capture::resize_window(&old, w, h);
+                if w >= 100.
+                    && h >= 60.
+                    && ((current.rect.width - w).abs() > 1. || (current.rect.height - h).abs() > 1.)
+                {
+                    capture::resize_window(current, w, h);
+                    observed = capture::observed_window(&old);
                 }
             }
-            capture::window_info(&old)
+            let exists = observed.is_some() || capture::window_still_exists(&old);
+            (observed, exists)
         })
         .await
-        .ok()
-        .flatten()
-        .ok_or(None)?;
-        if !on_screen(window.rect, display) {
-            // The user has already brought it back. Keep their chosen position.
-            app.original = None;
-            return Err(None);
+        .unwrap_or((None, true));
+        let on_display = observed.as_ref().is_some_and(|w| on_screen(w.rect, display));
+        let now = Instant::now();
+        if !on_display {
+            // AX may be unavailable during a Space transition. Stop updating
+            // the remote picture and withdraw input until identity is certain.
+            if requested.is_some() {
+                app.resize_after = Some(now + WATCH);
+            }
+            let Some(since) = app.missing_since else {
+                app.missing_since = Some(now);
+                tracing::info!(
+                    slot,
+                    exists,
+                    observed = observed.is_some(),
+                    "independent window observation suspended"
+                );
+                s.input_active = false;
+                app.point = None;
+                let id = v.id.clone();
+                let sender = Arc::clone(&group.sender);
+                let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, false)).await;
+                self.input(InputCommand::WindowShareRelease { session_id: id });
+                return Ok(());
+            };
+            if observation_expired(since, now, exists, observed.is_some()) {
+                // Respect a deliberate move home. A vanished window must
+                // never be restored on a subsequently reused window number.
+                app.original = None;
+                tracing::info!(slot, exists, "independent window closed or returned by source");
+                return Err(None);
+            }
+            return Ok(());
+        }
+        let window = observed.expect("on-screen observation has bounds");
+        if app.missing_since.take().is_some() {
+            tracing::info!(slot, "independent window observation restored");
+            if !matches!(app.visibility, Some((false, _))) {
+                let sender = Arc::clone(&group.sender);
+                let _ = tokio::task::spawn_blocking(move || sender.set_visible(slot, true)).await;
+            }
         }
         if v.source_window.rect == window.rect && requested.is_none() {
             return Ok(());
         }
         let mut g =
-            capture::window_geometry(&window, source.revision[slot] + 1).ok_or_else(|| Some(UNAVAILABLE.into()))?;
+            capture::window_geometry(&window, group.revision[slot] + 1).ok_or_else(|| Some(UNAVAILABLE.into()))?;
         if let Some(size) = s.viewer {
             let (w, h) = (g.width, g.height);
             (g.width, g.height) = encode_size(
@@ -648,8 +788,8 @@ impl Owner {
         if v.geometry.rect == g.rect && v.geometry.width == g.width && v.geometry.height == g.height {
             return Ok(());
         }
-        source.next_revision(slot);
-        let sender = source.sender.clone().unwrap();
+        group.next_revision(slot);
+        let sender = Arc::clone(&group.sender);
         tokio::task::spawn_blocking(move || sender.resize_slot(slot, g))
             .await
             .ok()
@@ -681,6 +821,20 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_missing_sample_or_a_shelved_but_live_window_does_not_close_the_track() {
+        let start = Instant::now();
+        assert!(!observation_expired(start, start + WATCH, false, false));
+        assert!(!observation_expired(start, start + WATCH, true, true));
+        assert!(!observation_expired(
+            start,
+            start + Duration::from_secs(90),
+            true,
+            false
+        ));
+        assert!(observation_expired(start, start + WINDOW_GRACE, true, true));
+        assert!(observation_expired(start, start + WINDOW_GRACE, false, false));
+    }
     #[test]
     fn dropping_a_title_bar_requires_crossing_to_the_dedicated_display() {
         let display = WindowRect {

@@ -1587,7 +1587,11 @@ pub(crate) fn start(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let resize_at = owner.resize_deadline;
-            let drag_at = owner.session.as_ref().and_then(|s| s.drag.deadline());
+            let drag_at = owner
+                .session
+                .as_ref()
+                .and_then(|s| s.drag.deadline())
+                .or_else(|| owner.apps.drag_at());
             let watch_display = owner
                 .session
                 .as_ref()
@@ -1605,11 +1609,14 @@ pub(crate) fn start(
                 command=commands.recv()=>match command{Some(command)=>owner.command(command).await,None=>break},
                 count=inputs.recv_many(&mut viewer_inputs,32)=>{
                     if count == 0 {
-                        owner.close_apps(Some("Window input queue overflowed".into()),true).await;
-                        owner.close(Some("Window input queue overflowed".into()),true).await;
                         let (tx,rx)=mpsc::channel(256);
                         inputs=rx;
                         input_thread_output(&owner.node,tx);
+                        if owner.apps.active(){
+                            owner.recover_app_input();
+                        }else{
+                            owner.close(Some("Window input queue overflowed".into()),true).await;
+                        }
                     }
                 },
                 change=changes.next()=>match change {Some(crate::config_module::ConfigChange::Facts{device,capabilities_changed})=>owner.streams.facts_changed(device,capabilities_changed),Some(_)=>{},None=>break},
@@ -1640,6 +1647,7 @@ pub(crate) fn start(
             lock(&owner.handle.catalog).peers = owner.streams.independent_peers();
             for peer in owner.streams.take_closed() {
                 if owner.apps.peer() == Some(peer) {
+                    tracing::warn!("independent control stream closed");
                     owner.close_apps(Some(request::INTERRUPTED.into()), false).await;
                 }
                 if owner.session.as_ref().is_some_and(|s| s.view.peer == peer) {
@@ -1663,6 +1671,9 @@ pub(crate) fn start(
             }
             // Retire old geometry before posting the batch. Flush the final
             // position even when the user holds still with the button down.
+            if owner.apps.active() {
+                coalesce_app_motion(&mut viewer_inputs);
+            }
             for (peer, input) in viewer_inputs.drain(..) {
                 if owner.apps.active() {
                     owner.app_output(peer, input).await;
@@ -1676,6 +1687,9 @@ pub(crate) fn start(
                         break;
                     }
                 }
+            }
+            if inputs.is_empty() && owner.apps.active() {
+                owner.app_tails().await;
             }
             if inputs.is_empty()
                 && let Some(session) = owner.session.as_mut()
@@ -1694,6 +1708,26 @@ pub(crate) fn start(
         lock(&owner.handle.directions).clear();
     });
     Ok((handle, task))
+}
+
+/// Absolute pointer samples can supersede each other inside a single
+/// drain. Buttons, scroll phases and changes of owner are ordering barriers.
+fn coalesce_app_motion(inputs: &mut Vec<(DeviceId, WindowInput)>) {
+    inputs.dedup_by(|(peer, newer), (old_peer, older)| {
+        if peer == old_peer
+            && newer.session_id == older.session_id
+            && newer.origin == older.origin
+            && newer.geometry_revision == older.geometry_revision
+            && newer.sequence > older.sequence
+            && matches!(newer.event, WindowInputEvent::Pointer { .. })
+            && matches!(older.event, WindowInputEvent::Pointer { .. })
+        {
+            std::mem::swap(newer, older);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn input_thread_output(node: &Node, tx: mpsc::Sender<(DeviceId, WindowInput)>) {
@@ -1895,6 +1929,35 @@ mod tests {
                 pressed,
             },
         )
+    }
+
+    #[test]
+    fn adjacent_app_motion_keeps_the_latest_sample_and_all_buttons_and_revisions() {
+        let peer = DeviceId([2; 32]);
+        let mut latest = drag_point(7);
+        latest.geometry_revision += 1;
+        let mut other = drag_point(9);
+        other.session_id = "a".repeat(32);
+        let mut batch = vec![
+            drag_point(1),
+            drag_point(2),
+            left(3, true),
+            drag_point(4),
+            drag_point(5),
+            drag_point(6),
+            latest,
+            drag_point(8),
+            other,
+            left(10, false),
+        ]
+        .into_iter()
+        .map(|input| (peer, input))
+        .collect();
+        coalesce_app_motion(&mut batch);
+        assert_eq!(
+            batch.iter().map(|(_, input)| input.sequence).collect::<Vec<_>>(),
+            [2, 3, 6, 7, 8, 9, 10]
+        );
     }
 
     fn viewer_session() -> Session {

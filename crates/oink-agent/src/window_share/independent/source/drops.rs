@@ -18,14 +18,14 @@ impl Pending {
     }
 
     // Keep the entry at the front until its opening attempt finishes. That
-    // way it counts against the four slots even while ScreenCaptureKit starts.
+    // way it counts against the window budget even while ScreenCaptureKit starts.
     fn enqueue(&mut self, window: &WindowInfo, live: &[WindowSession]) -> bool {
         let sent = live.iter().filter(|v| v.source_window.id != u32::MAX);
         if sent.clone().any(|v| same_window(&v.source_window, window)) || self.0.iter().any(|w| same_window(w, window))
         {
             return true;
         }
-        if sent.count() + self.0.len() >= WINDOW_SLOTS {
+        if sent.count() + self.0.len() >= MAX_INDEPENDENT_WINDOWS {
             return false;
         }
         self.0.push_back(window.clone());
@@ -162,7 +162,7 @@ mod tests {
         }
     }
     #[test]
-    fn first_window_and_queued_drops_share_the_four_slot_limit() {
+    fn first_window_and_queued_drops_share_the_admission_budget() {
         let mut queue = Pending::default();
         let mut first = placeholder(DeviceId([3; 32]), "a".repeat(32), "Mac", WindowDirection::Source);
         first.source_window = win(1);
@@ -172,12 +172,12 @@ mod tests {
         for i in [1, 2, 2, 3, 4] {
             assert!(queue.enqueue(&win(i), &views));
         }
-        assert!(!queue.enqueue(&win(5), &views));
+        assert!(queue.enqueue(&win(5), &views));
         let mut live = [App::new(views[1].clone())];
         assert!(queue.next(&live).is_none());
         live[0].session.view.state = WindowState::Ready;
         assert_eq!(queue.next(&live), Some(win(2)));
-        assert_eq!(queue.0.into_iter().map(|w| w.id).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(queue.0.into_iter().map(|w| w.id).collect::<Vec<_>>(), [2, 3, 4, 5]);
     }
     #[test]
     fn queue_remembers_the_original_position_while_setup_is_busy() {
@@ -187,12 +187,16 @@ mod tests {
         let mut moved = first.clone();
         moved.rect.x = 130.;
         assert!(queue.enqueue(&moved, &[]));
-        for i in 2..=4 {
+        let limit = MAX_INDEPENDENT_WINDOWS as u32;
+        for i in 2..=limit {
             assert!(queue.enqueue(&win(i), &[]));
         }
-        assert!(!queue.enqueue(&win(5), &[]));
+        assert!(!queue.enqueue(&win(limit + 1), &[]));
         assert_eq!(queue.0.pop_front(), Some(first));
-        assert!(queue.enqueue(&win(5), &[]));
-        assert_eq!(queue.0.into_iter().map(|w| w.id).collect::<Vec<_>>(), [2, 3, 4, 5]);
+        assert!(queue.enqueue(&win(limit + 1), &[]));
+        assert_eq!(
+            queue.0.into_iter().map(|w| w.id).collect::<Vec<_>>(),
+            (2..=limit + 1).collect::<Vec<_>>()
+        );
     }
 }

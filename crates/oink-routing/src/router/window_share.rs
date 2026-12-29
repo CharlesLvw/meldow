@@ -1189,6 +1189,45 @@ mod tests {
     }
 
     #[test]
+    fn independent_window_release_from_another_group_cannot_drop_the_focused_key() {
+        let first = independent_surface(0);
+        let second = WindowSurface {
+            session_id: format!("af{:022x}000001a0", 16),
+            ..first.clone()
+        };
+        for device in [WIN, SECOND_MAC] {
+            let mut viewer = paired_router(device, device);
+            let mut source = paired_router(MAC, device);
+            for current in [&first, &second] {
+                viewer.set_window_share_surface(MAC, current.clone());
+                source.set_window_share_source(current.session_id.clone(), device, geometry());
+            }
+            viewer.out.clear();
+            source.out.clear();
+            let code = KeyCode::keyboard(0x06);
+            let key = |pressed| local(InputEvent::Key { code, pressed });
+            assert_eq!(viewer.on_local_event(&key(true), 1), Disposition::Swallow);
+            for input in take_window(&mut viewer) {
+                assert_eq!(input.session_id, second.session_id);
+                source.window_share_input(input);
+            }
+            assert_eq!(
+                std::mem::take(&mut source.out),
+                [Output::Inject(InjectEvent::Key { code, pressed: true })]
+            );
+            viewer.release_window_share(&first.session_id);
+            source.release_window_share(&first.session_id);
+            assert!(source.out.is_empty() && take_window(&mut viewer).is_empty());
+            assert_eq!(viewer.on_local_event(&key(false), 2), Disposition::Swallow);
+            for input in take_window(&mut viewer) {
+                assert_eq!(input.session_id, second.session_id);
+                source.window_share_input(input);
+            }
+            assert_eq!(source.out, [Output::Inject(InjectEvent::Key { code, pressed: false })]);
+        }
+    }
+
+    #[test]
     fn independent_window_input_sequences_survive_a_b_a_focus_changes() {
         let mut win = router(WIN);
         let mut previous = 0;
