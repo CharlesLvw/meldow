@@ -1,0 +1,192 @@
+name: Fork release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build:
+        description: 'Build number in 28..2147483647; use one higher than the previous release build'
+        required: true
+        default: '100'
+        type: string
+      draft:
+        description: 'Create the GitHub release as a draft instead of publishing it'
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+env:
+  CARGO_INCREMENTAL: '0'
+  PYTHONUTF8: '1'
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  MELDOW_REPORT_REGION: eu
+  BUILD: ${{ inputs.build || '100' }}
+jobs:
+  build:
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos
+            target: aarch64-apple-darwin
+            jobs: '2'
+          - os: windows-2022
+            platform: windows
+            target: x86_64-pc-windows-msvc
+            jobs: '4'
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Validate the build number
+        shell: bash
+        run: |
+          if ! [[ "$BUILD" =~ ^[0-9]+$ ]] || (( BUILD < 28 || BUILD > 2147483647 )); then
+            echo '::error::The build must be a whole number from 28 to 2147483647'
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f
+        with:
+          toolchain: '1.99.0'
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: release-${{ matrix.target }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.6'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24.14.1'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-about*
+            ${{ runner.temp }}/package-tools
+          key: release-tools-${{ runner.os }}-${{ runner.arch }}-rust1.99.0-about0.9.2-wix5.0.2-sparkle2.9.6
+      - name: Check native installer policy before product compilation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dev = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+          $out = Join-Path $env:RUNNER_TEMP 'installer-policy'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          foreach ($name in @('AuthorizationTests','QuiescenceTests','MaintenanceCleanupTests','CloudFilesCleanupTests','FinishInstallTests','GracefulStopTests')) {
+            $src = Join-Path $env:GITHUB_WORKSPACE "packaging/windows/$name.cpp"
+            cmd /d /c "`"$dev`" -arch=x64 >nul && cl.exe /nologo /EHsc /std:c++17 /W4 /WX /MT `"$src`" /Fo`"$out/$name.obj`" /Fe`"$out/$name.exe`" advapi32.lib user32.lib && `"$out/$name.exe`""
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Pin build tools
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then test "$(uname -m)" = arm64; fi
+          npm install --global npm@11.11.0
+          if ! cargo about --version 2>/dev/null | grep -q '0.9.2$'; then cargo install cargo-about --version 0.9.2 --locked --features cli; fi
+      - name: Build the self-signed Mac package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export MELDOW_LOCAL_SIGNING_PASSWORD="$(/usr/bin/openssl rand -hex 24)"
+          printf '%s' "$MELDOW_LOCAL_SIGNING_PASSWORD" > "$RUNNER_TEMP/signing.pass"
+          cat > "$RUNNER_TEMP/request.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = ext
+          prompt = no
+          [dn]
+          CN = Meldow Self-Signed Build
+          [ext]
+          basicConstraints = critical,CA:false
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = critical,codeSigning
+          EOF
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -sha256 -days 7300 -nodes \
+            -keyout "$RUNNER_TEMP/signing-key.pem" -out "$RUNNER_TEMP/signing-cert.pem" \
+            -config "$RUNNER_TEMP/request.cnf"
+          /usr/bin/openssl pkcs12 -export -inkey "$RUNNER_TEMP/signing-key.pem" \
+            -in "$RUNNER_TEMP/signing-cert.pem" -out "$RUNNER_TEMP/release-signing.p12" \
+            -passout file:"$RUNNER_TEMP/signing.pass"
+          rm -f "$RUNNER_TEMP/signing.pass" "$RUNNER_TEMP/signing-key.pem" \
+            "$RUNNER_TEMP/signing-cert.pem" "$RUNNER_TEMP/request.cnf"
+          tree="$(python build-support/provenance.py)"
+          python build-support/build.py --target aarch64-apple-darwin --source-tree-sha256 "$tree" \
+            --build "$BUILD" --sparkle-cache "$RUNNER_TEMP/package-tools"
+          python packaging/macos/local_app.py --binaries "$PWD/target/aarch64-apple-darwin/release" \
+            --public-version --source-tree-sha256 "$tree" --build "$BUILD" \
+            --sparkle-cache "$RUNNER_TEMP/package-tools" \
+            --signing-certificate "$RUNNER_TEMP/release-signing.p12" --output "$RUNNER_TEMP/packages"
+          rm -f "$RUNNER_TEMP/release-signing.p12"
+          python build-support/check-report-configuration.py --packages "$RUNNER_TEMP/packages" --platform macos
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python build-support/package.py --public-version --platform windows --build "$BUILD" \
+            --output-root "$RUNNER_TEMP/packages" --tool-cache "$RUNNER_TEMP/package-tools"
+          python build-support/check-report-configuration.py --packages "$RUNNER_TEMP/packages" --platform windows
+      - name: Collect release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/upload"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            cp "$RUNNER_TEMP/packages/local-build.json" \
+              "$RUNNER_TEMP/packages/report-configuration-check.json" \
+              "$RUNNER_TEMP/packages"/*.zip "$RUNNER_TEMP/upload/"
+          else
+            dir="$(python build-support/public_release.py locate --packages "$RUNNER_TEMP/packages" --platform windows)"
+            cp "$dir/release.json" "$dir/report-configuration-check.json" "$dir"/*.msi "$RUNNER_TEMP/upload/"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-package-${{ matrix.platform }}
+          path: ${{ runner.temp }}/upload/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.6'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fork-package-*
+          path: ${{ runner.temp }}/downloaded
+      - name: Assemble the fork release
+        shell: bash
+        run: |
+          python build-support/fork_release.py assemble --downloads "$RUNNER_TEMP/downloaded" \
+            --output "$RUNNER_TEMP/release" --build "$BUILD" --commit "$GITHUB_SHA"
+      - name: Publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          args=(--directory "$RUNNER_TEMP/release" --commit "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY" --notes .github/release-notes.txt --replace)
+          if [[ "$DRAFT" == "true" ]]; then args+=(--draft); fi
+          python build-support/fork_release.py publish "${args[@]}"
