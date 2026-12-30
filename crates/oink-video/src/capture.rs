@@ -673,9 +673,16 @@ mod platform {
         // SAFETY: Plain values go in. The result is either null or a native-owned string transferred once.
         let json = unsafe { take_string(oink_windows_on(display.x, display.y, display.width, display.height)) }?;
         let windows: Vec<WindowInfo> = serde_json::from_str(&json).ok()?;
-        windows.into_iter().find(|window| {
+        let mut windows = windows.into_iter().filter(|window| window.valid() && wanted(window));
+        windows.find_map(|window| {
+            // The list still has the place that a window has just left, and the thumbnail of a
+            // shelved one.
+            let window = observed_window(&window)?;
+            let r = window.rect;
+            let there = (display.x..display.x + display.width).contains(&(r.x + r.width / 2.))
+                && (display.y..display.y + display.height).contains(&(r.y + r.height / 2.));
             // SAFETY: Only plain IDs are passed to a read-only query.
-            window.valid() && wanted(window) && unsafe { oink_window_stands_alone(window.id, window.pid) }
+            (there && unsafe { oink_window_stands_alone(window.id, window.pid) }).then_some(window)
         })
     }
 

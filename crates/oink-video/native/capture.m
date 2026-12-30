@@ -119,6 +119,9 @@ static SCShareableContent *get_content(char **error) {
 }
 
 static NSDictionary<NSNumber *, NSValue *> *ax_window_frames(pid_t pid);
+static NSDictionary *window_record(CGWindowID windowID);
+static BOOL transparent(NSDictionary *record);
+static BOOL extension_display(CGDirectDisplayID id);
 
 // Lists windows that sharing can actually take: ScreenCaptureKit also reports
 // windows no application exposes for control (for example a browser's offscreen
@@ -127,7 +130,8 @@ static NSDictionary<NSNumber *, NSValue *> *ax_window_frames(pid_t pid);
 // are (background, minimized, Stage Manager strip), and report their real frame
 // rather than a strip thumbnail's; full-screen windows stay listed because the
 // share explains how to make them movable. Without Accessibility the share itself asks
-// for the permission, so the list stays unfiltered.
+// for the permission, so the list stays unfiltered. Never offered is a window that its
+// application has made transparent in place of closing it.
 char *oink_video_windows(char **error) {
     @autoreleasepool {
         SCShareableContent *content = get_content(error);
@@ -135,7 +139,7 @@ char *oink_video_windows(char **error) {
         NSMutableArray *windows = [NSMutableArray array];
         NSMutableDictionary<NSNumber *, id> *controllable = [NSMutableDictionary dictionary];
         for (SCWindow *window in content.windows) {
-            if (!shareable(window)) continue;
+            if (!shareable(window) || transparent(window_record(window.windowID))) continue;
             NSNumber *pid = @(window.owningApplication.processID);
             if (!controllable[pid]) controllable[pid] = ax_window_frames(pid.intValue) ?: (id)[NSNull null];
             CGRect frame = window.frame;
@@ -862,8 +866,9 @@ bool oink_window_restore(uint32_t windowID, int32_t expectedPID, double x, doubl
         AXUIElementRef app = NULL, window = NULL;
         if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return false;
         ax_leave_full_screen(window);
-        // The monitor that it stood on is gone.
-        if (!window_display(frame)) frame.origin = CGPointZero;
+        // The monitor that it stood on is gone, or the screen that nobody sees has taken its place.
+        CGDirectDisplayID display = window_display(frame);
+        if (!display || extension_display(display)) frame.origin = CGPointZero;
         BOOL ok = ax_set_frame(window, frame);
         CFRelease(window); CFRelease(app);
         return ok;
