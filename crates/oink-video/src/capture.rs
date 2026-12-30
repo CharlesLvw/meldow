@@ -56,6 +56,7 @@ pub type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Absence {
     Closed,
+    /// On a Mac also one of a hidden application.
     Minimized,
     /// Its program has taken it off the desktop and goes on without it, for example in the
     /// notification area. Only Windows tells.
@@ -176,9 +177,9 @@ mod platform {
         fn oink_window_icon_png(window: u32, expected_pid: i32, edge: u32) -> *mut c_char;
         fn oink_window_observed(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_shown(window: u32, expected_pid: i32) -> *mut c_char;
-        fn oink_window_still_exists(window: u32, expected_pid: i32) -> bool;
-        fn oink_window_minimized(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_absence(window: u32, expected_pid: i32) -> i32;
         fn oink_window_unminimize(window: u32, expected_pid: i32);
+        fn oink_window_leave_full_screen(window: u32, expected_pid: i32);
         fn oink_windows_on(x: f64, y: f64, width: f64, height: f64) -> *mut c_char;
         fn oink_window_stands_alone(window: u32, expected_pid: i32) -> bool;
         fn oink_window_takes(window: u32, expected_pid: i32, x: f64, y: f64) -> bool;
@@ -643,22 +644,26 @@ mod platform {
 
     /// Does not assume that Accessibility can currently respond.
     pub fn absence(window: &WindowInfo) -> Absence {
-        // SAFETY: Only plain IDs are passed to read-only queries.
-        unsafe {
-            if !oink_window_still_exists(window.id, window.pid) {
-                Absence::Closed
-            } else if oink_window_minimized(window.id, window.pid) {
-                Absence::Minimized
-            } else {
-                Absence::Unclear
-            }
+        // SAFETY: Only plain IDs are passed to a read-only query.
+        match unsafe { oink_window_absence(window.id, window.pid) } {
+            1 => Absence::Minimized,
+            2 => Absence::Closed,
+            _ => Absence::Unclear,
         }
     }
 
-    /// Brings a minimized window back to where it was, without activating it.
+    /// Brings a minimized window back to where it was, without activating it, or the windows of a
+    /// hidden application.
     pub fn unminimize_window(window: &WindowInfo) {
         // SAFETY: The native code checks the window ID against its owning process.
         unsafe { oink_window_unminimize(window.id, window.pid) }
+    }
+
+    /// In full screen a window has no place on the unseen screen. The viewer's window has a full
+    /// screen of its own.
+    pub fn leave_full_screen(window: &WindowInfo) {
+        // SAFETY: The native code checks the window ID against its owning process.
+        unsafe { oink_window_leave_full_screen(window.id, window.pid) }
     }
 
     /// An application window on `display` that is `wanted`. Only of those the program is asked.
@@ -1122,9 +1127,9 @@ pub(crate) fn start_sender_display(
 #[cfg(target_os = "macos")]
 pub use platform::{
     CaptureSession, VirtualDisplay, absence, activate_window, application_icon_png, ensure_window_focus, gather_dialog,
-    is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
-    restore_window, screenshot, shown_window, start_display, start_window, unminimize_window, window_at_point,
-    window_focused, window_geometry, window_info, window_on, window_scale, window_takes, windows,
+    is_extended_display, leave_full_screen, left_drag_point, move_window_to_display, observed_window, park_window,
+    resize_window, restore_window, screenshot, shown_window, start_display, start_window, unminimize_window,
+    window_at_point, window_focused, window_geometry, window_info, window_on, window_scale, window_takes, windows,
 };
 
 #[cfg(windows)]
@@ -1133,9 +1138,9 @@ mod platform;
 #[cfg(windows)]
 pub use platform::{
     CaptureSession, VirtualDisplay, absence, application_icon_png, display_key, ensure_window_focus, gather_dialog,
-    is_extended_display, left_drag_point, move_window_to_display, observed_window, park_window, resize_window,
-    restore_window, shown_window, start_display, start_window, unminimize_window, window_at_point, window_geometry,
-    window_info, window_on, window_scale, window_takes, windows,
+    is_extended_display, leave_full_screen, left_drag_point, move_window_to_display, observed_window, park_window,
+    resize_window, restore_window, shown_window, start_display, start_window, unminimize_window, window_at_point,
+    window_geometry, window_info, window_on, window_scale, window_takes, windows,
 };
 #[cfg(windows)]
 pub(crate) use platform::{CursorSampler, start_sender_display};

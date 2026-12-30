@@ -35,6 +35,9 @@ use wire::Action;
 /// Viewer sizes arrive continuously while a window is dragged; resize the
 /// extended display once the size has settled. The same goes for its monitor.
 const RESIZE_SETTLE: Duration = Duration::from_millis(300);
+/// Reports of the pointer that wait for the owner. A mouse can send a thousand in a second, and the
+/// program of a window that goes to the other computer can hold the owner up for longer.
+const VIEWER_INPUTS: usize = 4096;
 
 struct Prepared {
     sender: Arc<oink_video::Sender>,
@@ -1750,7 +1753,7 @@ pub(crate) fn start(
     let streams = WindowStreams::new(node.links()?, group.clone(), local_os);
     let wake = streams.wake();
     let (tx, mut commands) = mpsc::channel(64);
-    let (out, mut inputs) = mpsc::channel(256);
+    let (out, mut inputs) = mpsc::channel(VIEWER_INPUTS);
     input.send(InputCommand::WindowShareOutput(out));
     let update_wake = Arc::new(tokio::sync::Notify::new());
     let handle = Handle {
@@ -1811,7 +1814,7 @@ pub(crate) fn start(
                 command=commands.recv()=>match command{Some(command)=>owner.command(command).await,None=>break},
                 count=inputs.recv_many(&mut viewer_inputs,32)=>{
                     if count == 0 {
-                        let (tx,rx)=mpsc::channel(256);
+                        let (tx,rx)=mpsc::channel(VIEWER_INPUTS);
                         inputs=rx;
                         input_thread_output(&owner.node,tx);
                         owner.input_overflowed().await;
@@ -1889,7 +1892,7 @@ pub(crate) fn start(
             }
             // Retire old geometry before posting the batch. Flush the final
             // position even when the user holds still with the button down.
-            if owner.apps.uses(WindowDirection::Viewer) {
+            if owner.apps.active() {
                 coalesce_app_motion(&mut viewer_inputs);
             }
             for (peer, input) in viewer_inputs.drain(..) {
