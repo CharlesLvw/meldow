@@ -59,7 +59,7 @@ pub enum Absence {
     /// On a Mac also one of a hidden application.
     Minimized,
     /// Its program has taken it off the desktop and goes on without it, for example in the
-    /// notification area. Only Windows tells.
+    /// notification area. On a Mac such a window has become transparent.
     Hidden,
     /// It is on another desktop, or its program does not answer.
     Unclear,
@@ -179,7 +179,7 @@ mod platform {
         fn oink_window_shown(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_absence(window: u32, expected_pid: i32) -> i32;
         fn oink_window_unminimize(window: u32, expected_pid: i32);
-        fn oink_leave_full_screen(x: f64, y: f64, width: f64, height: f64);
+        fn oink_leave_full_screen(x: f64, y: f64, width: f64, height: f64) -> bool;
         fn oink_windows_on(x: f64, y: f64, width: f64, height: f64) -> *mut c_char;
         fn oink_window_stands_alone(window: u32, expected_pid: i32) -> bool;
         fn oink_window_takes(window: u32, expected_pid: i32, x: f64, y: f64) -> bool;
@@ -648,6 +648,7 @@ mod platform {
         match unsafe { oink_window_absence(window.id, window.pid) } {
             1 => Absence::Minimized,
             2 => Absence::Closed,
+            3 => Absence::Hidden,
             _ => Absence::Unclear,
         }
     }
@@ -659,9 +660,10 @@ mod platform {
         unsafe { oink_window_unminimize(window.id, window.pid) }
     }
 
-    /// Ends the full screen on `display`, of a window or of a film in a browser. It hides every
-    /// other window there. The viewer's window has a full screen of its own.
-    pub fn leave_full_screen(display: WindowRect) {
+    /// Ends the full screen on `display`, of a window or of a film in a browser. Says whether there
+    /// was one: beside it no window can be seen, and [`absence`] takes each for closed. The viewer's
+    /// window has a full screen of its own.
+    pub fn leave_full_screen(display: WindowRect) -> bool {
         // SAFETY: Only plain values are passed.
         unsafe { oink_leave_full_screen(display.x, display.y, display.width, display.height) }
     }

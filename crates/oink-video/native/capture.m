@@ -164,20 +164,6 @@ static NSDictionary *window_record(CGWindowID windowID) {
     }
     return nil;
 }
-// Whether the window belongs to a Space, also while another one is shown. None holds a window
-// that was closed. Without the SPI nobody knows.
-static BOOL in_a_space(CGWindowID windowID) {
-    static int32_t (*connection)(void) = NULL;
-    static CFArrayRef (*spaces)(int32_t, int32_t, CFArrayRef) = NULL;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        connection = (int32_t (*)(void))dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
-        spaces = (CFArrayRef (*)(int32_t, int32_t, CFArrayRef))dlsym(RTLD_DEFAULT, "CGSCopySpacesForWindows");
-    });
-    if (!connection || !spaces) return NO;
-    NSArray *all = CFBridgingRelease(spaces(connection(), 7, (__bridge CFArrayRef)@[@(windowID)]));
-    return all.count > 0;
-}
 static BOOL record_rect(NSDictionary *record, CGRect *rect) {
     NSDictionary *bounds = record[(id)kCGWindowBounds];
     return bounds && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, rect) && valid_rect(*rect);
@@ -402,11 +388,13 @@ static BOOL ax_set_frame(AXUIElementRef window, CGRect frame) {
 }
 
 // Full screen has a Space of its own. The window can be placed again once it has left that.
-static void ax_leave_full_screen(AXUIElementRef window) {
+// Returns whether it was there.
+static BOOL ax_leave_full_screen(AXUIElementRef window) {
     CGRect frame;
-    if (!ax_bool(window, CFSTR("AXFullScreen"))) return;
+    if (!ax_bool(window, CFSTR("AXFullScreen"))) return NO;
     AXUIElementSetAttributeValue(window, CFSTR("AXFullScreen"), kCFBooleanFalse);
     for (int attempt = 0; attempt < 60 && !ax_movable_frame(window, &frame); attempt++) [NSThread sleepForTimeInterval:0.05];
+    return YES;
 }
 
 // Brings the window's application to the front and raises the window, which
@@ -451,11 +439,11 @@ static NSDictionary *owned_window_record(CGWindowID windowID, pid_t expectedPID)
     return [record[(id)kCGWindowOwnerPID] intValue] == expectedPID ? record : nil;
 }
 
-enum { OinkWindowUnclear, OinkWindowAway, OinkWindowClosed };
+enum { OinkWindowUnclear, OinkWindowAway, OinkWindowClosed, OinkWindowHidden };
 
-// Why nobody sees the window. That stays unclear while its application is busy or its display
-// shows another Space, whose windows are the only ones an application names then. Many
-// applications keep a window that was closed.
+// Why nobody sees the window. That stays unclear while its application is busy. Many applications
+// keep a window that was closed. They no longer name it, or have only made it transparent. Nor do
+// they name one whose display shows another Space, see `oink_leave_full_screen`.
 int32_t oink_window_absence(uint32_t windowID, int32_t expectedPID) {
     @autoreleasepool {
         NSDictionary *record = owned_window_record(windowID, expectedPID);
@@ -465,12 +453,11 @@ int32_t oink_window_absence(uint32_t windowID, int32_t expectedPID) {
         if (copy_ax_window(windowID, expectedPID, &app, &window, NULL, &problem)) {
             BOOL away = ax_away(app, window);
             CFRelease(window); CFRelease(app);
-            return away ? OinkWindowAway : OinkWindowUnclear;
+            return away ? OinkWindowAway : transparent(record) ? OinkWindowHidden : OinkWindowUnclear;
         }
         BOOL named = problem && ![@(problem) isEqualToString:WINDOW_UNAVAILABLE];
         free(problem);
-        BOOL kept = named || [record[(id)kCGWindowIsOnscreen] boolValue] || in_a_space(windowID);
-        return kept ? OinkWindowUnclear : OinkWindowClosed;
+        return named || [record[(id)kCGWindowIsOnscreen] boolValue] ? OinkWindowUnclear : OinkWindowClosed;
     }
 }
 
@@ -542,8 +529,8 @@ static char *window_json(NSDictionary *record, OinkWindowFrameSource source) {
         AXUIElementRef owner = NULL, target = NULL;
         CGRect document;
         if (copy_ax_window(wid, pid, &owner, &target, &document, NULL)) {
-            // A minimized window keeps its frame, but nobody sees it.
-            BOOL away = source == OinkRequireApplicationFrame && ax_away(owner, target);
+            // A minimized or a transparent window keeps its frame, but nobody sees it.
+            BOOL away = source == OinkRequireApplicationFrame && (transparent(record) || ax_away(owner, target));
             frame = document;
             CFRelease(target);
             CFRelease(owner);
@@ -583,7 +570,7 @@ char *oink_windows_on(double x, double y, double width, double height) {
         NSMutableArray *windows = [NSMutableArray array];
         for (NSDictionary *record in visible_windows()) {
             CGRect frame;
-            if (record_rect(record, &frame)
+            if (record_rect(record, &frame) && !transparent(record)
                 && CGRectContainsPoint(display, CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame)))
                 && shareable_record(record)) [windows addObject:window_object(record, frame)];
         }
@@ -680,19 +667,22 @@ void oink_window_unminimize(uint32_t windowID, int32_t expectedPID) {
     }
 }
 
-// Ends the full screen on a display. It hides every other window there.
-void oink_leave_full_screen(double x, double y, double width, double height) {
+// Ends the full screen on a display, which hides every other window there. Returns whether there
+// was one.
+bool oink_leave_full_screen(double x, double y, double width, double height) {
     @autoreleasepool {
         CGRect display = CGRectMake(x, y, width, height), frame;
+        BOOL left = NO;
         for (NSDictionary *record in visible_windows()) {
             if (!on_window_layer(record) || !record_rect(record, &frame) || !rect_inside(frame, display)
                 || fabs(frame.size.width - width) > 1) continue;
             CGWindowID windowID = [record[(id)kCGWindowNumber] unsignedIntValue];
             AXUIElementRef app = NULL, window = NULL;
             if (!copy_ax_window(windowID, [record[(id)kCGWindowOwnerPID] intValue], &app, &window, NULL, NULL)) continue;
-            ax_leave_full_screen(window);
+            left |= ax_leave_full_screen(window);
             CFRelease(window); CFRelease(app);
         }
+        return left;
     }
 }
 
@@ -872,6 +862,8 @@ bool oink_window_restore(uint32_t windowID, int32_t expectedPID, double x, doubl
         AXUIElementRef app = NULL, window = NULL;
         if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return false;
         ax_leave_full_screen(window);
+        // The monitor that it stood on is gone.
+        if (!window_display(frame)) frame.origin = CGPointZero;
         BOOL ok = ax_set_frame(window, frame);
         CFRelease(window); CFRelease(app);
         return ok;
@@ -1787,8 +1779,8 @@ static NSSet<NSNumber *> *owners_over(SCWindow *window, NSArray<SCWindow *> *oth
     return nil;
 }
 
-// Whether something of this program can belong to a window it covers. The Dock only shows how one
-// goes into it, and the system its menu bar.
+// Whether something of this other program can belong to a window it covers. The Dock only shows how
+// one goes into it, and the system, which has no name, its menu bar.
 static BOOL opens_windows(SCRunningApplication *application) {
     NSString *name = application.bundleIdentifier;
     return name.length && ![name isEqualToString:@"com.apple.dock"] && ![name isEqualToString:@"com.apple.WindowServer"];
@@ -2157,7 +2149,9 @@ static NSHashTable<OinkDisplayCapture *> *window_captures(void) {
     NSArray<SCWindow *> *others = [self otherWindows];
     CGRect place = CGRectNull;
     NSMutableSet<NSNumber *> *owners = [NSMutableSet set];
-    for (NSNumber *owner in owners_over(self.window, others, &place)) if (opens_windows([self application:owner])) [owners addObject:owner];
+    NSNumber *own = @(self.window.owningApplication.processID);
+    for (NSNumber *owner in owners_over(self.window, others, &place))
+        if ([owner isEqual:own] || opens_windows([self application:owner])) [owners addObject:owner];
     if (owners.count) {
         if (![owners isEqual:self.owners] || !CGRectEqualToRect(place, self.place) || ![window_numbers(others) isEqual:self.without])
             [self showOver:owners at:place without:others];

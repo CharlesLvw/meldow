@@ -443,7 +443,9 @@ pub fn unminimize_window(window: &WindowInfo) {
 }
 
 /// Full screen is a frame like any other here.
-pub fn leave_full_screen(_: WindowRect) {}
+pub fn leave_full_screen(_: WindowRect) -> bool {
+    false
+}
 
 /// The part of a monitor on which a window stands.
 #[derive(Clone, Copy, PartialEq)]
@@ -620,7 +622,8 @@ pub fn ensure_window_focus(window: &WindowInfo, expected: WindowRect) -> bool {
         // A menu can have no owner. It would close if the window came to the front.
         let menu = || {
             let found = in_front_of(front, seen(front)?, hwnd, window)?;
-            Some(matches!(found.kind, Kind::Own) && process(front) == window.pid as u32)
+            let own = matches!(found.kind, Kind::Own) && process(front) == window.pid as u32;
+            Some(own && Monitor::of(front)?.handle == Monitor::of(hwnd)?.handle)
         };
         front == hwnd || front == dialog() || menu().unwrap_or(false)
     };

@@ -109,8 +109,11 @@ fn hand(before: WindowRect, now: WindowRect, from: (f64, f64), to: (f64, f64), s
     }
     let along = (from.0 - before.x) / before.width;
     let left = (now.x + along * now.width, now.y + from.1 - before.y);
-    let screen = |at: (f64, f64)| screens.iter().position(|s| s.contains(Point::new(at.0, at.1)));
-    (hangs(before, now, from, left) && screen(left) != screen(to)).then_some(left)
+    let own = |screen: &Rect| {
+        let near = screen.clamp(Point::new(left.0, left.1));
+        !screen.contains(Point::new(to.0, to.1)) && (near.x - left.0).hypot(near.y - left.1) <= SLACK
+    };
+    (hangs(before, now, from, left) && screens.iter().any(own)).then_some(left)
 }
 
 /// Blocking: puts a dragged window back to where the drag began.
@@ -450,6 +453,9 @@ mod tests {
         let (from, to) = ((500., 214.), (4029., 330.));
         let left = rect(1368., 260., 800., 600.);
         assert_eq!(hand(before, left, from, to, &screens), Some((1468., 274.)));
+        // The pointer had gone on before the window was looked at.
+        let ahead = rect(1380.5, 260., 800., 600.);
+        assert_eq!(hand(before, ahead, from, to, &screens), Some((1480.5, 274.)));
         // A tiled one has its former size by then.
         let tiled = rect(0., 25., 735., 931.);
         let now = rect(1100., 316., 640., 480.);

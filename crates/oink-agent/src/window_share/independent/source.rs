@@ -377,8 +377,10 @@ fn gone(missing: Duration, absence: Option<Absence>) -> bool {
 }
 
 /// Where a window belongs that has opened on the unseen screen: a step beside the place of the
-/// first window of its application, or of any, on the same one of the `monitors`. Says also whether
-/// its application has such a window. None for one of the `known` windows, each given with its place.
+/// first window of its application, or of any, on the same one of the `monitors`. The main one comes
+/// first and stands in for a monitor that is gone, and for a place when no window has one. Says also
+/// whether its application has such a window. None for one of the `known` windows, each given with
+/// its place.
 fn home_beside(
     window: &WindowInfo,
     known: &[(WindowInfo, Option<WindowRect>)],
@@ -393,12 +395,12 @@ fn home_beside(
     let own = homes
         .clone()
         .find(|(other, _)| other.pid == window.pid || other.app_name == window.app_name);
-    let (_, first) = own.or_else(|| homes.next())?;
+    let main = monitors.first()?;
+    let first = own.or_else(|| homes.next()).map_or(*main, |(_, home)| home);
     let on = monitors
         .iter()
-        .copied()
-        .find(|monitor| on_screen(first, *monitor))
-        .unwrap_or(first);
+        .find(|monitor| on_screen(first, **monitor))
+        .unwrap_or(main);
     let beside = |first: f64, size: f64, start: f64, length: f64| {
         let size = size.min(length - 2. * STEP);
         ((first + STEP).clamp(start + STEP, start + length - STEP - size), size)
@@ -789,7 +791,9 @@ impl Owner {
         let shared = shared.map(|app| (app.session.view.source_window.clone(), app.original));
         let stuck = source.stuck.iter().map(|window| (window.clone(), None));
         let known: Vec<_> = shared.chain(stuck).collect();
-        let monitors = source.monitors.iter().map(|monitor| WindowRect {
+        let mut monitors = source.monitors.clone();
+        monitors.sort_by_key(|monitor| !monitor.is_primary);
+        let monitors = monitors.into_iter().map(|monitor| WindowRect {
             x: monitor.bounds.x,
             y: monitor.bounds.y,
             width: monitor.bounds.w,
@@ -1111,9 +1115,9 @@ impl Owner {
                 self.publish_app(&self.apps.source.as_ref().unwrap().marker);
             }
         }
-        // A new window may still hang on the pointer, for example a tab that becomes one.
-        let looks = self.apps.source.as_ref().is_some_and(|source| source.look_at <= now)
-            && self.apps.windows_in(WindowDirection::Source).next().is_some();
+        // A new window may still hang on the pointer, for example a tab that becomes one. Without a
+        // shared window an application can still open where its last one stood.
+        let looks = self.apps.source.as_ref().is_some_and(|source| source.look_at <= now);
         if looks && !self.apps.negotiating() && !button_held(&self.node) {
             self.share_new_window().await;
             return;
@@ -1267,10 +1271,12 @@ impl Owner {
             {
                 capture::gather_dialog(current);
             }
-            let absence = observed.is_none().then(|| capture::absence(&old));
+            let mut absence = observed.is_none().then(|| capture::absence(&old));
             match absence {
                 Some(Absence::Minimized) if back => capture::unminimize_window(&old),
-                Some(Absence::Unclear) => capture::leave_full_screen(display),
+                Some(Absence::Closed | Absence::Unclear) if capture::leave_full_screen(display) => {
+                    absence = Some(Absence::Unclear);
+                }
                 _ => {}
             }
             (observed, absence)
@@ -1336,8 +1342,11 @@ impl Owner {
                 let action = Action::AppMinimized { id: v.id.clone() };
                 app.minimized.tell(|| self.streams.send(v.peer, &action).is_ok());
             }
-            if missing.is_none() {
+            // The wait begins anew while nobody can tell. The end of a full screen takes seconds too.
+            if missing.is_none() || absence == Some(Absence::Unclear) {
                 app.missing_since = Some(now);
+            }
+            if missing.is_none() {
                 tracing::info!(slot, ?absence, "independent window observation suspended");
                 s.input_active = false;
                 app.point = None;
@@ -1523,7 +1532,7 @@ mod tests {
             rect,
         };
         let unseen = |width, height| rect(5000., 3000., width, height);
-        let monitors = [rect(-1280., 0., 1280., 1024.), rect(0., 0., 1920., 1080.)];
+        let monitors = [rect(0., 0., 1920., 1080.), rect(-1280., 0., 1280., 1024.)];
         let beside = |window: &WindowInfo, known: &[_]| home_beside(window, known, &monitors);
         let mut known = vec![
             (
@@ -1549,11 +1558,12 @@ mod tests {
         // Whether it went to the viewer or could not leave the unseen screen.
         known.push((second.clone(), None));
         assert_eq!(beside(&second, &known), None);
-        // That monitor is gone.
-        assert_eq!(
-            home_beside(&tab, &known[..1], &[]),
-            Some((rect(224., 124., 852., 652.), false))
-        );
+        // The monitor of the first one is gone, or its program has no window any more.
+        let main = &monitors[..1];
+        let there = home_beside(&tab, &known, main);
+        assert_eq!(there, Some((rect(24., 356., 1000., 700.), true)));
+        assert_eq!(home_beside(&tab, &[], main), Some((rect(24., 24., 1000., 700.), false)));
+        assert_eq!(home_beside(&tab, &known, &[]), None);
     }
 
     #[test]
