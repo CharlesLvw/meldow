@@ -1110,7 +1110,59 @@ async fn pick(t: &mut Trial) {
     // Nothing is shared any more, but the unseen screen is still there.
     pause(1500);
     stranger(t, "a window that opens there while nothing is shared");
+    corner(t);
     put_away(&host);
+}
+
+/// The hand pushes a window far over the lower right corner, where the unseen screen hangs. It is no new
+/// window there: it stays where it was let go.
+fn corner(t: &mut Trial) {
+    println!("== over the corner");
+    t.hand.home();
+    let unseen = screens().into_iter().find(|(name, _)| name.ends_with("primary false"));
+    let two = documents().into_iter().find(|w| w.title.starts_with("Two"));
+    let (Some((_, unseen)), Some(two)) = (unseen, two) else {
+        found("over the corner", json!("no window or no unseen screen"));
+        return;
+    };
+    let _ = capture::activate_window(&two);
+    pause(900);
+    let Some(before) = frame(&two) else { return };
+    let s = t.hand.screen;
+    let over = |r: WindowRect| r.x + r.width / 2. >= unseen.x && r.y + r.height / 2. >= unseen.y;
+    // The first steps of a hand can be lost on this machine.
+    for _ in 0..3 {
+        let Some(now) = frame(&two).filter(|r| !over(*r)) else {
+            break;
+        };
+        t.hand.at = Hand::here();
+        t.hand.go(CGEventType::MouseMoved, Point::new(now.x + 90., now.y + 14.));
+        pause(150);
+        t.hand.mouse(CGEventType::LeftMouseDown, 0., 0.);
+        pause(90);
+        t.hand.go(
+            CGEventType::LeftMouseDragged,
+            Point::new(s.x + s.w - 20., s.y + s.h - 6.),
+        );
+        pause(150);
+        t.hand.mouse(CGEventType::LeftMouseUp, 0., 0.);
+        pause(500);
+    }
+    let pushed = frame(&two);
+    let began = Instant::now();
+    pause(4500);
+    let later = frame(&two);
+    picture("corner");
+    found(
+        "a window pushed over the corner stays",
+        json!({
+            "right": pushed.is_some_and(over) && pushed == later && t.seen.arrived(began).is_none(),
+            "before": four(before), "pushed": pushed.map(four), "after_4500_ms": later.map(four),
+            "its_middle_is_on_the_unseen_screen": pushed.map(over), "sent": t.seen.arrived(began).is_some(),
+        }),
+    );
+    println!("   put back: {}", capture::restore_window(&two, before));
+    pause(700);
 }
 
 /// The person uses the pictures: types, opens menus and sheets, minimizes, opens and closes windows.
