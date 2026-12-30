@@ -8,7 +8,7 @@
 use super::super::{
     duplication::Dpi,
     wgc::{Capture, Frame},
-    window::{Over, Part, UNAVAILABLE, frame, over, owned, seen, window_still_exists},
+    window::{Over, Part, UNAVAILABLE, frame, over, owned, seen, visible_part, window_still_exists},
 };
 use super::*;
 use oink_foundation::window_share::WindowInfo;
@@ -377,7 +377,8 @@ impl WindowWorker {
             self.latest = None;
             return Ok(false);
         }
-        let texture = copy(&self.publisher.device, &image, (0, 0), size, self.latest.take())?;
+        let (corner, size) = visible_part(&self.window, size);
+        let texture = copy(&self.publisher.device, &image, corner, size, self.latest.take())?;
         self.newest += 1;
         self.latest = Some(Picture {
             texture,
@@ -570,18 +571,19 @@ mod tests {
     use windows::{
         Graphics::Capture::GraphicsCaptureSession,
         Win32::{
-            Foundation::REGDB_E_CLASSNOTREG,
+            Foundation::{POINT, REGDB_E_CLASSNOTREG},
             Graphics::{
                 Direct3D11::{
                     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
                     D3D11_USAGE_STAGING,
                 },
-                Gdi::{GetDC, GetPixel, ReleaseDC},
+                Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC},
             },
             UI::WindowsAndMessaging::{
-                GetDesktopWindow, GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SW_MINIMIZE, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+                GetDesktopWindow, GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SW_MAXIMIZE, SW_MINIMIZE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync, WINDOW_EX_STYLE,
+                WINDOW_STYLE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+                WS_POPUP,
             },
         },
     };
@@ -709,9 +711,35 @@ mod tests {
         let back = Instant::now();
         test.paint(GREEN);
         receive_until(&mut worker, larger, GREEN).context("back from the taskbar")?;
+        let back = back.elapsed();
+
+        // SAFETY: a request posted to the test's own window.
+        assert!(unsafe { ShowWindowAsync(test.hwnd(), SW_MAXIMIZE) }.as_bool());
+        assert!(wait(50, || frame(test.hwnd()).is_some_and(|now| now.width > larger.width)));
+        let full = window_info(&window).context("the window is gone")?.rect;
+        let grown = Instant::now();
+        test.paint(PURPLE);
+        receive_until(&mut worker, full, PURPLE).context("maximized")?;
+        let grown = grown.elapsed();
+        // Its content begins below the title bar and reaches the other three edges.
+        let mut content = POINT::default();
+        // SAFETY: a read-only query with a local point.
+        assert!(unsafe { ClientToScreen(test.hwnd(), &mut content) }.as_bool());
+        let top = (content.y - full.y as i32) as u32;
+        let picture = worker.latest.clone().context("no picture")?;
+        let (width, height) = even(picture.size);
+        let pixels = pixels(&worker.publisher.device, &picture)?;
+        let content = |x: u32, y: u32| pixels[(y * width + x) as usize] == PURPLE;
+        assert!(content(0, top) && content(width - 1, top) && content(0, height - 1));
+        assert!(!content(0, top - 1), "the content begins above row {top}");
+
+        assert_eq!(normal_frame(test.hwnd()), Some(larger));
+        test.paint(GREEN);
+        receive_until(&mut worker, larger, GREEN).context("no longer maximized")?;
         note(&format!(
-            "RAN: {NAME}: {} ms from the taskbar",
-            back.elapsed().as_millis()
+            "RAN: {NAME}: {} ms from the taskbar, {} ms for all of the monitor",
+            back.as_millis(),
+            grown.as_millis()
         ));
         Ok(())
     }

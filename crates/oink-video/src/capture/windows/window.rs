@@ -187,6 +187,18 @@ fn is_maximized(hwnd: HWND) -> bool {
     unsafe { IsZoomed(hwnd) }.as_bool()
 }
 
+/// The part of a picture of the window alone that shows its visible frame: where that begins, and its
+/// size.
+pub(super) fn visible_part(window: &WindowInfo, picture: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+    let part = || {
+        let hwnd = owned(window)?;
+        let frame = frame(hwnd)?;
+        let corner = placement::frame_in_picture(picture, bounds(hwnd)?, frame, is_maximized(hwnd))?;
+        Some((corner, (frame.width as u32, frame.height as u32)))
+    };
+    part().unwrap_or(((0, 0), picture))
+}
+
 /// The frame a minimized window will have, and whether it will be maximized.
 /// The frame still includes the invisible borders. They cannot be measured
 /// before the window is back.
@@ -447,24 +459,7 @@ pub(super) fn over(window: &WindowInfo) -> Option<(Part, Over<HWND>)> {
     let monitor = Monitor::of(hwnd).filter(|monitor| placement::contains(monitor.bounds, shared))?;
     let in_front = above(hwnd)?.into_iter().filter_map(|front| {
         let frame = seen(front).filter(|frame| placement::touch(*frame, shared))?;
-        let owner = root_owner(front);
-        let kind = match class(front).as_str() {
-            // The desktop comes to the front when a person asks for it, and a
-            // hidden taskbar leaves a strip at the edge of its monitor.
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => return None,
-            // The emoji panel and the lists of some input methods. The system
-            // shows them in a layer that is as large as the monitor.
-            "Windows.UI.Core.CoreWindow" => Kind::Own,
-            _ if owner == hwnd => Kind::Own,
-            _ if switchable(owner).is_some() => Kind::Ordinary,
-            _ if process(front) == window.pid as u32 => Kind::Own,
-            _ => Kind::Foreign,
-        };
-        Some(InFront {
-            window: front,
-            frame,
-            kind,
-        })
+        in_front_of(front, frame, hwnd, window)
     });
     let over = placement::over(shared, in_front);
     let part = Part {
@@ -477,6 +472,29 @@ pub(super) fn over(window: &WindowInfo) -> Option<(Part, Over<HWND>)> {
         size: (shared.width as u32, shared.height as u32),
     };
     Some((part, over))
+}
+
+/// What the window `front` with this `frame` is to the shared one. `None` for what a person does not
+/// see as something in front of it.
+fn in_front_of(front: HWND, frame: WindowRect, shared: HWND, window: &WindowInfo) -> Option<InFront<HWND>> {
+    let owner = root_owner(front);
+    let kind = match class(front).as_str() {
+        // The desktop comes to the front when a person asks for it, and a
+        // hidden taskbar leaves a strip at the edge of its monitor.
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => return None,
+        // The emoji panel and the lists of some input methods. The system
+        // shows them in a layer that is as large as the monitor.
+        "Windows.UI.Core.CoreWindow" => Kind::Own,
+        _ if owner == shared => Kind::Own,
+        _ if switchable(owner).is_some() => Kind::Ordinary,
+        _ if process(front) == window.pid as u32 => Kind::Own,
+        _ => Kind::Foreign,
+    };
+    Some(InFront {
+        window: front,
+        frame,
+        kind,
+    })
 }
 
 /// The windows in front of this one, from front to back. `None` when it has
@@ -561,10 +579,23 @@ pub fn window_at_point(x: f64, y: f64) -> Option<WindowInfo> {
     describe(hwnd, pid, app_name(hwnd, &program))
 }
 
-/// Whether a click at this point goes to `window` or to something that belongs to it, a menu or a
-/// dialog for example.
+/// Whether a click at this point goes to `window` or to what its picture shows over it: a menu, a
+/// dialog or the list of an input method, which another program can have opened.
 pub fn window_takes(window: &WindowInfo, x: f64, y: f64) -> bool {
+    let opened_over = || {
+        let _dpi = Dpi::enter().ok()?;
+        let hwnd = owned(window)?;
+        let point = POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        };
+        // SAFETY: read-only queries. They return null for a window that is gone.
+        let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        let front = in_front_of(hit, seen(hit)?, hwnd, window)?;
+        Some(placement::over(frame(hwnd)?, [front]) == Over::Something)
+    };
     window_at_point(x, y).is_some_and(|found| found.id == window.id && found.pid == window.pid)
+        || opened_over().unwrap_or(false)
 }
 
 /// Bring only the selected window or its open dialog to the front, if needed.
@@ -583,7 +614,12 @@ pub fn ensure_window_focus(window: &WindowInfo, expected: WindowRect) -> bool {
     let in_front = || {
         // SAFETY: a query without arguments.
         let front = unsafe { GetForegroundWindow() };
-        front == hwnd || front == dialog()
+        // A menu can have no owner. It would close if the window came to the front.
+        let menu = || {
+            let found = in_front_of(front, seen(front)?, hwnd, window)?;
+            Some(matches!(found.kind, Kind::Own) && process(front) == window.pid as u32)
+        };
+        front == hwnd || front == dialog() || menu().unwrap_or(false)
     };
     in_place()
         && (in_front() || {
@@ -791,6 +827,9 @@ pub fn resize_window(window: &WindowInfo, width: f64, height: f64) -> bool {
     resized().unwrap_or(false)
 }
 
+/// The frames under maximized windows that stand on another display, for their way home.
+static NORMAL: Mutex<BTreeMap<u32, WindowRect>> = Mutex::new(BTreeMap::new());
+
 /// Moves `window` onto `display` without activating it. Returns the window's
 /// previous frame for [`restore_window`].
 pub fn move_window_to_display(window: &WindowInfo, display: WindowRect) -> Result<WindowRect> {
@@ -803,6 +842,13 @@ pub fn move_window_to_display(window: &WindowInfo, display: WindowRect) -> Resul
     let full = Monitor::of(hwnd).filter(|_| maximized).map(|monitor| monitor.work);
     let now = normal_frame(hwnd).context("window_move_failed: the shared window could not be moved")?;
     let home = full.unwrap_or(now);
+    let mut normal = NORMAL.lock().unwrap_or_else(PoisonError::into_inner);
+    // The system uses the number of a window again.
+    match full {
+        Some(_) => normal.insert(window.id, now),
+        None => normal.remove(&window.id),
+    };
+    drop(normal);
     if !park_on(hwnd, now, &target) {
         restore_window(window, home);
         bail!("window_move_failed: the shared window did not move to the extended display");
@@ -818,11 +864,15 @@ pub fn restore_window(window: &WindowInfo, frame: WindowRect) -> bool {
         let home = Monitor::under(frame)?;
         let dialog = dialog_of(hwnd);
         let now = normal_frame(hwnd)?;
+        let place = |frame| cross(hwnd, frame, &home) && set_frame(hwnd, frame).is_some();
         let restored = if placement::was_maximized(frame, home.work) {
+            let normal = NORMAL.lock().unwrap_or_else(PoisonError::into_inner).remove(&window.id);
+            let normal = normal.filter(|normal| Monitor::under(*normal).is_some_and(|on| on.handle == home.handle));
+            let placed = normal.map_or_else(|| park_on(hwnd, now, &home), place);
             // SAFETY: a request posted to the window's own thread.
-            park_on(hwnd, now, &home) && unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) }.as_bool()
+            placed && unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) }.as_bool()
         } else {
-            cross(hwnd, frame, &home) && set_frame(hwnd, frame).is_some()
+            place(frame)
         };
         // It would stay on the screen that nobody sees.
         if let Some(dialog) = dialog {
@@ -901,8 +951,11 @@ mod tests {
         assert!(wait(MOVE, || window_info(&window).is_some_and(|w| w.rect == screen.work)));
         assert_eq!(move_window_to_display(&window, screen.bounds).unwrap(), screen.work);
         assert!(!is_maximized(test.hwnd()));
+        assert!(resize_window(&window, larger.width, larger.height));
         assert!(restore_window(&window, screen.work));
         assert!(wait(MOVE, || is_maximized(test.hwnd())));
+        // Beneath, it has the place and the size from before it was maximized.
+        assert_eq!(normal_frame(test.hwnd()), Some(home));
         assert!(restore_window(&window, home));
         assert_eq!(window_info(&window).unwrap().rect, home);
 
@@ -958,6 +1011,31 @@ mod tests {
         let me = Some((window, std::process::id()));
         assert_eq!((on_menu, on_dialog), (me, me), "menu {menu:?}, dialog {dialog:?}");
         assert_eq!(listed, None);
+        note(&format!("RAN: {NAME}"));
+    }
+
+    #[test]
+    fn a_click_goes_to_what_is_open_over_the_window_and_not_to_another_window() {
+        const NAME: &str = "a click over a window";
+        if !desktop(NAME) {
+            return;
+        }
+        let _dpi = Dpi::enter().unwrap();
+        let popup = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let test = TestWindow::open_as(WS_EX_TOPMOST, WS_POPUP, (480, 240, 240, 180), None);
+        let window = window_info(&test.info()).expect("a live window");
+        // Without an owner and from a thread of its own, like the list of an input method.
+        let mut list = TestWindow::open_as(popup, WS_POPUP, (520, 280, 80, 40), None);
+        let takes = |x, y| window_takes(&window, x, y);
+        assert!(takes(500., 260.) && takes(560., 300.));
+        list.close();
+        let mut other = TestWindow::open_as(WS_EX_TOPMOST, WS_POPUP, (520, 280, 80, 40), None);
+        assert!(wait(MOVE, || !takes(560., 300.)));
+        assert!(takes(500., 260.));
+        other.close();
+        assert!(wait(MOVE, || takes(560., 300.)));
+        // Outside of it.
+        assert!(!takes(470., 230.));
         note(&format!("RAN: {NAME}"));
     }
 
