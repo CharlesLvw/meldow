@@ -617,7 +617,11 @@ impl Trial {
     }
 
     fn gone(&self, from: Instant, id: &str) -> Option<u64> {
-        wait(6000, || self.view(id).is_none().then(|| since(from, Instant::now())))
+        self.gone_within(from, id, 6000)
+    }
+
+    fn gone_within(&self, from: Instant, id: &str, ms: u64) -> Option<u64> {
+        wait(ms, || self.view(id).is_none().then(|| since(from, Instant::now())))
     }
 
     /// The PC's own mouse at a point of the picture, counted in the window's points.
@@ -1142,9 +1146,9 @@ fn corner(t: &mut Trial) {
         pause(90);
         t.hand.go(
             CGEventType::LeftMouseDragged,
-            Point::new(s.x + s.w - 20., s.y + s.h - 6.),
+            Point::new(s.x + s.w - 60., s.y + s.h - 40.),
         );
-        pause(150);
+        pause(300);
         t.hand.mouse(CGEventType::LeftMouseUp, 0., 0.);
         pause(500);
     }
@@ -1416,7 +1420,9 @@ async fn act(t: &mut Trial, given: &[Given]) {
         );
         t.still_moving(&format!("after the full screen {way}"), given);
     }
-    film(t, given).await;
+    for browser in ["Safari", "Google Chrome"] {
+        film(t, given, browser).await;
+    }
     stranger(t, "a window of another program");
 
     println!("== page");
@@ -1442,20 +1448,64 @@ async fn act(t: &mut Trial, given: &[Given]) {
     t.wish(|wishes| wishes.front = None);
 }
 
+/// The Mac's own hand clicks in the page on the Mac's own screen: what the browser does without us.
+fn film_at_home(t: &mut Trial, w: &WindowInfo) {
+    let _ = capture::activate_window(w);
+    t.hand.home();
+    pause(700);
+    let Some(r) = frame(w) else { return };
+    t.hand.at = Hand::here();
+    t.hand.go(
+        CGEventType::MouseMoved,
+        Point::new(r.x + r.width * 0.5, r.y + r.height * 0.6),
+    );
+    pause(200);
+    t.hand.mouse(CGEventType::LeftMouseDown, 0., 0.);
+    pause(60);
+    t.hand.mouse(CGEventType::LeftMouseUp, 0., 0.);
+    pause(5000);
+    picture("film-at-home");
+    let pid = w.pid.to_string();
+    let during = look(&["title", &pid, "film"]);
+    for pressed in [true, false] {
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+        let event = CGEvent::new_keyboard_event(source.as_deref(), 0x35, pressed).unwrap();
+        CGEvent::set_flags(Some(&event), CGEventFlags(0));
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        pause(60);
+    }
+    pause(4000);
+    found(
+        "a film on the Mac itself, without us",
+        json!({"browser": w.app_name, "page": during, "after_escape": look(&["title", &pid, "film"]), "place": frame(w).map(four)}),
+    );
+}
+
 /// A click in the page of a browser that has been given shows a film in full screen. Safari has a
 /// window of its own for it, which nobody has given.
-async fn film(t: &mut Trial, given: &[Given]) {
-    println!("== a film in full screen");
-    let page = PathBuf::from(std::env::var("TRIAL_HOME").unwrap()).join("documents/film.html");
+async fn film(t: &mut Trial, given: &[Given], browser: &str) {
+    println!("== a film in full screen, {browser}");
+    let home = std::env::var("TRIAL_HOME").unwrap();
+    let page = PathBuf::from(&home).join("documents/film.html");
     std::fs::write(&page, FILM).unwrap();
-    println!("   {}", sh(&format!("open -a Safari '{}'", page.display())));
-    let named = |w: &WindowInfo| w.app_name == "Safari" && w.title.contains("film");
-    let opened = wait(40_000, || {
-        capture::windows().unwrap_or_default().into_iter().find(named)
-    });
-    pause(2500);
+    let opens = if browser == "Safari" {
+        format!("open -a Safari '{}'", page.display())
+    } else {
+        format!(
+            "open -na '{browser}' --args '--user-data-dir={home}/chrome' '--app=file://{}'",
+            page.display()
+        )
+    };
+    let began = Instant::now();
+    println!("   {}", sh(&opens));
+    let named = |w: &WindowInfo| w.app_name == browser && w.title.contains("film");
+    let find = || capture::windows().unwrap_or_default().into_iter().find(|w| named(w));
+    // A program that is shared already sends its new window by itself.
+    let sent = |t: &Trial| viewers(&t.a.node).into_iter().find(|s| named(&s.source_window));
+    let opened = wait(40_000, || (sent(t).is_some() || find().is_some()).then_some(()));
+    pause(4000);
     let unseen = screens().into_iter().find(|(name, _)| name.ends_with("primary false"));
-    let (Some(_), Some((_, unseen))) = (opened, unseen) else {
+    let (Some(()), Some((_, unseen))) = (opened, unseen) else {
         picture("no-film");
         found(
             "a film in full screen",
@@ -1463,10 +1513,27 @@ async fn film(t: &mut Trial, given: &[Given]) {
         );
         return;
     };
-    let w = capture::windows().unwrap_or_default().into_iter().find(named).unwrap();
-    let Some(film) = t.give(&w) else {
-        return;
+    let film = if let Some(s) = sent(t) {
+        println!("   it went over by itself, {:?}", s.geometry.rect);
+        Given {
+            window: s.source_window.clone(),
+            id: s.id.clone(),
+            before: s.geometry.rect,
+        }
+    } else {
+        let Some(w) = find() else { return };
+        film_at_home(t, &w);
+        let Some(w) = find() else {
+            println!("   it is no longer offered: {}", look(&["windows", &w.pid.to_string()]));
+            return;
+        };
+        let Some(film) = t.give(&w) else { return };
+        film
     };
+    println!(
+        "   the page is there {} ms after its program was asked",
+        since(began, Instant::now())
+    );
     for round in 1..=2 {
         t.front(&film.id);
         let size = t.size(&film.id);
@@ -1477,17 +1544,18 @@ async fn film(t: &mut Trial, given: &[Given]) {
         t.click(&film.id, size.width * 0.5, size.height * 0.6);
         pause(9000);
         let alive = t.view(&film.id).is_some();
-        t.show(&format!("film-{round}"), &film.id);
+        t.show(&format!("film-{}-{round}", &browser[..6]), &film.id);
         // The page counts the clicks and says when it was in full screen and when no longer.
-        let says = now(&film.window).map(|w| w.title).unwrap_or_default();
+        let says = look(&["title", &film.window.pid.to_string(), "film"]);
+        let says = says.as_str().unwrap_or_default();
         let (watched, entered, left) = watched(observer, unseen);
         let after = frame(&film.window);
         found(
             "a film in full screen",
             json!({
-                "right": says.contains(" full ") && says.contains(" back ") && alive && after == before, "round": round, "page": says,
-                "entered": entered, "left": left, "alive": alive, "watched": watched, "before": before.map(four),
-                "after": after.map(four), "end": t.seen.end(&film.id), "seen": t.seen.steps(began),
+                "right": says.contains(" full ") && says.contains(" back ") && alive && after == before, "browser": browser,
+                "round": round, "page": says, "entered": entered, "left": left, "alive": alive, "watched": watched,
+                "before": before.map(four), "after": after.map(four), "end": t.seen.end(&film.id), "seen": t.seen.steps(began),
             }),
         );
         t.still_moving("after the film", given);
@@ -1495,7 +1563,13 @@ async fn film(t: &mut Trial, given: &[Given]) {
     if t.view(&film.id).is_some() {
         t.close("the page with the film goes home", &film).await;
     }
-    sh("killall Safari");
+    if browser == "Safari" {
+        sh("killall Safari");
+    } else {
+        // The other page of this program stays.
+        let pressed = look(&["press", &film.window.pid.to_string(), "film", "AXCloseButton"]);
+        println!("   closed: {pressed}");
+    }
     pause(800);
 }
 
@@ -1668,12 +1742,26 @@ fn sheet(t: &Trial, new: &Given, command: KeyCode) {
     if let Some(button) = button {
         t.click_on(&asks, button);
     }
-    let gone = t.gone(began, &s.id);
+    let (mut gone, mut said) = (None, Vec::new());
+    while gone.is_none() && began.elapsed() < Duration::from_secs(25) {
+        gone = t.gone_within(began, &s.id, 700);
+        let asked = Instant::now();
+        let absence = capture::absence(&s.source_window);
+        said.push(format!(
+            "{} ms: {absence:?}, answered in {} ms, in a list {}",
+            since(began, asked),
+            since(asked, Instant::now()),
+            now(&s.source_window).is_some()
+        ));
+    }
+    if gone.is_none() {
+        picture("question-stays");
+    }
     found(
         "a window that asks before it goes",
         json!({
             "right": gone.is_some() && t.seen.quietly(&s.id), "gone_ms": gone, "sheet": sheet.map(four),
-            "button": button.map(four), "end": t.seen.end(&s.id),
+            "button": button.map(four), "end": t.seen.end(&s.id), "said": said,
         }),
     );
 }
@@ -1791,10 +1879,59 @@ async fn drags(t: &mut Trial) {
     if let Some(given) = &afar {
         t.close("afar goes home", given).await;
     }
+    tiled(t, &one, &two).await;
     found(
         "what the Mac still gives",
         call("window_share_sessions", Value::Null).unwrap_or_else(Value::String),
     );
+}
+
+/// A window that the hand has let the system tile goes over and home. It stays at home when the next one goes.
+async fn tiled(t: &mut Trial, one: &WindowInfo, two: &WindowInfo) {
+    println!("== a window that the system has tiled");
+    t.whole_screen();
+    t.spread();
+    let _ = capture::activate_window(two);
+    pause(900);
+    let Some(before) = frame(two) else { return };
+    let s = t.hand.screen;
+    t.hand.at = Hand::here();
+    t.hand
+        .go(CGEventType::MouseMoved, Point::new(before.x + 90., before.y + 14.));
+    pause(150);
+    t.hand.mouse(CGEventType::LeftMouseDown, 0., 0.);
+    pause(90);
+    t.hand.go(
+        CGEventType::LeftMouseDragged,
+        Point::new(s.x + s.w - 1., s.y + s.h - 1.),
+    );
+    pause(900);
+    t.hand.mouse(CGEventType::LeftMouseUp, 0., 0.);
+    pause(1500);
+    println!("   by the hand from {before:?} to {:?}", frame(two));
+    let there = t.drag("tiled", two, Grip::Title(0.3), Gesture::KeyHeld, 800);
+    t.hand.home();
+    if let Some(given) = &there {
+        t.close("the tiled one goes home", given).await;
+    }
+    for round in 1..=3 {
+        pause(if round == 1 { 1500 } else { 300 });
+        let next = t.drag("after-tiled", one, Grip::Title(0.5), Gesture::KeyAtEdge, 0);
+        t.hand.home();
+        let over: Vec<_> = viewers(&t.a.node).into_iter().map(|s| s.source_window.title).collect();
+        found(
+            "no other window goes over with it",
+            json!({"right": next.is_some() && over.len() == 1, "round": round, "over": over, "the_other_one": frame(two).map(four)}),
+        );
+        for s in viewers(&t.a.node) {
+            let given = Given {
+                window: s.source_window.clone(),
+                id: s.id.clone(),
+                before: next.as_ref().map_or(before, |next| next.before),
+            };
+            t.close("it goes home", &given).await;
+        }
+    }
 }
 
 async fn stand_in(name: &str) -> Dev {

@@ -78,5 +78,8 @@ console.log(`=== backend output\n${readFileSync(written, 'utf8').slice(-6000)}`)
 for (const file of logs(home)) {
   const lines = readFileSync(file, 'utf8').split('\n').filter(line => !line.includes('window video'));
   console.log(`=== log ${file.split('/').pop()}\n${lines.join('\n').slice(-90_000)}`);
+  // The sharing alone, from the very beginning.
+  const shared = lines.filter(line => line.includes('window_share'));
+  if (shared.length) console.log(`=== sharing in ${file.split('/').pop()}\n${shared.join('\n').slice(-600_000)}`);
 }
 process.exit(1);

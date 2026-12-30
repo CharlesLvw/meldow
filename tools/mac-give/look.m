@@ -123,6 +123,9 @@ int main(int argc, const char **argv) {
             value = all;
         }
         if ([what isEqual:@"light"]) value = told(ax(window, word(4)));
+        if ([what isEqual:@"title"] && window) value = words(window, NSAccessibilityTitleAttribute);
+        if ([what isEqual:@"press"] && window)
+            value = @(AXUIElementPerformAction((__bridge AXUIElementRef)ax(window, word(4)), kAXPressAction));
         if ([what isEqual:@"windows"]) value = windows(pid);
         if ([what isEqual:@"state"] && window) {
             NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;

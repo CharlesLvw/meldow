@@ -1152,9 +1152,10 @@ async fn across(pc: &Arc<Pc>, a: &Dev, own: &str) {
             id: id.clone(),
             reason: None,
         });
+        // It returns up to one step of the hand beside its place.
         let home = wait(6000, || {
             let now = letter()?.rect;
-            ((now.x - before.x).abs() < 2. && (now.y - before.y).abs() < 2.).then(|| since(from, Instant::now()))
+            ((now.x - before.x).abs() < 22. && (now.y - before.y).abs() < 22.).then(|| since(from, Instant::now()))
         });
         pause(1500);
         let survives = closed(from, SECOND).is_none() && covers(from, false).is_none();
