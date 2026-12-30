@@ -1,7 +1,7 @@
 //! A window leaves this computer with the drag that moves it. The viewer shows it under the pointer
 //! at once. Meanwhile the unseen screen opens here, takes the window and starts its picture.
 use super::*;
-use oink_foundation::Point;
+use oink_foundation::{Point, Rect};
 use oink_routing::ScreenPos;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -71,12 +71,16 @@ impl Grab {
     }
 
     /// Blocking: the window as it hangs on the pointer now, if it does.
-    fn hanging(self) -> Option<Hanging> {
+    fn hanging(self, screens: &[Rect]) -> Option<Hanging> {
         let to = capture::left_drag_point()?;
-        let window = capture::shown_window(&self.window).filter(|w| hangs(self.window.rect, w.rect, self.at, to))?;
-        let r = window.rect;
+        let window = capture::shown_window(&self.window)?;
+        let (before, r) = (self.window.rect, window.rect);
+        let Some(hand) = hand(before, r, self.at, to, screens) else {
+            tracing::info!(?before, now = ?r, from = ?self.at, ?to, "no window hangs on the pointer");
+            return None;
+        };
         Some(Hanging {
-            held: ((to.0 - r.x) / r.width).clamp(0., 1.),
+            held: ((hand.0 - r.x) / r.width).clamp(0., 1.),
             home: self.home(r),
             standing: Standing::look(window, 1)?,
         })
@@ -94,6 +98,19 @@ fn hangs(before: WindowRect, now: WindowRect, from: (f64, f64), to: (f64, f64)) 
     !(across && down)
         && (now.x - SLACK..=now.x + now.width + SLACK).contains(&to.0)
         && (depth(now, to) - depth(before, from)).abs() <= SLACK
+}
+
+/// Where the hand holds a window that is dragged from `from` to `to`, if it is. A Mac takes none to
+/// a screen in full screen, which can show the picture of another computer: there the pointer goes
+/// on alone, and the window stands where the hand has left its own screen.
+fn hand(before: WindowRect, now: WindowRect, from: (f64, f64), to: (f64, f64), screens: &[Rect]) -> Option<(f64, f64)> {
+    if hangs(before, now, from, to) {
+        return Some(to);
+    }
+    let along = (from.0 - before.x) / before.width;
+    let left = (now.x + along * now.width, now.y + from.1 - before.y);
+    let screen = |at: (f64, f64)| screens.iter().position(|s| s.contains(Point::new(at.0, at.1)));
+    (hangs(before, now, from, left) && screen(left) != screen(to)).then_some(left)
 }
 
 /// Blocking: puts a dragged window back to where the drag began.
@@ -149,7 +166,10 @@ impl Owner {
     async fn window_asked(&mut self, to: ScreenPos) {
         let peer = to.screen.device;
         let (node, grab) = (self.node.clone(), self.apps.grab.clone());
-        let found = tokio::task::spawn_blocking(move || Some((grab?.hanging()?, permitted(&node)))).await;
+        let screens = node.link_config().map(|group| group.local_displays());
+        let screens = screens.iter().flat_map(|own| &own.displays).map(|d| d.bounds);
+        let screens: Vec<_> = screens.collect();
+        let found = tokio::task::spawn_blocking(move || Some((grab?.hanging(&screens)?, permitted(&node)))).await;
         let Some((hanging, permitted)) = found.ok().flatten() else {
             self.input(InputCommand::KeepWindow);
             return;
@@ -420,6 +440,30 @@ mod tests {
         // Something else has moved it.
         assert!(!hangs(before, rect(20., 40., 800., 600.), from, to));
         assert!(!hangs(before, rect(1369., 40., 800., 600.), from, to));
+    }
+
+    #[test]
+    fn a_window_that_stays_behind_at_a_full_screen_still_goes_along() {
+        let before = rect(400., 200., 800., 600.);
+        let screens = [Rect::new(0., 0., 1470., 956.), Rect::new(1470., -484., 2560., 1440.)];
+        // The next screen shows the picture of the other computer, whose own one is behind that.
+        let (from, to) = ((500., 214.), (4029., 330.));
+        let left = rect(1368., 260., 800., 600.);
+        assert_eq!(hand(before, left, from, to, &screens), Some((1468., 274.)));
+        // A tiled one has its former size by then.
+        let tiled = rect(0., 25., 735., 931.);
+        let now = rect(1100., 316., 640., 480.);
+        assert_eq!(hand(tiled, now, (367.5, 39.), to, &screens), Some((1420., 330.)));
+        // One that comes along is held where the pointer is.
+        let there = rect(3929., 316., 800., 600.);
+        assert_eq!(hand(before, there, from, to, &screens), Some(to));
+        // It has not moved, has only become larger, or something else has moved it.
+        assert_eq!(hand(before, before, from, to, &screens), None);
+        assert_eq!(hand(before, rect(400., 200., 1069., 600.), from, to, &screens), None);
+        assert_eq!(
+            hand(before, rect(20., 40., 800., 600.), from, (1400., 330.), &screens),
+            None
+        );
     }
 
     #[test]
