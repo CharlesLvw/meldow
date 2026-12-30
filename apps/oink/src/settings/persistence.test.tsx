@@ -82,6 +82,13 @@ it('defaults external input forwarding off and persists only its local input pat
   expect(mocks.input).toHaveBeenCalledExactlyOnceWith({forward_injected_input:true});
   expect(localStorage.getItem('meldow:prefs')).toBeNull();
 });
+it('shows whether AI programs may operate this computer and sends only that change', async()=>{
+  mocks.state.input={...(mocks.state.input as object),computer_use:true};
+  const {result}=renderHook(usePreferences);
+  expect(result.current.prefs.computerUse).toBe(true);
+  await act(async()=>result.current.set('computerUse',false));
+  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({computer_use:false});
+});
 it.each([false,true])('Settings reflects the onboarding-confirmed login=%s and can edit it afterwards',async enabled=>{
   mocks.state.launch={state:'disabled',problem:null,configured:false};
   mocks.login.mockImplementation(async on=>({state:on?'enabled':'disabled',problem:null,configured:true}));
@@ -290,6 +297,18 @@ it.each(['macos','windows'])('defaults source wheel lines on and persists only i
   mocks.state={...mocks.state,input:{...(mocks.state.input as object),forward_wheel_by_lines:false}};
   const reloaded=renderHook(usePreferences);
   expect(reloaded.result.current.prefs.forwardWheelByLines).toBe(false);
+});
+
+it('asks for a key at the edge by default and saves another way to drag a window by itself', async()=>{
+  const {result,unmount}=renderHook(usePreferences);
+  expect(result.current.prefs.windowDrag).toBe('key_at_edge');
+  expect(result.current.canEdit('windowDrag')).toBe(true);
+  await act(async()=>result.current.set('windowDrag','push'));
+  expect(mocks.input).toHaveBeenCalledExactlyOnceWith({window_drag:'push'});
+  unmount();
+  mocks.state={...mocks.state,input:{...(mocks.state.input as object),window_drag:'key_held'}};
+  const reloaded=renderHook(usePreferences);
+  expect(reloaded.result.current.prefs.windowDrag).toBe('key_held');
 });
 
 it('persists source encoding quality independently from the diagnostic chart', async()=>{

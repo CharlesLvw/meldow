@@ -9,10 +9,11 @@
 //! - 注入：见 [`inject`]。键码：HID ↔ Set 1 扫描码，见 [`keymap`]。
 //! - 手感设置：见 [`settings`]。
 //! - 坐标：物理像素（进程 PMv2；做不到时在本模块的线程与调用里临时切换线程 DPI 上下文）。
-//! - 权限：产品后台由 MeldowInput 复制交互用户 token 并设置 UIAccess；无需签名。
+//! - 权限：产品后台由 MeldowTestInput 复制交互用户 token 并设置 UIAccess；无需签名。
 //!   普通 token 的低级 hook 无法稳定采集高完整性窗口。UIAccess 后台只在 Default 采集，
 //!   安全桌面立即收回本机来源并释放已转发按压；现有 SYSTEM helper 的注入职责不变。
 
+pub mod computer_use;
 mod credential_focus;
 mod cursor;
 mod dpi;
@@ -244,7 +245,7 @@ impl InputBackend for WinInput {
     fn reset_user_idle(&self) -> Result<bool, InputError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE;
         self.declare_user_activity()?;
-        // Use the same protected-install MeldowInput service path as routed input.
+        // Use the same protected-install MeldowTestInput service path as routed input.
         // Tagged zero displacement; idle/lock behavior awaits Windows hardware verification.
         send(&[inject::mouse(0, 0, 0, MOUSEEVENTF_MOVE)]).map(|()| true)
     }
@@ -518,6 +519,13 @@ impl InputBackend for WinInput {
             InjectEvent::ReturnedPress { button } => {
                 send(&[inject::button(*button, true).ok_or(InputError::Unsupported)?])
             }
+            InjectEvent::EarlyRelease { at } => {
+                self.inject(&InjectEvent::MoveTo { pos: *at })?;
+                self.inject(&InjectEvent::Button {
+                    button: crate::MouseButton::Left,
+                    pressed: false,
+                })
+            }
             InjectEvent::TouchpadContacts(frame) => {
                 if hook::on_hook_thread() {
                     return if hook::contacts_here(frame) {
@@ -710,6 +718,19 @@ impl InputBackend for WinInput {
 
     fn system_cursor_clip(&self) -> Result<Option<oink_foundation::Rect>, InputError> {
         cursor_clip::application().map_err(|e| InputError::Platform(e.to_string()))
+    }
+    /// A button that is down on this desktop, by a hand here or for someone at another computer.
+    fn system_button_state(&self, button: oink_foundation::input::MouseButton) -> Option<bool> {
+        use oink_foundation::input::MouseButton;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+        let key = match button {
+            MouseButton::Left => VK_LBUTTON,
+            MouseButton::Right => VK_RBUTTON,
+            MouseButton::Middle => VK_MBUTTON,
+            _ => return None,
+        };
+        // SAFETY: only reads the state of a button.
+        Some(unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
     }
     fn pointer_capture_sample(&self) -> Option<crate::pointer_capture::CaptureSample> {
         pointer_capture::sample()

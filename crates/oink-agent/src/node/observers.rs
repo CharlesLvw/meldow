@@ -17,7 +17,7 @@ impl Node {
         self.inner.file_provider_wake.notify_one();
     }
 
-    pub(super) fn current_displays(&self) -> anyhow::Result<Vec<DisplayInfo>> {
+    pub(crate) fn current_displays(&self) -> anyhow::Result<Vec<DisplayInfo>> {
         match &self.inner.display_backend {
             Some(backend) => Ok(backend.displays()?),
             None => Ok(self.inner.initial_displays.clone()),
@@ -122,6 +122,11 @@ impl Node {
                     if last_session != Some(session) {
                         input.send(InputCommand::SessionLocked(session));
                         last_session = Some(session);
+                    }
+                    // As long as the screen is locked, not only when it becomes so: the switch
+                    // may have been turned on a moment after.
+                    if session == Some(true) {
+                        node.forbid_computer_use();
                     }
                     let now = Instant::now();
                     let refresh_displays = dirty.swap(false, Ordering::AcqRel)

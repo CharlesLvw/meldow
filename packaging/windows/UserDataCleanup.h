@@ -27,6 +27,49 @@ inline bool profile(const std::wstring& home, const wchar_t* directory,
         ok = tree(path, report) && ok;
     return ok;
 }
+#ifdef HAS_DISPLAY_DRIVER
+// If Windows could not remove a driver, keep only its protected ownership
+// receipt for a later repair. Never carry login consent into a new install.
+inline LSTATUS clear_except_display_receipt(HKEY product) {
+    std::vector<wchar_t> buffer(16384);
+    for (const bool subkeys : {true, false}) {
+        std::vector<std::wstring> names;
+        for (DWORD index = 0;; ++index) {
+            DWORD length = static_cast<DWORD>(buffer.size());
+            auto status = subkeys
+                ? RegEnumKeyExW(product, index, buffer.data(), &length, nullptr, nullptr, nullptr, nullptr)
+                : RegEnumValueW(product, index, buffer.data(), &length, nullptr, nullptr, nullptr, nullptr);
+            if (status == ERROR_NO_MORE_ITEMS) break;
+            if (status != ERROR_SUCCESS) return status;
+            if (!subkeys || _wcsicmp(buffer.data(), L"DisplayDriver")) names.emplace_back(buffer.data(), length);
+        }
+        for (const auto& name : names) {
+            const auto status = subkeys ? RegDeleteTreeW(product, name.c_str()) : RegDeleteValueW(product, name.c_str());
+            if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) return status;
+        }
+    }
+    return ERROR_SUCCESS;
+}
+#endif
+inline LSTATUS machine_state(HKEY software, const wchar_t* registry_leaf) {
+#ifdef HAS_DISPLAY_DRIVER
+    HKEY marker = nullptr;
+    const auto path = std::wstring(registry_leaf) + L"\\DisplayDriver";
+    const auto receipt = RegOpenKeyExW(software, path.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &marker);
+    if (receipt == ERROR_SUCCESS) {
+        RegCloseKey(marker);
+        HKEY product = nullptr;
+        const auto opened = RegOpenKeyExW(software, registry_leaf, 0, DELETE | KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &product);
+        if (opened != ERROR_SUCCESS) return opened;
+        const auto result = clear_except_display_receipt(product);
+        RegCloseKey(product);
+        // Let the MSI log distinguish an incomplete driver removal.
+        return result == ERROR_SUCCESS ? ERROR_BUSY : result;
+    }
+    if (receipt != ERROR_FILE_NOT_FOUND && receipt != ERROR_PATH_NOT_FOUND) return receipt;
+#endif
+    return RegDeleteTreeW(software, registry_leaf);
+}
 inline bool profiles(const wchar_t* directory, const wchar_t* registry_leaf, const cloud_cleanup::Report& report = {}) {
     // This is a per-machine uninstall: clean fixed default stores for local,
     // domain and cloud user profiles, including signed-out users. Do not load
@@ -39,7 +82,7 @@ inline bool profiles(const wchar_t* directory, const wchar_t* registry_leaf, con
     if (FAILED(folder)) return cloud_cleanup::failed(report, directory, L"ProgramData HRESULT", static_cast<DWORD>(folder));
     ok = tree(std::wstring(common) + L"\\" + directory, report) && ok;
     CoTaskMemFree(common);
-    // MeldowInput normally stores machine state only under its protected install
+    // MeldowTestInput normally stores machine state only under its protected install
     // maintenance directory (cleaned separately). Remove its default SYSTEM
     // user store too if present; no Windows/service root itself is removed.
     wchar_t windows[32768];
@@ -49,7 +92,7 @@ inline bool profiles(const wchar_t* directory, const wchar_t* registry_leaf, con
     HKEY software = nullptr;
     const auto opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, DELETE | KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &software);
     if (opened != ERROR_SUCCESS) return cloud_cleanup::failed(report, L"HKLM/Software", L"RegOpenKeyEx", opened);
-    const auto result = RegDeleteTreeW(software, registry_leaf);
+    const auto result = machine_state(software, registry_leaf);
     RegCloseKey(software);
     if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND) ok = cloud_cleanup::failed(report, registry_leaf, L"RegDeleteTree", result);
     return ok;

@@ -108,8 +108,8 @@ def verify_policy():
     mac = policy['mac']
     if (I['name'], I['bundle_id'], I['macos']['ui_id'], I['macos']['agent_id'],
             I['macos']['app'], I['metadata_file']) != (
-            'Meldow', 'app.meldow.workspace', 'app.meldow.workspace.ui', 'app.meldow.workspace.agent',
-            'Meldow.app', 'meldow-build.json'):
+            'Meldow Test', 'app.meldow.test', 'app.meldow.test.ui', 'app.meldow.test.agent',
+            'Meldow Test.app', 'meldow-build.json'):
         raise ValueError('Unexpected Meldow product identity')
     if tuple(I['binaries'][role] for role in ROLES) != (
             'meldow-backend', 'meldow', 'meldow-agent', 'meldow-crash-collector'):
@@ -271,7 +271,7 @@ def verify_local(app, fingerprint=None, channel=None, public=False):
     for bundle in [app, app / 'Contents/Helpers' / mac['app']]:
         info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
         verify_product_name(bundle, info, I['name'])
-        verify_localizations(bundle, info, permissions=bundle == app)
+        verify_localizations(bundle, info, 'host' if bundle == app else 'helper')
         settings = update_settings(channel if bundle == app else None)
         verify_update_transport(info, settings.get('SUFeedURL'))
         if (any(info.get(key) != value for key, value in settings.items())

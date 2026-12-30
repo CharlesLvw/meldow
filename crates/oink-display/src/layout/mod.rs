@@ -366,6 +366,8 @@ pub struct EffectiveLayout {
     pub(crate) settings: EffectiveSettings,
     source_origins: std::collections::HashMap<DeviceId, Point>,
     source_scales: std::collections::HashMap<ScreenId, f64>,
+    /// This computer's own virtual displays and the monitor that shows each of them.
+    virtual_displays: std::collections::HashMap<ScreenId, Option<ScreenId>>,
 }
 impl EffectiveLayout {
     pub fn screens(&self) -> &[EffectiveScreen] {
@@ -383,6 +385,33 @@ impl EffectiveLayout {
     }
     pub fn topology(&self) -> Topology {
         Topology::from_effective(self, |_| true)
+    }
+    /// Runtime only: a virtual display that this program made here stands where `monitor`
+    /// shows its picture, so the pointer can leave it from there. Nothing ever leads onto
+    /// it. While no monitor shows it, it has no place at all.
+    pub fn place_virtual_display(
+        &mut self,
+        device: DeviceId,
+        info: &DisplayInfo,
+        monitor: Option<&ScreenId>,
+        owners: &BTreeMap<DeviceId, OwnerLayoutPreferences>,
+    ) {
+        let mut placement = ScreenPlacement::from_display(device, info, Point::default());
+        self.screens.retain(|s| s.id != placement.id);
+        let shown = monitor
+            .and_then(|monitor| self.screens.iter().find(|s| s.id == *monitor))
+            .map(|s| (s.id.clone(), s.rect));
+        if let Some((_, rect)) = shown {
+            placement.rect = rect;
+            let mut screen = owners.get(&device).cloned().unwrap_or_default().screen(&placement);
+            // The canvas has no box that could show it again.
+            screen.enabled = true;
+            let (sx, sy) = screen.physical_scale();
+            self.source_scales
+                .insert(screen.id.clone(), (sx * sy).sqrt() / plane_gain(&screen));
+            self.screens.push(screen);
+        }
+        self.virtual_displays.insert(placement.id, shown.map(|(id, _)| id));
     }
 }
 
@@ -431,6 +460,7 @@ impl Layout {
             settings: self.settings.clone(),
             source_origins,
             source_scales,
+            virtual_displays: Default::default(),
         }
     }
 

@@ -43,11 +43,12 @@ class ForkRelease(unittest.TestCase):
         mac.mkdir(parents=True)
         win.mkdir(parents=True)
         proof = dict(configured=configured, report_sent=False, version='0.1.0', build=28)
-        mac_zip = mac / 'Meldow-0.1.0-macos-arm64.zip'
+        name = F.IDENTITY['name']
+        mac_zip = mac / f'{name}-0.1.0-macos-arm64.zip'
         mac_zip.write_bytes(b'fixture mac zip')
         mac_archive = dict(name=mac_zip.name, size=mac_zip.stat().st_size, sha256=digest(mac_zip))
         mac_record = dict(
-            product='Meldow',
+            product=name,
             version='0.1.0',
             build=28,
             source_tree_sha256=TREE,
@@ -60,11 +61,11 @@ class ForkRelease(unittest.TestCase):
         )
         (mac / 'local-build.json').write_text(json.dumps(mac_record))
         (mac / 'report-configuration-check.json').write_text(json.dumps(proof))
-        msi = win / 'Meldow-0.1.0-windows-x64.msi'
+        msi = win / f'{name}-0.1.0-windows-x64.msi'
         msi.write_bytes(b'fixture msi')
         artifact = dict(name=msi.name, size=msi.stat().st_size, sha256=digest(msi))
         win_record = dict(
-            product='Meldow',
+            product=name,
             version='0.1.0',
             build=28,
             source_tree_sha256=TREE,
@@ -89,7 +90,7 @@ class ForkRelease(unittest.TestCase):
             root = Path(tmp)
             downloads, mac_archive, win_artifact = self.staged(root)
             files = self.assemble(downloads, root / 'final')
-            archive_name = 'Meldow-0.1.0-source-' + COMMIT[:12] + '.tar.gz'
+            archive_name = F.source_archive.stem('0.1.0', COMMIT) + '.tar.gz'
             self.assertEqual(
                 [path.name for path in files],
                 [mac_archive['name'], win_artifact['name'], archive_name, 'release.json', 'SHA256SUMS'],

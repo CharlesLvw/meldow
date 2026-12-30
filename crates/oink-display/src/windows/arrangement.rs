@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use windows::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
-    Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
 };
 
 struct Snapshot {
@@ -18,15 +17,11 @@ struct Snapshot {
     sources: BTreeMap<String, usize>,
 }
 
+/// The query is aware of virtual modes. The high 16 bits are then sourceModeInfoIdx for every
+/// path, also for one that does not support such a mode itself.
 fn source_index(path: &DISPLAYCONFIG_PATH_INFO) -> u32 {
-    // SAFETY: both union representations contain the same initialized u32. With
-    // virtual awareness the high 16 bits are sourceModeInfoIdx, not the full word.
-    let value = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
-    if path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
-        value >> 16
-    } else {
-        value
-    }
+    // SAFETY: both union representations contain the same initialized u32.
+    unsafe { path.sourceInfo.Anonymous.modeInfoIdx >> 16 }
 }
 
 fn query() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), DisplayError> {
@@ -289,7 +284,7 @@ pub(super) fn apply(
 mod tests {
     use super::*;
     use oink_foundation::{Point, display::DisplayInfo};
-    use windows::Win32::Foundation::LUID;
+    use windows::Win32::{Foundation::LUID, Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE};
 
     fn source_mode(id: u32, x: i32, y: i32) -> DISPLAYCONFIG_MODE_INFO {
         DISPLAYCONFIG_MODE_INFO {
@@ -376,6 +371,49 @@ mod tests {
         modes[1] = source_mode(0, 0, 0);
         modes[4] = source_mode(1, 0, 0);
         (paths, modes)
+    }
+
+    /// Reported upstream for Windows 11 26300. Windows Server 2022 does the same for a monitor
+    /// of Hyper-V, also beside a virtual display that supports virtual modes.
+    #[test]
+    fn a_path_without_virtual_mode_support_has_a_packed_index_too() {
+        let (mut paths, mut modes) = virtual_clone_fixture();
+        paths[0].flags = 1;
+        paths[1].sourceInfo.Anonymous.modeInfoIdx = 0x0003_ffff;
+        // The first path has no desktop image.
+        modes.remove(2);
+        modes[3] = source_mode(1, 3840, 209);
+        let mut side = visible("side", 3840.0, false);
+        side.bounds.y = 209.0;
+        let displays = [visible("main", 0.0, true), side];
+        for flags in [9, 1] {
+            paths[1].flags = flags;
+            for count in [1, 2] {
+                let mut snapshot = from_parts(
+                    paths[..count].to_vec(),
+                    modes[..count * 2].to_vec(),
+                    displays[..count].to_vec(),
+                    displays[..count].iter().map(|d| d.key.clone()).collect(),
+                )
+                .unwrap();
+                assert_eq!(snapshot.sources["main"], 1);
+                if count == 1 {
+                    continue;
+                }
+                assert_eq!(snapshot.sources["side"], 3);
+                let origin = |key: &str, x| NativeOrigin {
+                    key: key.into(),
+                    origin: Point::new(x, 0.0),
+                };
+                let target = snapshot
+                    .configuration
+                    .with_origins(&[origin("main", 0.0), origin("side", 3840.0)])
+                    .unwrap();
+                patch_sources(&mut snapshot.modes, &snapshot.sources, &target).unwrap();
+                // SAFETY: the fixture initializes a source mode at this index.
+                assert_eq!(unsafe { snapshot.modes[3].Anonymous.sourceMode.position.y }, 0);
+            }
+        }
     }
 
     #[test]

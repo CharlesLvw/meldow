@@ -16,7 +16,7 @@ beforeAll(() => {
   HTMLElement.prototype.scrollTo = () => {};
   vi.spyOn(backend, 'cacheUsage').mockResolvedValue([]);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); agent.adopt('fileProvider', null); });
 it.each(['en','zh-Hans'])('shows default-off external forwarding only on Windows and searches it in %s', language => {
   setLanguage(language);
   const set=vi.fn();
@@ -42,6 +42,14 @@ it.each(['en','zh-Hans'])('shows default-off external forwarding only on Windows
   const mac=render(view());
   expect(mac.container.querySelector('[data-item="forwardInjectedInput"]')).toBeNull();
   expect(sectionsFor('mac').flatMap(section=>section.items).some(item=>item.id==='forwardInjectedInput')).toBe(false);
+});
+it.each(['win','mac'] as const)('shows the default-off switch for AI programs on %s', platform => {
+  const set=vi.fn();
+  const {container}=render(view(initial,'',vi.fn(),undefined,platform,{...prefs,set}));
+  const control=within(container.querySelector<HTMLElement>('[data-item="computerUse"]')!).getByRole('switch') as HTMLInputElement;
+  expect(control.checked).toBe(false);
+  fireEvent.click(control);
+  expect(set).toHaveBeenCalledExactlyOnceWith('computerUse',true);
 });
 it.each(['en','zh-Hans'])('shows default-off foreground capture only on Windows in %s', language => {
   setLanguage(language);
@@ -190,6 +198,7 @@ describe('applicable independent permission rows', () => {
   });
   it.each(['en', 'zh-Hans'] as const)('shows the file recovery fault with a restart instruction in %s', language => {
     setLanguage(language);
+    agent.adopt('fileProvider', { state: 'error', needed: false, opening: false, detail: null });
     const { container } = render(view({ ...initial, files: 'restart_required' }));
     const row = container.querySelector('[data-item="perm-files"]')!;
     expect(row.textContent).toContain(language === 'en' ? 'File service is unavailable. Reopen Meldow.' : '文件服务不可用，请重新打开 Meldow');
@@ -301,6 +310,7 @@ describe('applicable independent permission rows', () => {
   });
   it.each(['en', 'zh-Hans'] as const)('shares onboarding row and button layout in %s', language => {
     setLanguage(language);
+    agent.adopt('fileProvider', { state: 'not_enabled', needed: true, opening: false, detail: null });
     const { container } = render(view({ ...initial, network: 'not_determined', files: 'not_granted' }));
     const rows = container.querySelectorAll('[data-item^="perm-"]');
     expect(rows.length).toBe(5);
@@ -476,7 +486,7 @@ it('lists Screen Recording for the extended display on the Mac only', async () =
   const row = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-item="perm-screen"]');
   const { container } = render(view(initial, '', onGrant, vi.fn()));
   expect(row(container)!.querySelector('.ok-row__label')?.textContent).toBe('Screen Recording');
-  expect(row(container)!.querySelector('.ok-row__desc')?.textContent).toBe('Extend this Mac’s desktop to a Windows PC');
+  expect(row(container)!.querySelector('.ok-row__desc')?.textContent).toBe('Extend this Mac’s desktop to another computer');
   fireEvent.click(within(row(container)!).getByRole('button', { name: 'Grant permission' }));
   await waitFor(() => expect(onGrant).toHaveBeenCalledExactlyOnceWith('screen'));
   // The permission section, and this row with it, belongs to the Mac.

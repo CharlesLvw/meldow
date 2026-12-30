@@ -22,6 +22,9 @@ export interface Screen extends Rect {
     virtual?: boolean;
     /** Live presentation only, never persisted as part of an arrangement. */
     extension?: DisplayExtension;
+    /** The extended display that this monitor shows. A label only: unlike
+     * `extension` it never lets the tile move on its own. */
+    shows?: DisplayExtension;
     groupSize?: number;
 }
 export type Corner = 'nw' | 'ne' | 'sw' | 'se';

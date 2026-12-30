@@ -1,6 +1,6 @@
 //! The real sender to the native receiver over loopback ICE, DTLS and SRTP,
 //! fed with frames the Mac's hardware encoder produced for a moving picture.
-#![cfg(all(target_os = "macos", feature = "test-support"))]
+#![cfg(all(any(target_os = "macos", windows), feature = "test-support"))]
 
 use anyhow::{Context, Result, ensure};
 use oink_foundation::window_share::{WindowGeometry, WindowRect};
@@ -552,3 +552,6 @@ async fn sustained_large_pictures_keep_their_frame_order_and_clock() -> Result<(
     );
     link.close().await
 }
+
+#[path = "support/window_tracks.rs"]
+mod window_tracks;

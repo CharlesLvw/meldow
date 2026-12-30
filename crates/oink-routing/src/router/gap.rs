@@ -506,10 +506,13 @@ impl Router {
             });
         }
         let bounds = bounds?;
+        // Nothing leads onto a virtual display, and leaving one does not enter the monitor
+        // underneath, which has the same rectangle.
         let screens: Vec<_> = t
             .screens()
             .iter()
-            .filter(|s| t.is_active(&s.id) && self.input_ready(s.id.device))
+            .filter(|s| t.is_active(&s.id) && self.input_ready(s.id.device) && !t.is_virtual_display(&s.id))
+            .filter(|s| !started || t.shown_on(&source.id) != Some(&s.id))
             .map(|s| s.placement.clone())
             .collect();
         let (head, target, departed, through_zone) = if zone.is_some() {
@@ -567,8 +570,11 @@ impl Router {
         self.resistance = None;
         self.pointer = Some(self.gap.as_ref().unwrap().position());
         if let Some(target) = target {
-            let dst = screen_position(&target, head);
-            if target.id.device == self.me() {
+            let mut dst = screen_position(&target, head);
+            if origin == self.me() {
+                dst = self.own_picture(dst);
+            }
+            if dst.screen.device == self.me() {
                 if dst.screen != self.pointer.as_ref().unwrap().screen {
                     self.trail_handoff(&dst, self.epoch, self.trail_pointer());
                 }

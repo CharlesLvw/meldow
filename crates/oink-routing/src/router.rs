@@ -38,6 +38,8 @@ mod cursor_clip;
 #[cfg(test)]
 mod cursor_clip_tests;
 #[cfg(test)]
+mod desk_tests;
+#[cfg(test)]
 mod entry_policy_tests;
 mod entry_protection;
 mod escape_cursor;
@@ -71,11 +73,12 @@ use edge::ExitEdge;
 mod gap;
 mod resistance;
 mod trail;
+mod virtual_display;
 mod volume_diagnostics;
 pub use button_diagnostics::{ButtonHold, ButtonRefusal, ButtonSourcePress};
 pub use dnd::{
     DndCmd, DndEvent, DndIntegrity, DndPreparation, DndSourceEffect, DndTarget, IntegrityOutcome, NativeObservation,
-    PhysicalObservation, RolePartition, SourcePhase,
+    PhysicalObservation, RolePartition, SourcePhase, WindowDragEvent,
 };
 use resistance::Resistance;
 pub use volume_diagnostics::{VolumeAction, VolumeDecision, VolumeDestination, VolumeOriginKind};
@@ -325,6 +328,8 @@ pub enum StatusEvent {
     Hotkey {
         action: String,
     },
+    /// Questions about the window that may hang on the pointer, see [`WindowDragEvent`].
+    WindowDrag(WindowDragEvent),
 }
 
 /// 本机所知的焦点。
@@ -808,9 +813,10 @@ impl Router {
     pub fn set_layout(&mut self, layout: Arc<dyn LayoutQuery>) {
         self.gap_cancel();
         self.resistance = None;
-        self.layout = layout;
+        let before = std::mem::replace(&mut self.layout, layout);
         self.validate_focus_lock_layout();
         self.enforce_screen_policy();
+        self.leave_virtual_display(before.as_ref());
         self.diagnostic_state("layout_applied");
     }
 
@@ -1582,6 +1588,7 @@ impl Router {
 
     /// 取走待执行的输出（按产生顺序）。
     pub fn drain_outputs(&mut self) -> Vec<Output> {
+        self.dnd_window_sync();
         self.refresh_windows_locks();
         self.sync_entry_protection();
         // 任何入口都可能改变焦点、按钮、游戏模式或设置：交出输出前统一同步拖尾状态。
@@ -1730,6 +1737,9 @@ impl Router {
                 }
                 let disposition = self.local_motion(dx, dy, if local_mouse_woke { None } else { ev.cursor }, now);
                 self.window_pointer(self.me());
+                if active {
+                    self.dnd_window_moved();
+                }
                 disposition
             }
             InputEvent::Button { button, pressed } => {
@@ -1878,6 +1888,9 @@ impl Router {
         if let Some(disposition) = self.hidden_local_motion(dx, dy, now) {
             return disposition;
         }
+        if let Some(disposition) = self.virtual_local_motion(dx, dy, cursor, now) {
+            return disposition;
+        }
         self.local_motion_unconstrained(dx, dy, cursor, now)
     }
     fn local_motion_unconstrained(&mut self, dx: f64, dy: f64, cursor: Option<Point>, now: Micros) -> Disposition {
@@ -1948,6 +1961,13 @@ impl Router {
         let cur = ScreenPos::new(ScreenId::new(me, key), bounds.clamp(c));
         self.pointer = Some(cur.clone());
         self.local_cursor = Some(cur.clone());
+        if let Some(dst) = prev.as_ref().and_then(|prev| self.across_picture(prev, &cur, (dx, dy))) {
+            self.resistance = None;
+            self.dnd_off_edge();
+            self.out.push(Output::Inject(InjectEvent::MoveTo { pos: dst.local }));
+            self.pointer = Some(dst);
+            return Disposition::Swallow;
+        }
         // Gap geometry owns edge decisions even when this step stayed on the
         // screen. The legacy edge band below would otherwise hand off one pixel
         // early (or at the inclusive left/top edge), skipping the entire gap.
@@ -1962,9 +1982,11 @@ impl Router {
 
         // 1. 系统把光标移到了本机的另一块屏幕：按布局看这一步从原来的屏幕出发通往哪里。
         //    通往其他设备（布局里本机屏幕之间的排列与系统排列不同）→ 移交；否则尊重系统的跨屏。
+        //    `virtual_local_motion` has already decided about a virtual display.
         if let Some(prev) = prev.clone().filter(|p| p.screen != cur.screen && p.screen.device == me) {
             if let Some(dst) = self.layout.exit_through_edge(&prev, (dx, dy))
                 && dst.screen.device != me
+                && !self.layout.is_virtual_display(&cur.screen)
                 && self.input_ready(dst.screen.device)
                 && !self.leave_blocked()
             {
@@ -2040,6 +2062,7 @@ impl Router {
             self.dnd_off_edge();
             return Disposition::Pass;
         };
+        let dst = self.own_picture(dst);
         if dst.screen.device == me {
             self.dnd_off_edge();
             // 布局里这条边通往本机的另一块屏幕，而系统排列在这里是墙：把光标放过去（macOS 上是 warp）。
@@ -2105,6 +2128,7 @@ impl Router {
             self.buttons.insert(button, t);
             if button == MouseButton::Left && t == Target::Local {
                 self.dnd.press_origin = self.pointer.clone();
+                self.dnd_window_pressed();
             }
             if let Target::Remote(d) = t {
                 self.send(d, Message::Input(InputMsg::Button { button, pressed }));
@@ -2179,6 +2203,10 @@ impl Router {
             {
                 // Consume both edges: before release this cancels the drag;
                 // after release it protects its pending native completion.
+                self.keys.insert(code, vec![Target::Dropped]);
+                return Disposition::Swallow;
+            }
+            if self.dnd_window_key(self.cfg.device, code) {
                 self.keys.insert(code, vec![Target::Dropped]);
                 return Disposition::Swallow;
             }
@@ -2981,6 +3009,7 @@ impl Router {
                 } else if self.holder == me {
                     self.remote_motion(origin, dx, dy, now);
                     self.window_pointer(origin);
+                    self.dnd_window_moved();
                 } else {
                     self.forward(origin, hops, msg);
                 }
@@ -3096,6 +3125,11 @@ impl Router {
             (HeldItem::Key(KeyCode::ESCAPE), true)
                 if (self.holder == self.me() || self.dnd_drop_released()) && self.dnd_escape(origin) =>
             {
+                return;
+            }
+            (HeldItem::Key(code), true) if self.dnd_window_key(origin, code) => {
+                self.target_mapped_key(origin, code, KeyCode::NONE, true);
+                self.press_routes.entry((origin, item)).or_default().insert(from);
                 return;
             }
             _ => {}
@@ -3249,7 +3283,7 @@ impl Router {
         }
         let me = self.me();
         let from = match self.pointer.clone() {
-            Some(p) => p,
+            Some(p) => self.placed(p),
             None => match self.displays.first() {
                 Some(d) => ScreenPos::new(ScreenId::new(me, d.key.clone()), d.bounds.center()),
                 None => return,
@@ -3271,7 +3305,10 @@ impl Router {
             }
             return;
         }
-        let r = self.layout.step_from_source(&from, (dx, dy), origin);
+        let mut r = self.layout.step_from_source(&from, (dx, dy), origin);
+        if self.dragging() {
+            r.to = self.own_picture(r.to);
+        }
         if r.to.screen.device == me {
             self.button_diagnostics.end_episode();
             self.retain_resistance(&r.to, origin, delta);
@@ -3635,6 +3672,7 @@ impl Router {
             if *rc == 1 {
                 if button == MouseButton::Left {
                     self.dnd.press_origin = self.pointer.clone();
+                    self.dnd_window_pressed();
                 }
                 self.out
                     .push(Output::Inject(InjectEvent::Button { button, pressed: true }));
@@ -3972,6 +4010,7 @@ impl Router {
     }
 
     fn become_holder(&mut self, epoch: u64, at: Option<ScreenPos>) {
+        let at = at.map(|p| self.placed(p));
         if self.holder != self.me() && !self.keyboard_local() {
             self.cancel_caps();
         }
@@ -4127,6 +4166,9 @@ impl Router {
                 if holder == me {
                     continue;
                 }
+            }
+            if self.dnd_window_keeps(code) {
+                continue;
             }
             let ts = self.keys.get(&code).cloned().unwrap_or_default();
             let (device, os) = if holder == me {

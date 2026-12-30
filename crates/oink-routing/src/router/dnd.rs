@@ -37,6 +37,8 @@ mod press;
 mod source;
 mod target;
 pub use target::{DndPreparation, DndTarget};
+mod window;
+pub use window::WindowDragEvent;
 
 /// 接收窗口边长的一半（本机单位）：光标离上次放窗口的位置超过它，就把窗口挪到光标下。
 const PROBE_FOLLOW_UNITS: f64 = 12.0;
@@ -308,6 +310,7 @@ pub(super) struct Dnd {
     preview_requested: Option<(DeviceId, ClipId, u64, PreviewBinding)>,
     crossing_evidence: Option<(ScreenPos, (f64, f64), bool)>,
     pub(super) outgoing: Option<Outgoing>,
+    window: window::WindowPress,
 }
 
 impl Router {
@@ -1310,21 +1313,14 @@ impl Router {
         delta_units: (f64, f64),
         at: Point,
     ) {
-        if self.local_click_reserved()
-            || !self.dnd_enabled()
-            || (self.focus_pinned() && !self.pointer_lock_escape_held())
-            || self.system_clip_active()
-            || self.paused
-            || self.dnd.pending.is_some()
-        {
+        if self.dnd_walled() {
             return;
         }
-        let to = dst.screen.device;
-        if self.layout.reference_per_native_unit(&dst.screen).is_none()
-            || !self.input_ready(to)
-            || !self.dnd.peers.contains(&to)
-            || !self.left_only(input)
-        {
+        let files = self.dnd_enabled() && self.dnd.peers.contains(&dst.screen.device);
+        // A window needs nothing of file dragging but the push against the edge.
+        let window =
+            self.dnd.window.offered && matches!(self.dnd.state, State::Idle | State::Probing { content: None, .. });
+        if !(files || window) || !self.dnd_can_cross(input, &dst) {
             self.dnd_off_edge();
             return;
         }
@@ -1344,16 +1340,23 @@ impl Router {
                 self.crossing_uses_zone(from, delta_units, true),
             ));
         }
+        if matches!(&self.dnd.state, State::Probing { gesture, .. } if gesture.probed != files) {
+            self.dnd_off_edge();
+        }
+        let now = self.dnd.now;
         match &mut self.dnd.state {
             State::Idle => {
                 let mut gesture = EdgeGesture::new(edge, dst, at);
-                gesture.push(out, threshold);
+                gesture.probed = files;
+                gesture.push(out, threshold, now);
                 self.dnd.state = State::Probing {
                     input,
                     gesture,
                     content: None,
                 };
-                self.out.push(Output::Dnd(DndCmd::Probe { at }));
+                if files {
+                    self.out.push(Output::Dnd(DndCmd::Probe { at }));
+                }
             }
             State::Probing {
                 input: i,
@@ -1364,7 +1367,7 @@ impl Router {
                     return;
                 }
                 gesture.select(edge, dst, at);
-                gesture.push(out, threshold);
+                gesture.push(out, threshold, now);
                 if gesture.follow_probe() {
                     self.out.push(Output::Dnd(DndCmd::Probe { at }));
                 }
@@ -1378,7 +1381,7 @@ impl Router {
                 }
                 let gesture = push.get_or_insert_with(|| EdgeGesture::new(edge.clone(), dst.clone(), at));
                 gesture.select(edge, dst, at);
-                gesture.push(out, threshold);
+                gesture.push(out, threshold, now);
                 if gesture.crossed(threshold) {
                     self.dnd_leave(false);
                 }
@@ -1910,6 +1913,22 @@ impl Router {
 
     // ================= 内部 =================
 
+    /// Nothing crosses at the moment, whatever hangs on the pointer.
+    fn dnd_walled(&self) -> bool {
+        self.local_click_reserved()
+            || (self.focus_pinned() && !self.pointer_lock_escape_held())
+            || self.system_clip_active()
+            || self.paused
+            || self.dnd.pending.is_some()
+    }
+
+    /// The left button of `input`, and it alone, can take something to `landing`.
+    fn dnd_can_cross(&self, input: DeviceId, landing: &ScreenPos) -> bool {
+        self.layout.reference_per_native_unit(&landing.screen).is_some()
+            && self.input_ready(landing.screen.device)
+            && self.left_only(input)
+    }
+
     /// 除了输入源 `input` 的左键，没有别的按钮按着。
     fn left_only(&self, input: DeviceId) -> bool {
         let left = MouseButton::Left;
@@ -1935,14 +1954,17 @@ impl Router {
     }
 
     fn dnd_unprobe(&mut self) {
-        if matches!(self.dnd.state, State::Probing { .. }) {
+        if let State::Probing { gesture, .. } = &self.dnd.state {
+            let probed = gesture.probed;
             // A resumed native drag may start and abandon another probe before
             // being detected again. Retire its source through the same path as
             // recapture, including the returned press observation; an orphan
             // would compete with the next capture for the one original UP.
             self.dnd_abort_source();
             self.dnd.state = State::Idle;
-            self.out.push(Output::Dnd(DndCmd::Unprobe));
+            if probed {
+                self.out.push(Output::Dnd(DndCmd::Unprobe));
+            }
         }
     }
 

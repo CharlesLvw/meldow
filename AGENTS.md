@@ -2,6 +2,18 @@
 
 Meldow is a GPL-3.0-only modified version of an upstream project, based on upstream commit `4101114`. [NOTICE](NOTICE) names that project and its repository. [CONTRIBUTING.md](CONTRIBUTING.md) lists the checks CI runs, the license of contributions and the naming rules. This file adds what an agent needs to build, package and test.
 
+## Use GitHub Actions for builds and tests
+
+Use GitHub-hosted runners for development checks, compilation, tests and packaging. This applies to every agent and worktree, including quick checks, background jobs and temporary test programs. **Do not run Cargo, npm, Tauri builds, test suites or packagers on the user's computer unless the user explicitly asks for that local run.** A queue, failed job or missing credential never grants that permission.
+
+Edit files, use Git, monitor Actions, inspect logs and verify downloaded packages locally. Use an isolated desktop for interaction tests. Leave the user's pointer and keyboard alone. When investigating lag or heat, avoid extra screen capture and check for competing processes before attributing load to Meldow. Report hosted desktop trials separately from measurements on the actual pair of computers.
+
+1. Use the authorized branch. Check the remote commit before dispatch and verify each run's `headSha` against that commit. Keep test changes off the default branch. Get approval before changing workflow files or runner labels.
+2. For code changes run **Build and test** (`.github/workflows/ci.yml`). Check existing runs first. It runs on pull requests and pushes to `main`. On a test branch without a matching run, use `gh workflow run ci.yml --ref "$BRANCH"`. Check both the Mac and Windows jobs. Where present, `independent-window-trial.yml` runs on matching pushes and checks the Windows viewer with synthetic content.
+3. For a requested test build, dispatch **In-house test packages** on the same commit with `gh workflow run inhouse-packages.yml --ref "$BRANCH" -f build="$BUILD"`. Check the build number and tag rules below first. This workflow can run alongside CI. A successful package job alone does not establish that CI passed.
+4. Monitor both runs by ID. If a job was cancelled with no runner and no steps, check `retry-starved-jobs.yml` and the run attempt before retrying. It retries eligible failed runs up to five total attempts. For unresolved runner shortages, retry only the failed jobs on the same run with `gh run rerun "$RUN_ID" --failed` when appropriate. Respect deliberate cancellations. Investigate failures that executed steps and report any remaining blocker with the run link.
+5. Verify the draft target, version, build, source commit and source tree against both package records. Check the ZIP and MSI against `SHA256SUMS` and verify the Mac signature and signing certificate. Give the user the run links, verified packages and any untested scenarios. Leave the prerelease in draft. Publishing, installing, stopping or replacing a running app requires a user request.
+
 ## Working rules
 
 - Before fixing a bug in inherited code, look for a fix in the upstream repository, in commits after `4101114`. Port it with its tests and name the upstream commit in the commit message. The extended display (`window_share`) exists only in Meldow.
@@ -17,7 +29,7 @@ Pinned versions: Rust 1.99.0 (`rust-toolchain.toml`), Node 24.14.1 with npm 11.1
 
 Do not install these system-wide on a computer you were given access to. Use the toolchain that is already set up, and ask where it is when these versions are not on `PATH`. `work/` is ignored by git and is the place for local tools, caches and packages.
 
-Set these before building or testing:
+For an explicitly requested local build or test, isolate the data first.
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
@@ -26,7 +38,7 @@ export MELDOW_HOME="$PWD/target/home"
 
 `MELDOW_HOME` moves every storage root to that directory, so tests and a development instance leave the data of an installed Meldow alone.
 
-## Checks
+## Checks on GitHub-hosted runners
 
 Run the checks in CONTRIBUTING.md that cover the change, plus the lint CI enforces:
 
@@ -39,7 +51,7 @@ cargo clippy --locked --all-targets --workspace -- -D warnings
 - Packaging tests: `python3 -m unittest discover -s packaging/tests`. The feed tests need OpenSSL 3 first on `PATH`.
 - Watch free disk space. A debug test build of `oink-agent` takes about 3 GB of `target/`, and a release package build about 7 GB.
 
-### Type-check Windows code on a Mac
+### Windows type checks on a local Mac only by explicit request
 
 With the `x86_64-pc-windows-msvc` standard library installed and the variables below, `cargo check` works for crates whose dependencies need no CMake build. At the time of writing that covers `oink-foundation`, `oink-input` and `oink-winsvc`, and excludes `oink-agent` and `oink-ui`.
 
@@ -56,18 +68,18 @@ This checks types only. It links and runs nothing. The `windows-2022` job in `.g
 
 ## Test packages
 
-Test packages carry the version `0.4.0-inhouse.<build>` and no Apple Developer ID or Windows publisher signature. A package checks for updates only when `packaging/update-trust.json` enables the feed of its platform. Give every package a build number one higher than the last, and install the same build on every computer of a group.
+Check existing drafts, releases and pending builds. Use the next build number and an unused version tag. Read `packaging/identity.json` and `build-support/versioning.py` on the target branch. The default branch uses `<inhouse_version>-inhouse.<build>`. For branches using `<inhouse_version>-test`, advance `inhouse_version` as well, since the build number alone leaves the tag unchanged. Use the same build on every computer in a group. Test packages carry no Apple Developer ID or Windows publisher signature. A package checks for updates only when `packaging/update-trust.json` enables the feed of its platform.
 
 ### On GitHub
 
-The workflow `In-house test packages` (`.github/workflows/inhouse-packages.yml`) builds the Mac package and the Windows MSI on hosted runners, from the branch it is started on. It takes the build number as input and opens a draft prerelease `v0.4.0-inhouse.<build>` with both packages, the source archive and `SHA256SUMS`. The maintainer starts it, then publishes or deletes the draft.
+The workflow `In-house test packages` (`.github/workflows/inhouse-packages.yml`) builds the Mac package and the Windows MSI on hosted runners, from the branch it is started on. It takes the build number as input and opens a draft prerelease `v<version>` with both packages, the source archive and `SHA256SUMS`. The maintainer decides whether to publish or delete it.
 
 - The Mac package is signed with the project's self-signed certificate. The repository secret `MELDOW_INHOUSE_SIGNING_P12` holds the Base64 text of the certificate file and `MELDOW_INHOUSE_SIGNING_PASSWORD` its password.
 - `.github/inhouse-release-notes.txt` holds the install instructions that follow the generated file list in the release notes.
 - `Release packages` (`release.yml`) builds a public release as the draft `v<version>`: the Mac package under the same certificate, labelled with the plain version, and the MSI. It needs no Apple Developer ID. It stays off until the repository variables `MELDOW_RELEASE_ENABLED` and `MELDOW_RELEASE_REPOSITORY` are set. `packaging/update-trust.json` names the repository and the address of the update feeds, and every installed copy keeps that address. `build-support/update/README.md` describes the release and the update feeds.
 - `.github/release-notes.txt` is the text of the release page. Write it in English only. `.github/update-notes.json` holds the notes Meldow shows in its update prompt, in every language of the interface.
 
-### Mac package built locally
+### Local Mac package only by explicit request
 
 Build it from a checkout whose product sources are all committed:
 
@@ -117,16 +129,9 @@ rm key.pem request.cnf
 
 ### Install a Mac package when asked
 
-```sh
-A=/Applications/Meldow.app/Contents/MacOS/meldow-agent
-"$A" stop    # quits the running build and waits for it to exit
-mkdir -p work/previous    # keep the old build until the new one is verified
-ditto -c -k --sequesterRsrc --keepParent /Applications/Meldow.app work/previous/Meldow-previous.zip
-rm -rf /Applications/Meldow.app
-ditto "work/local-$BUILD/Meldow.app" /Applications/Meldow.app
-open /Applications/Meldow.app
-"$A" call permissions
-```
+1. Extract the verified GitHub ZIP. Match `macos.app` and `bundle_id` in the target branch's identity to the extracted app. Meldow Test has a separate app, data directory and permission grants.
+2. Check the actual path of the running copy. Use its `Contents/MacOS/meldow-agent stop` and wait for exit. Preserve the existing copy of the matching app under a unique backup path before replacement. Leave the other edition intact.
+3. Use `ditto` to copy the extracted app to Applications. Open that copy and verify the build and running paths. Set `A` to its `Contents/MacOS/meldow-agent` and run `"$A" call permissions`. The examples below use the regular Meldow identifier. For Meldow Test, use its own bundle ID.
 
 - When the old and the new build carry the same certificate, `call permissions` reports `accessibility` and `input_monitoring` as `Granted` a few seconds after the start. `codesign -d -r- /Applications/Meldow.app` shows the certificate of the installed build as `certificate leaf = H"…"`.
 - When the signature changed, the old grant no longer applies. Run `tccutil reset Accessibility app.meldow.workspace` to remove the stale entry, and from macOS 27.3 on also `tccutil reset AccessibilityPerTarget app.meldow.workspace`. Then run `"$A" call request_permission '{"kind":"accessibility"}'`. It opens the list in System Settings with a small window next to it that shows the way. Only the person at the Mac can give the grant. Up to macOS 27.2 they drag Meldow from that window into the list. From 27.3 on they add it with the "+" button and choose Override System Protections. Access to chosen apps only is not enough, so `call permissions` reports it as `NotGranted` and the window shows how to widen it. The running app picks up the grant without a restart, and `native input lifecycle` lines appear in the log. The grant includes Input Monitoring.
@@ -136,9 +141,9 @@ open /Applications/Meldow.app
 - The Local Network grant survives the replacement.
 - A self-signed package ships without the File Provider extension. It logs `this package has no File Provider` at startup, reports the file service as `unsupported`, and the interface leaves the file service row out. Files from another computer then arrive as plain files in the clipboard file cache. A drag offers them as file promises and logs `drag files are promised`, so a target that accepts only file URLs refuses the drop. A paste fetches the whole selection first and waits at most five seconds, so a large selection needs a second paste once the transfer has finished.
 
-### Windows package built from a kit
+### Windows kit only by explicit request
 
-The MSI can only be built on Windows, with MSVC and the Windows SDK. The GitHub workflow is the usual way. Without it, a person or a coding agent on a Windows PC builds the MSI from a kit. Make one ZIP with this layout:
+The MSI requires Windows, MSVC and the Windows SDK. Use the hosted Windows job by default. If the user requests a separate Windows build kit, make one ZIP with the following layout.
 
 ```text
 MeldowLab/
@@ -161,6 +166,6 @@ python3 build-support/source_archive.py export --commit "$COMMIT" --source-tree-
 
 ## Logs of the installed app
 
-- On a Mac, the backend writes `~/Library/Logs/Meldow Workspace/oink.<date>.log` and the interface `oink-ui.<date>.log` in the same folder. Timestamps are UTC.
+- On a Mac, check `macos_logs_directory` in the installed build's identity. The backend writes `~/Library/Logs/<macos_logs_directory>/oink.<date>.log` and the interface `oink-ui.<date>.log` in the same folder. Timestamps are UTC.
 - Useful filters: `oink_agent::window_share` for the extended display, `oink_file_diagnostics` for drags and file transfer, `native input lifecycle` for mode switches. Drop the `window video (rate|motion)` lines, which dominate the file.
 - The logs contain device identifiers, addresses and file names. Read them locally and never send them to an external service.

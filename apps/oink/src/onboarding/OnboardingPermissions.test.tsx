@@ -67,6 +67,8 @@ it('lists the file service only in a build that ships it', () => {
   const { view, props } = fixture(); const { rerender } = render(view());
   // The self-signed package has no File Provider, and reopening Meldow brings none.
   expect(labels()).not.toContain('File Provider');
+  props.perms = { ...missing, files: 'unknown' }; rerender(view());
+  expect(labels()).not.toContain('File Provider');
   props.perms = { ...missing, files: 'denied' }; rerender(view());
   expect(labels()).toContain('File Provider');
   expect(screen.getByRole('button', { name: 'Enable' })).toBeTruthy();
@@ -202,7 +204,7 @@ it('waits for Screen Recording, which the extended display needs', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const { view, props } = fixture(); props.perms = { ...granted, screen: 'not_granted' };
   const { rerender } = render(view());
-  expect(description('Screen Recording')).toBe('Extend this Mac’s desktop to a Windows PC');
+  expect(description('Screen Recording')).toBe('Extend this Mac’s desktop to another computer');
   // Every listed grant counts: the page does not move on while this one is open.
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   expect(props.onDone).not.toHaveBeenCalled();

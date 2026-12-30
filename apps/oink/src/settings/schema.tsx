@@ -1,4 +1,5 @@
 import { tr } from '../i18n';
+import { hasFileProvider } from '../permissions/fileProvider';
 import { Icon } from 'oink-ui';
 import type { ReactNode } from 'react';
 import type { Platform } from '../window/DesktopWindow';
@@ -126,6 +127,8 @@ export const SECTIONS: SectionMeta[] = [
         items: [
             { id: 'manageLayouts', get label() { return tr('保存的布局'); }, get desc() { return tr('调整排列会自动保存到当前布局；切换布局会恢复它保存的排列'); }, get keywords() { return tr('布局 保存 切换 新建 重命名 删除 方案 预设 profile'); } },
             { id: 'syncSystemArrangement', get label() { return tr('允许修改本机系统屏幕排列'); }, get desc() { return tr('本机有多个屏幕时，在布局页进行的调整同步到系统屏幕排列'); }, get keywords() { return tr('显示器 屏幕 排列 系统设置 多屏 主屏 副屏 拼接 位置 允许 权限 同步调整系统屏幕排列 display arrangement'); } },
+            { id: 'displayDriver', only: 'win', get label() { return tr('提供扩展屏'); },
+              get keywords() { return tr('虚拟显示器 扩展桌面 驱动 安装 卸载 更新 修复 检查屏幕'); } },
             // Remote pointer speed: how fast other devices' pointers cross this computer's screens.
             { id: 'pointerGain', get label() {
                     return tr('被控时指针速度增益');
@@ -149,6 +152,7 @@ export const SECTIONS: SectionMeta[] = [
             },
             { id: 'takeForegroundOnLeave', only: 'win', get label() { return tr('指针离开时接管前台'); }, get desc() { return tr('指针切换到其他设备时，让 Meldow 进入前台，避免本机应用同时响应按键。若应用表现异常，可关闭此项。'); }, get keywords() { return tr('前台 窗口 游戏 捕获 点击 按键 全屏'); } },
             { id: 'forwardInjectedInput', only: 'win', get label() { return tr('转发程序注入的输入'); }, get desc() { return tr('关闭后，本机其他程序模拟的按键和鼠标操作不会发送到受控设备。'); }, get keywords() { return tr('程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use'); } },
+            { id: 'computerUse', get label() { return tr('允许 AI 操作这台电脑'); }, get desc() { return tr('组内其他电脑上的 AI 程序（如 Claude Code）可以查看并操作这台电脑的屏幕。锁屏、重启或更新 Meldow 后自动关闭。'); }, get keywords() { return tr('AI Claude 智能体 自动化 截图 远程 computer use mcp'); } },
             { id: 'pollLimit', get label() {
                     return tr('指针事件频率上限');
                 }, get desc() {
@@ -165,6 +169,7 @@ export const SECTIONS: SectionMeta[] = [
                     return tr('用连接到本机的鼠标操作 Windows 时，反转滚动方向');
                 }, get keywords() { return tr('滚动 方向 自然滚动 鼠标滚轮反转'); } },
             { id: 'forwardWheelByLines', get label() { return tr('按行转发滚轮事件'); }, get desc() { return tr('开启时，被控机一次滚动的行数与本机一致；关闭时，受被控机自身滚动设置影响。如部分应用滚动出现异常，请关闭此开关。'); }, get keywords() { return tr('滚动 方向 自然滚动'); } },
+            { id: 'windowDrag', get label() { return tr('把窗口拖到另一台电脑'); }, get desc() { return tr('拖住本机窗口的标题栏，移到靠近另一台电脑的屏幕边缘时，怎样把窗口送过去'); }, get keywords() { return tr('窗口 拖动 拖拽 跨屏 边缘 独立窗口 command ctrl'); } },
             { id: 'touchpadInject', get label() {
                     return tr('注入原生触摸板事件');
                 }, get desc() {
@@ -248,7 +253,7 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'perm-screen', get label() {
                     return tr('屏幕录制');
                 }, get desc() {
-                    return tr('将这台 Mac 的桌面扩展到 Windows 电脑');
+                    return tr('将这台 Mac 的桌面扩展到另一台电脑');
                 }, get keywords() { return tr('权限 扩展屏 屏幕 录屏 隐私'); } },
             { id: 'perm-files', get label() {
                     return tr('文件提供服务');
@@ -369,15 +374,20 @@ export function settingsIndex(
 ) {
     const sponsor = offers.sponsor ?? false;
     const reports = offers.reports ?? reportChoiceOffered(state.report);
-    const fileService = state.fileProvider?.state !== 'unsupported';
+    const fileService = hasFileProvider(state.fileProvider);
     const arrangement = state.layoutProfiles?.devices.find(d => d.device === state.overview?.this_device.id);
+    // A PC whose hardware allows no virtual display can give neither its desktop nor a window.
+    const source = platform === 'mac' || (!!state.displayDriver && state.displayDriver.state !== 'unsupported');
     const shortcuts = [
         ...SHORTCUTS.filter(s => !s.only || s.only === platform),
         ...deviceShortcuts(state.input?.hotkeys ?? [], state.cards?.cards ?? []),
     ];
     const sections = sectionsFor(platform, shortcuts).map(s => ({
         ...s, items: s.items.filter(item => (item.id !== 'perm-network' || networkApplicable)
+            && (item.id !== 'displayDriver' || source)
             && (item.id !== 'syncSystemArrangement' || arrangement?.availability !== 'unsupported')
+            // The agent gives single windows away in test builds only.
+            && (item.id !== 'windowDrag' || (source && state.boot?.version.endsWith('-test')))
             && (item.id !== 'hideSponsor' || sponsor)
             && (item.id !== 'crashReports' || reports)
             && (item.id !== 'perm-files' || fileService)

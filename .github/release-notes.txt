@@ -2,8 +2,11 @@
 
 Meldow puts the displays of several computers on one canvas, to be used with one keyboard and mouse. A Windows PC can also serve as an extended display of a Mac.
 
+This fork release carries the upstream experimental window-sharing work merged with the Follow display mode. It installs as Meldow Test (a separate app, data folder and bundle identifier) so it can run beside a regular Meldow installation.
+
 ## Changes since 0.4.9
 
+- Merged upstream experimental work: share individual application windows between Mac and Windows, drag a window across the edge to the other computer, show menus and dialogs over a shared window, independent viewers in the Dock or taskbar, and extended display in both directions.
 - Windows: the extended display adds Follow display, now the default. A small viewer window keeps the hosting monitor's native resolution instead of shrinking the extended desktop to the window's pixels. The existing Follow window and Fixed 1080p modes remain available.
 - Mac: an update could stand still after the click on Restart to update. The window closed and nothing more happened. Meldow now ends itself for the installer and no longer depends on a request from the installer that can fail to arrive.
 - Download update takes the newest version. An offer that had been on the screen for a while could be an older version, and the update then ran twice in a row.

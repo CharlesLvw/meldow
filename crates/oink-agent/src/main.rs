@@ -49,8 +49,23 @@ enum DiagnosticsCmd {
     Off,
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DriverCommand {
+    On,
+    Off,
+    Install,
+    Uninstall,
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    DisplayDriver {
+        #[arg(value_enum)]
+        action: DriverCommand,
+    },
     /// Internal continuation; requires the installed elevated executable on Windows.
     #[cfg(windows)]
     #[command(hide = true)]
@@ -79,6 +94,8 @@ enum Cmd {
     Call { method: String, params: Option<String> },
     /// 订阅后台事件，每行输出一条 JSON，后台退出后结束。
     Events,
+    /// MCP server on stdin and stdout: an AI program sees and operates the group's other computers.
+    Mcp,
     /// 退出全部应用进程后重新打开后台和界面。
     Reopen,
     /// Save a group-wide privacy-filtered diagnostic zip, list bundles or control recording.
@@ -343,6 +360,23 @@ fn execute() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(error.exit_code() as u8));
         }
     };
+    #[cfg(windows)]
+    if let Cmd::DisplayDriver { action } = &cli.cmd {
+        anyhow::ensure!(
+            cli.home.is_none() && env!("OINK_RELEASE_VERSION").ends_with("-test"),
+            "invalid display driver command"
+        );
+        let change = match action {
+            DriverCommand::On | DriverCommand::Off => {
+                oink_vdisplay::device::check_installed_cli()?;
+                oink_vdisplay::task::run(matches!(action, DriverCommand::On))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            DriverCommand::Install => oink_vdisplay::Change::Install,
+            DriverCommand::Uninstall => oink_vdisplay::Change::Uninstall,
+        };
+        return Ok(ExitCode::from(oink_vdisplay::device::complete(change)?));
+    }
     // The elevated installer must not read/write the user's Meldow state or start
     // networking, logging, desktop backends or ordinary CLI configuration.
     #[cfg(windows)]
@@ -411,6 +445,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let mut cfg = AgentConfig::load()?;
     match cli.cmd {
         #[cfg(windows)]
+        Cmd::DisplayDriver { .. } => unreachable!("handled before CLI state initialization"),
+        #[cfg(windows)]
         Cmd::CompleteMicrophoneInstallation { .. } => unreachable!("handled before CLI state initialization"),
         #[cfg(windows)]
         Cmd::PreloginClaim => unreachable!("handled before CLI state initialization"),
@@ -441,6 +477,20 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             params.as_deref(),
         )?)?,
         Cmd::Events => cli_output::with_stdout(|out| oink_agent::backend::cli::events(&cfg.data_dir, out))?,
+        Cmd::Mcp => {
+            // Setup and the updater of Windows wait until every `meldow-agent.exe` has ended and
+            // never end one themselves, so this server lives only as long as the backend does.
+            #[cfg(windows)]
+            std::thread::spawn({
+                let dir = cfg.data_dir.clone();
+                move || {
+                    oink_agent::backend::cli::backend_gone(&dir);
+                    let _ = cli_output::stderr(format_args!("Meldow is not running"));
+                    std::process::exit(0);
+                }
+            });
+            cli_output::with_stdout(|out| oink_agent::backend::mcp::serve(&cfg.data_dir, std::io::stdin().lock(), out))?
+        }
         Cmd::Reopen => oink_agent::backend::cli::reopen(&cfg.data_dir)?,
         Cmd::Audio { settings } => {
             let c = client()?;

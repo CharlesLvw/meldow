@@ -1,7 +1,7 @@
 //! The extended display behind one source session. It starts empty; people
 //! drag any windows onto it and those come back to the main display when it closes.
 //! Every method blocks on native display work; call them from blocking threads.
-use super::{Node, lock, placement::Placement};
+use super::{Node, lock, placement};
 use oink_foundation::{
     DeviceId,
     window_share::{DEFAULT_VIDEO_FPS, DisplayMode, WindowRect},
@@ -11,10 +11,16 @@ use oink_video::capture::VirtualDisplay;
 pub(crate) struct ExtendedScreen {
     display: Option<VirtualDisplay>,
     key: Option<String>,
-    placement: Placement,
-    // Remember the request separately from the effective rate: if macOS
-    // falls back, the same ViewerSize must not cause repeated mode switches.
+    /// The computer that shows it, and the monitor there that it was last placed for.
+    viewer: DeviceId,
+    monitor: Option<String>,
+    /// Holds independent windows. Nobody sees the screen itself.
+    parked: bool,
+    // A native mode can differ from the request. Repeating the same
+    // ViewerSize must not cause repeated mode switches.
     requested: (DisplayMode, u32),
+    /// The refresh rate that the last request obtained.
+    refresh_hz: u32,
 }
 
 impl std::fmt::Debug for ExtendedScreen {
@@ -32,14 +38,19 @@ pub(crate) fn display_serial(peer: DeviceId) -> u32 {
     u32::from_le_bytes([peer.0[0], peer.0[1], peer.0[2], peer.0[3]]).max(1)
 }
 
-/// Only the display UUID supplied by CoreGraphics is a layout identity. The
-/// per-peer serial is an input to display creation, never a screen key.
+/// A layout identity comes from the native display inventory. A serial or
+/// a process-local number is never accepted as a screen key.
 #[cfg(target_os = "macos")]
 fn native_key(display_id: u32) -> Option<String> {
     oink_display::macos_display_key(display_id)
         .filter(|key| oink_foundation::window_share::valid_source_display_key(key))
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn native_key(display_id: u32) -> Option<String> {
+    oink_video::capture::display_key(display_id)
+        .filter(|key| oink_foundation::window_share::valid_windows_display_key(key))
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn native_key(_: u32) -> Option<String> {
     None
 }
@@ -47,8 +58,8 @@ fn native_key(_: u32) -> Option<String> {
 pub(super) const IDENTITY_LOST: &str = "extended_display_identity_lost: the virtual display changed or disconnected";
 
 fn initial_key(mut read: impl FnMut() -> Option<String>, mut wait: impl FnMut()) -> Option<String> {
-    // CoreGraphics can enumerate a newly created display one or two callbacks
-    // after its handle becomes available. Keep the retry on the blocking thread.
+    // A native display may acquire its inventory key after its handle
+    // becomes available. Keep the retry on the blocking thread.
     for _ in 0..5 {
         if let Some(key) = read() {
             return Some(key);
@@ -65,13 +76,31 @@ fn binding_matches(expected: Option<&str>, current: impl FnOnce() -> Option<Stri
 impl ExtendedScreen {
     /// Creates an empty display at `points` and returns it with its global
     /// rectangle. Nothing is left behind on failure.
-    pub(crate) fn open(node: &Node, peer: DeviceId, points: (u32, u32)) -> Result<(Self, WindowRect), String> {
-        // Keep the default Quartz origin out of the shared layout until
-        // the dedicated display has a collision-free position.
+    pub(crate) fn open(
+        node: &Node,
+        viewer: DeviceId,
+        points: (u32, u32),
+        parked: bool,
+        active: &impl Fn() -> Result<(), String>,
+    ) -> Result<(Self, WindowRect), String> {
+        // The new display must not be observed before the shared layout knows
+        // that it is ours.
         let _observation = lock(&node.inner.profiles.native.observation_gate);
-        let display = VirtualDisplay::create(display_serial(peer), points).map_err(|e| e.to_string())?;
-        let mut screen = Self {
-            placement: Placement::default(),
+        active()?;
+        #[cfg(windows)]
+        let display = {
+            let lease = crate::display_driver::acquire(node, active)?;
+            VirtualDisplay::from_lease(lease, points).map_err(|error| {
+                tracing::warn!(%error, "could not verify the leased display");
+                crate::display_driver::FAILED.to_owned()
+            })?
+        };
+        #[cfg(not(windows))]
+        let display = VirtualDisplay::create(display_serial(viewer), points).map_err(|e| e.to_string())?;
+        let screen = Self {
+            viewer,
+            monitor: None,
+            parked,
             key: initial_key(
                 || native_key(display.id()),
                 || std::thread::sleep(std::time::Duration::from_millis(40)),
@@ -85,19 +114,29 @@ impl ExtendedScreen {
                 },
                 DEFAULT_VIDEO_FPS,
             ),
+            refresh_hz: DEFAULT_VIDEO_FPS,
         };
-        let bounds = screen.place(node, None)?;
+        #[cfg(windows)]
+        if screen.key.is_none() {
+            return Err(crate::display_driver::FAILED.into());
+        }
+        if let (Some(key), Ok(group)) = (&screen.key, node.link_config()) {
+            group.place_virtual_display(key.clone(), None);
+        }
+        active()?;
+        let bounds = screen.place(node)?;
         Ok((screen, bounds))
     }
 
-    fn bounds(&self) -> Result<WindowRect, String> {
+    pub(super) fn bounds(&self) -> Result<WindowRect, String> {
         self.display
             .as_ref()
             .and_then(VirtualDisplay::bounds)
             .ok_or_else(|| "The extended display has no position".to_string())
     }
 
-    fn place(&mut self, node: &Node, before: Option<WindowRect>) -> Result<WindowRect, String> {
+    /// Stands the display where it belongs among the displays of this computer.
+    pub(super) fn place(&self, node: &Node) -> Result<WindowRect, String> {
         self.verify_binding()?;
         let current = self.bounds()?;
         let Some(key) = self.key.as_deref() else {
@@ -106,7 +145,8 @@ impl ExtendedScreen {
         if !oink_video::capture::is_extended_display(self.display_id()) {
             return Ok(current);
         }
-        self.placement.arrange(node, key, before, current);
+        let shown = (!self.parked).then_some((self.viewer, self.monitor.as_deref()));
+        placement::arrange(node, key, current, shown);
         self.verify_binding()?;
         // Never feed predicted coordinates to the video or input paths.
         self.bounds()
@@ -131,37 +171,46 @@ impl ExtendedScreen {
         self.requested == (mode, hz)
     }
 
+    /// The monitor of the viewer that the display was last placed for.
+    pub(crate) fn monitor(&self) -> Option<&str> {
+        self.monitor.as_deref()
+    }
+
+    /// Gives the display its mode and stands it towards the monitor that shows it, if any.
     pub(crate) fn resize(
         &mut self,
         node: &Node,
         mode: DisplayMode,
         hz: u32,
+        monitor: Option<String>,
         active: impl FnOnce() -> bool,
     ) -> Result<(WindowRect, u32), String> {
         self.verify_binding()?;
-        let before = self.bounds()?;
         let display = self
             .display
             .as_ref()
             .ok_or_else(|| "The extended display is closed".to_string())?;
-        let actual = display
-            .resize_with_refresh(mode.points, mode.density, hz)
-            .map_err(|e| e.to_string())?;
-        let rect = if self.requested.0.points != mode.points && active() {
-            self.place(node, Some(before))?
+        // Only its place may be stale.
+        if !self.matches(mode, hz) {
+            self.refresh_hz = display
+                .resize_with_refresh(mode.points, mode.density, hz)
+                .map_err(|e| e.to_string())?;
+        }
+        self.monitor = monitor;
+        let rect = if active() {
+            self.place(node)?
         } else {
             self.verify_binding()?;
             self.bounds()?
         };
         self.requested = (mode, hz);
-        Ok((rect, actual))
+        Ok((rect, self.refresh_hz))
     }
 }
 
 impl Drop for ExtendedScreen {
-    /// Brings the windows on the display back to the main display first, so
-    /// they do not land wherever macOS puts a removed display's windows, then
-    /// removes the display.
+    /// Return windows while the dedicated display still belongs to the
+    /// session. The OS may leave them off screen after detachment.
     fn drop(&mut self) {
         // With no UUID we still own the retained VirtualDisplay. Native
         // return_plan checks its vendor, model, active, mirror and overlap
@@ -201,6 +250,23 @@ mod tests {
         assert!(binding_matches(Some("current"), || Some("current".into())));
         assert!(!binding_matches(Some("current"), || None));
         assert!(!binding_matches(Some("current"), || Some("replacement".into())));
+    }
+
+    #[test]
+    fn a_late_windows_monitor_key_is_bound_to_its_exact_instance() {
+        const KEY: &str = r"\\?\DISPLAY#TEST001#5&abc&0&UID7#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let mut reads = 0;
+        let key = initial_key(
+            || {
+                reads += 1;
+                (reads == 6).then(|| KEY.to_owned())
+            },
+            || {},
+        );
+        assert_eq!(key.as_deref(), Some(KEY));
+        assert!(binding_matches(key.as_deref(), || Some(KEY.to_owned())));
+        assert!(!binding_matches(key.as_deref(), || Some(KEY.replace("UID7", "UID8"))));
+        assert!(!binding_matches(key.as_deref(), || None));
     }
 
     #[test]

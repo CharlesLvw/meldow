@@ -1,22 +1,22 @@
 //! One extended display's video track. Oink's authenticated link carries the SDP;
 //! only encrypted WebRTC media uses the peer connection's UDP sockets.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod native;
-#[cfg(target_os = "macos")]
-pub use native::{Sender, VideoCounters};
+#[cfg(any(target_os = "macos", windows))]
+pub use native::{Sender, VideoCounters, WindowSender};
 
-#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[cfg(all(any(target_os = "macos", windows), feature = "test-support"))]
 pub use native::EncodedInput;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod unavailable {
     use anyhow::{Result, bail};
     use oink_foundation::window_share::WindowGeometry;
     use std::sync::Arc;
 
     /// This platform can receive extended-display video in its WebView, but cannot
-    /// capture a source display through the macOS sender.
+    /// capture an extended display.
     #[derive(Debug)]
     pub struct Sender;
 
@@ -30,15 +30,15 @@ mod unavailable {
             _on_geometry: Arc<dyn Fn(WindowGeometry) + Send + Sync>,
             _on_error: Arc<dyn Fn(String) + Send + Sync>,
         ) -> Result<Self> {
-            bail!("window video capture is supported only on macOS")
+            bail!("window video capture is supported only on macOS and Windows")
         }
 
         pub async fn offer(&self) -> Result<String> {
-            bail!("window video capture is supported only on macOS")
+            bail!("window video capture is supported only on macOS and Windows")
         }
 
         pub async fn answer(&self, _sdp: String) -> Result<()> {
-            bail!("window video capture is supported only on macOS")
+            bail!("window video capture is supported only on macOS and Windows")
         }
 
         pub fn display_bounds(&self) -> Option<oink_foundation::window_share::WindowRect> {
@@ -46,16 +46,16 @@ mod unavailable {
         }
 
         pub fn resize(&self, _geometry: WindowGeometry) -> Result<()> {
-            bail!("window video capture is supported only on macOS")
+            bail!("window video capture is supported only on macOS and Windows")
         }
 
         pub fn set_frame_rate(&self, _fps: u32) -> Result<()> {
-            bail!("window video capture is supported only on macOS")
+            bail!("window video capture is supported only on macOS and Windows")
         }
 
         pub async fn close(&self) {}
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use unavailable::Sender;

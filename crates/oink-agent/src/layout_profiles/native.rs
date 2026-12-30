@@ -9,8 +9,11 @@ use crate::{
     api::{DeviceKey, ScreenKey},
     node::{Node, lock},
 };
-use oink_display::arrangement::{NativeConfiguration, NativeOrigin};
-use oink_foundation::{Point, Size};
+use oink_display::{
+    arrangement::{NativeConfiguration, NativeOrigin, snap},
+    layout::ScreenId,
+};
+use oink_foundation::{Point, Rect, Size};
 use oink_protocol::v1::{
     Message, RawValue as V, dto as d,
     schema::{WireDto, WireValue},
@@ -106,6 +109,34 @@ fn native_state(device: DeviceKey, observed: &NativeConfiguration) -> Result<Nat
             .collect(),
     })
 }
+/// The canvas does not show this computer's own virtual displays, so a request leaves them
+/// out. Each keeps its place, or takes the nearest one beside the screens as they will be.
+fn keep_virtual_displays(
+    native: &NativeConfiguration,
+    mut origins: Vec<NativeOrigin>,
+    ours: impl Fn(&str) -> bool,
+) -> Result<Vec<NativeOrigin>> {
+    for display in native.sources().filter(|d| ours(&d.key)) {
+        if origins.iter().any(|o| o.key == display.key) {
+            continue;
+        }
+        let mut rects = native
+            .sources()
+            .filter_map(|d| {
+                let next = origins.iter().find(|o| o.key == d.key)?.origin;
+                Some(Rect::new(next.x, next.y, d.bounds.w, d.bounds.h))
+            })
+            .collect::<Vec<_>>();
+        rects.push(display.bounds);
+        let origin = snap(&rects, rects.len() - 1, Point::new(display.bounds.x, display.bounds.y))
+            .map_err(|e| fail(ErrorCode::Disconnected, e.to_string()))?;
+        origins.push(NativeOrigin {
+            key: display.key.clone(),
+            origin,
+        });
+    }
+    Ok(origins)
+}
 pub fn visibility_patch(bits: &[Disabled]) -> V {
     V::Map(
         [(
@@ -180,7 +211,7 @@ impl Node {
             oink_display::DisplayError::Unsupported => fail(ErrorCode::Unsupported, "Native arrangement unavailable"),
             error => unavailable(error),
         })?;
-        let state = native_state(self.id().into(), &native).inspect_err(|error| {
+        let mut state = native_state(self.id().into(), &native).inspect_err(|error| {
             tracing::warn!(target: "oink_arrangement", operation = "native_state",
                 display_paths = native.displays.len(), %error, "native arrangement read failed");
         })?;
@@ -188,7 +219,20 @@ impl Node {
             .map_err(unavailable)?
             .publish_native_arrangement(state.token.clone())
             .map_err(unavailable)?;
+        // The token covers every display. Whoever asked for an arrangement compares the
+        // screens with the canvas.
+        state.screens.retain(|s| !self.own_virtual_display(&s.screen.display));
         Ok(state)
+    }
+    /// A virtual display that this program made here. The canvas does not show it.
+    fn own_virtual_display(&self, key: &str) -> bool {
+        self.link_config().is_ok_and(|config| {
+            let router = config.router_layout().load();
+            router
+                .topology
+                .topology()
+                .is_virtual_display(&ScreenId::new(self.id(), key))
+        })
     }
     pub(crate) fn receive_arrangement(&self, peer: DeviceKey, message: Message) {
         match message {
@@ -441,6 +485,7 @@ impl Node {
                 }
                 Some(binding.screen)
             };
+            let origins = keep_virtual_displays(&current, origins, |key| self.own_virtual_display(key))?;
             let target = current
                 .with_origins(&origins)
                 .map_err(|e| fail(ErrorCode::Disconnected, e.to_string()))?;
@@ -460,7 +505,19 @@ impl Node {
             // only re-enumerated actual geometry, never the requested origins.
             let observed = backend.displays().map_err(unavailable)?;
             config.initialize_displays(observed).map_err(unavailable)?;
-            result.map_err(|e| fail(ErrorCode::OsApplyFailed, e.to_string()))?;
+            // The system may hang an own virtual display a pixel away from the place it was
+            // given. Only the screens of the canvas have to stand as asked.
+            let canvas = |mut all: NativeConfiguration| {
+                all.displays.retain(|d| !self.own_virtual_display(&d.key));
+                all
+            };
+            if let Err(error) = result
+                && !backend
+                    .native_configuration()
+                    .is_ok_and(|now| canvas(now) == canvas(target))
+            {
+                return Err(fail(ErrorCode::OsApplyFailed, error.to_string()));
+            }
         }
         if !bits.is_empty() {
             lock(&self.inner.config)

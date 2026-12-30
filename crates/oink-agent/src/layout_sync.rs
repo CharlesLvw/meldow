@@ -65,15 +65,7 @@ impl crate::node::Node {
             .collect::<std::collections::BTreeSet<_>>()
         {
             let displays = self
-                .device_facts(device)
-                .and_then(|facts| facts.displays().ok())
-                .map(|facts| {
-                    facts
-                        .0
-                        .iter()
-                        .filter_map(crate::agent_api::display_fact)
-                        .collect::<Vec<_>>()
-                })
+                .canvas_displays(device)
                 .ok_or_else(|| crate::api::ApiError::Unavailable {
                     message: "Display facts are unavailable".into(),
                 })?;

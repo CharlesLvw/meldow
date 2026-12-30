@@ -59,7 +59,8 @@ export function presentScreens(
       ...screen,
       name: device?.name ?? screen.name,
       offline: device?.group === 'offline',
-      extension: extensions.get(screen) ?? undefined,
+      extension: extensions.get(screen)?.extension,
+      shows: extensions.get(screen)?.shows,
     };
   });
 }

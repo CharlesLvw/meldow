@@ -5,14 +5,18 @@ import { OinkProvider, Toaster, toast } from 'oink-ui';
 import { fingerprint } from '../api/identity';
 import type { Device } from '../devices/types';
 import { setLanguage } from '../i18n';
+import type { WindowSession } from '../window-share/types';
+import { useDisplayWorkspace } from '../window-share/useDisplayWorkspace';
 import { distinguishDevices, inventory } from './labels';
-import { DisplayAction, SharingMenu, WorkspaceHeading } from './Workspace';
+import { DisplayAction, SharingMenu, WorkspaceHeading, WorkspaceInspector } from './Workspace';
 import type { ComponentProps } from 'react';
 
 const commands = vi.hoisted(() => ({ pauseAll: vi.fn(), refresh: vi.fn(), grant: vi.fn(), query: vi.fn() }));
 vi.mock('../api/client', async original => ({ ...await original<typeof import('../api/client')>(),
   api: { pauseAll: commands.pauseAll, deviceCards: vi.fn(), requestPermission: commands.grant, permissions: vi.fn() } }));
-vi.mock('../api/store', () => ({ agent: { refresh: commands.refresh, query: commands.query } }));
+vi.mock('../api/store', () => ({ agent: { refresh: commands.refresh, query: commands.query, onEvent: () => () => {} } }));
+const share = vi.hoisted(() => ({ independentPeers: async () => [], directions: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: async () => [], access: async () => [] }));
+vi.mock('../window-share/api', () => ({ windowShare: share }));
 
 beforeAll(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
@@ -33,11 +37,14 @@ const devices = ['Desk', 'Studio', 'Studio', 'Notebook'].map((name, index) => ({
   os: index === 0 ? 'mac' : 'win', paused: false, canPause: true,
 })) as Device[];
 const [local, first, second, offline] = devices;
+const available = { state: 'available' } as const;
+const hidden = { state: 'not_offered' } as const;
 function state(): ComponentProps<typeof DisplayAction>['display'] {
   return {
-    role: 'source', live: { localDeviceId: local.id, sessions: [] }, status: new Map([[first.id, 'supported'], [second.id, 'supported']]),
+    independent: { peers: [], issue: undefined, host: undefined, sent: [], selected: null, select: vi.fn(), open: vi.fn(), waiting: false },
+    lookup: 'ready', live: { localDeviceId: local.id, sessions: [] }, shared: [], driverPrompt: null,
+    status: new Map([first, second].map(({ id }) => [id, { peer: id, give: available, show: hidden }])),
     active: new Set<string>(), start: vi.fn(), stop: vi.fn(), setAccess: vi.fn(), saving: null, pending: null, grants: [],
-    needsRecording: false,
   };
 }
 const action = (display: ReturnType<typeof state>, shown: Device[]) =>
@@ -46,45 +53,81 @@ it('uses a single click for one destination and an explicit choice for multiple 
   const display = state();
   const view = render(<OinkProvider defaultMotion="reduced"><DisplayAction display={display} devices={[local, first, offline]}/></OinkProvider>);
   fireEvent.click(screen.getByRole('button', { name: 'Extend display' }));
-  expect(display.start).toHaveBeenCalledExactlyOnceWith(first.id);
+  expect(display.start).toHaveBeenCalledExactlyOnceWith(first.id, 'give');
   const named = distinguishDevices(devices);
   expect(devices[1].name).toBe('Studio');
   expect(named[1].name).toBe('Studio · ' + fingerprint(first.id));
   view.rerender(<OinkProvider defaultMotion="reduced"><DisplayAction display={display} devices={named}/></OinkProvider>);
   fireEvent.click(screen.getByRole('button', { name: 'Extend display' }));
-  fireEvent.click(await screen.findByRole('menuitem', { name: named[2].name }));
-  expect(display.start).toHaveBeenLastCalledWith(second.id);
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Extend this desktop to ' + named[2].name }));
+  expect(display.start).toHaveBeenLastCalledWith(second.id, 'give');
   expect(display.start).toHaveBeenCalledTimes(2);
   expect(display.stop).not.toHaveBeenCalled();
 });
-it('answers a click that cannot open a display, and asks for screen recording first', async () => {
-  // No viewer is connected: the click says so, where it used to do nothing.
+it('explains how to connect a device and hides directions excluded by the backend', async () => {
   const waiting = { ...state(), status: new Map() };
   const view = render(action(waiting, [local, offline]));
   fireEvent.click(screen.getByRole('button', { name: 'Extend display' }));
-  expect(await screen.findByText('Connect a Windows computer to extend your Mac desktop to it.')).toBeTruthy();
+  expect(await screen.findByText('Connect another computer to choose where to extend the desktop.')).toBeTruthy();
   expect(waiting.start).not.toHaveBeenCalled();
-  // The missing permission comes first, with or without a viewer.
-  const title = 'The extended display needs the Screen Recording permission';
-  const blocked = { ...state(), needsRecording: true, status: new Map() };
-  view.rerender(action(blocked, [local, offline]));
+  const neither = new Map([[first.id, { peer: first.id, give: hidden, show: hidden }]]);
+  view.rerender(action({ ...waiting, status: neither }, [local, first]));
+  expect(screen.queryByRole('button', { name: 'Extend display' })).toBeNull();
+});
+it('lets the user choose which desktop to share even for a single peer', async () => {
+  const display = { ...state(), status: new Map([[first.id, { peer: first.id, give: available, show: available }]]) };
+  render(action(display, [local, first]));
   fireEvent.click(screen.getByRole('button', { name: 'Extend display' }));
-  expect(await screen.findByText(title)).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Grant permission' }));
+  expect(await screen.findByRole('menuitem', { name: 'Extend this desktop to Studio' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Show Studio’s extended desktop here' }));
+  expect(display.start).toHaveBeenCalledExactlyOnceWith(first.id, 'show');
+});
+it('keeps a single viewer request one click away', () => {
+  const display = { ...state(), status: new Map([[first.id, { peer: first.id, give: hidden, show: available }]]) };
+  render(action(display, [local, first]));
+  fireEvent.click(screen.getByRole('button', { name: 'Show desktop' }));
+  expect(display.start).toHaveBeenCalledExactlyOnceWith(first.id, 'show');
+});
+it('opens the local grant only for sending and explains the remote update independently', async () => {
+  share.directions.mockResolvedValue([{ peer: first.id, give: available,
+    show: { state: 'action_required', reason: 'update_required' } }]);
+  function Connected() {
+    const peers = [local, first];
+    const display = useDisplayWorkspace(true, 'mac', peers, [{ kind: 'screen_recording', state: 'NotGranted', required: false }]);
+    return action(display, peers);
+  }
+  render(<Connected/>);
+  const menu = () => screen.getByRole('button', { name: 'Extend display' });
+  await waitFor(() => expect(menu().getAttribute('aria-haspopup')).toBeTruthy());
+  fireEvent.click(menu());
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Show Studio’s extended desktop here' }));
+  expect(await screen.findByText('Update Meldow on Studio to use the extended display in this direction.')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Grant permission' })).toBeNull();
+  await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  fireEvent.click(menu());
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Extend this desktop to Studio' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Grant permission' }));
   expect(commands.grant).toHaveBeenCalledExactlyOnceWith('screen_recording');
   await waitFor(() => expect(commands.query).toHaveBeenCalledWith('permissions', expect.any(Function)));
-  await waitFor(() => expect(screen.queryByText(title)).toBeNull());
-  const ready = { ...state(), needsRecording: true };
-  view.rerender(action(ready, [local, first]));
-  fireEvent.click(screen.getByRole('button', { name: 'Extend display' }));
-  expect(await screen.findByText(title)).toBeTruthy();
-  for (const display of [blocked, ready]) expect(display.start).not.toHaveBeenCalled();
+  expect(share.start).not.toHaveBeenCalled();
+  expect(share.request).not.toHaveBeenCalled();
 });
 it('never stops the selected card in place of the actual viewer', () => {
   const display = { ...state(), active: new Set([second.id]) };
   render(<DisplayAction display={display} devices={distinguishDevices(devices)}/>);
   fireEvent.click(screen.getByRole('button', { name: /Stop extending/ }));
   expect(display.stop).toHaveBeenCalledExactlyOnceWith(second.id);
+});
+it('gives the ordinary hint while an extended display has no tile of its own', () => {
+  const quiet = devices.map(d => ({ ...d, speaker: { mode: 'unused' } })) as Device[];
+  const inspector = (session: Pick<WindowSession, 'state'>) => <WorkspaceInspector devices={quiet}
+    visible={[{ id: 'desk', name: 'Desk', x: 0, y: 0, w: 1920, h: 1080, wallpaper: 0 }]} selected={null} layout={null} profiles={null}
+    display={{ ...state(), live: { localDeviceId: local.id, sessions: [session as WindowSession] } }}
+    busy={false} onPick={vi.fn()} onModeChange={vi.fn()}/>;
+  const view = render(inspector({ state: 'connecting' }));
+  expect(screen.getByText('Connecting display')).toBeTruthy();
+  view.rerender(inspector({ state: 'ready' }));
+  expect(screen.getByText('Drag to arrange. Double-click to select a computer.')).toBeTruthy();
 });
 it('keeps local pause separate from the group command and shows each receipt', async () => {
   const onPause = vi.fn();

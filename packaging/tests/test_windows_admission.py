@@ -80,6 +80,25 @@ class WindowsAdmission(unittest.TestCase):
             name = rule.attrib['Name'].replace('$(var.ProductName)', identity['name'])
             self.assertIn(f'("{name}", {numbers[rule.attrib["Protocol"]]})', native)
 
+    def test_display_driver_uninstall_is_embedded_and_scoped_to_the_test_product(self):
+        directory = ROOT / 'packaging/windows'
+        script = (directory / 'DisplayDriver.ps1').read_text()
+        self.assertIn(r"SOFTWARE\MeldowTest\DisplayDriver".lower(), script.lower())
+        self.assertIn(r'DisplayDriver\VirtualDisplayDriver-x64.Driver.Only.zip', script)
+        self.assertNotIn(r"SOFTWARE\MeldowWorkspace\DisplayDriver".lower(), script.lower())
+        package = (directory / 'Package.wxs').read_text()
+        gated = re.findall(r'<\?if \$\(var.HasDisplayDriver\) = 1 \?>(.*?)<\?endif\?>', package, re.S)
+        self.assertEqual(len(gated), 2)
+        self.assertIn('Id="CleanupDisplayDriver"', gated[0])
+        self.assertIn('Action="CleanupDisplayDriver"', gated[1])
+        action = ET.parse(directory / 'Package.wxs').find('.//{*}CustomAction[@Id="CleanupDisplayDriver"]')
+        self.assertEqual((action.get('BinaryRef'), action.get('DllEntry'), action.get('Execute'), action.get('Impersonate')),
+                         ('InstallerCA', 'CleanupDisplayDriver', 'commit', 'no'))
+        source = (directory / 'InstallerCA.cpp').read_text()
+        cleanup = source.split('#ifdef HAS_DISPLAY_DRIVER', 1)[1].split('#endif', 1)[0]
+        self.assertIn('#include "display-driver-cleanup.h"', cleanup)
+        self.assertIn('cleanup_driver(install, DISPLAY_DRIVER_CLEANUP', cleanup)
+
     def test_microphone_progress_and_ownership_are_shared_only_by_this_installer_and_agent(self):
         identity = json.loads((ROOT / 'packaging/identity.json').read_text())
         win = identity['windows']

@@ -75,27 +75,32 @@ it('offers show all once any screen of the device is hidden', async () => {
   expect(handlers.onScreensHidden).toHaveBeenCalledWith('remote', false);
 });
 
-it('opens an extended display only for a peer with the extended-display capability', async () => {
+const available = { state: 'available' } as const;
+const hidden = { state: 'not_offered' } as const;
+const directions = { peer: 'remote', give: available, show: hidden };
+
+it('opens an extended display for an offered direction only', async () => {
   const onExtendScreen = vi.fn();
-  menu({ target: 'device:remote', onExtendScreen, extendScreenStatus: new Map([['remote', 'supported']]) });
-  fireEvent.click(await screen.findByRole('menuitem', { name: 'Open extended display' }));
-  expect(onExtendScreen).toHaveBeenCalledExactlyOnceWith('remote');
+  menu({ target: 'device:remote', onExtendScreen, extendScreenStatus: new Map([['remote', directions]]) });
+  expect(await items()).not.toContain('Show Remote’s extended desktop here');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Extend this desktop to Remote' }));
+  expect(onExtendScreen).toHaveBeenCalledExactlyOnceWith('remote', 'give');
 });
 
-it('tells an older peer to update instead of offering it an extended display', async () => {
+it('preserves both directions when a peer update is needed for one of them', async () => {
   const onExtendScreen = vi.fn();
-  menu({ target: 'device:remote', onExtendScreen, extendScreenStatus: new Map([['remote', 'unsupported']]) });
-  const item = await screen.findByRole('menuitem', { name: 'Open extended display (update Meldow on the viewing device)' });
-  expect(item.getAttribute('aria-disabled')).toBe('true');
-  fireEvent.click(item);
-  expect(onExtendScreen).not.toHaveBeenCalled();
-  expect(screen.getByRole('menuitem', { name: 'Input devices' })).toBeTruthy();
+  menu({ target: 'device:remote', onExtendScreen, extendScreenStatus: new Map([['remote', {
+    ...directions, show: { state: 'action_required', reason: 'update_required' },
+  }]]) });
+  expect(await screen.findByRole('menuitem', { name: 'Extend this desktop to Remote' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Show Remote’s extended desktop here' }));
+  expect(onExtendScreen).toHaveBeenCalledExactlyOnceWith('remote', 'show');
 });
 
 it('keeps a connecting extended display stoppable even when input sharing is paused', async () => {
   const onStopExtendScreen = vi.fn();
   menu({ target: 'device:remote', devices: [{ ...remote, paused: true }], onStopExtendScreen,
-    activeExtendedScreens: new Set(['remote']), extendScreenStatus: new Map([['remote', 'supported']]) });
+    activeExtendedScreens: new Set(['remote']), extendScreenStatus: new Map([['remote', directions]]) });
   const item = await screen.findByRole('menuitem', { name: 'Stop extended display' });
   expect(item.getAttribute('aria-disabled')).not.toBe('true');
   fireEvent.click(item);

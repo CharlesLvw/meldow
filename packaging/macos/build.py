@@ -21,7 +21,7 @@ from payload import copy_notices
 from report_manifest import write_manifest, image_identity
 from signing import private_run, select_identity, notarize, staple_and_validate, awake_for_signing
 from sparkle import prepare as prepare_sparkle, VERSION as SPARKLE_VERSION, SHA256 as SPARKLE_SHA256
-from localizations import DECLARATIONS, STRINGS, write_localizations
+from localizations import DECLARATIONS, fallback_strings, write_localizations
 from macos_imports import verify_imports
 from macos_launch_smoke import launch_smoke
 from macos_registration import temporary_registration
@@ -88,15 +88,16 @@ def assemble_base(app, binaries, version, build):
         CFBundleName=I['name'], CFBundleDisplayName=I['name'], CFBundlePackageType='APPL',
         **macos_version_fields(version, build),
         CFBundleIconFile='icon.icns', LSMinimumSystemVersion=I['macos_minimum'], LSUIElement=True,
-        NSHighResolutionCapable=True, NSHumanReadableCopyright=COPYRIGHT, **DECLARATIONS)
-    write_localizations(helper)
+        NSHighResolutionCapable=True, NSHumanReadableCopyright=COPYRIGHT, **DECLARATIONS,
+        **fallback_strings('helper'))
+    write_localizations(helper, 'helper')
     info = dict(CFBundleExecutable=b['backend'], CFBundleIdentifier=I['bundle_id'],
                 CFBundleName=I['name'], CFBundleDisplayName=I['name'], CFBundlePackageType='APPL',
                 **macos_version_fields(version, build), CFBundleIconFile='icon.icns',
                 LSMinimumSystemVersion=I['macos_minimum'], LSUIElement=True, NSHighResolutionCapable=True,
                 NSBonjourServices=[I['bonjour_service']], NSHumanReadableCopyright=COPYRIGHT, **DECLARATIONS)
-    info.update(STRINGS['en'])
-    write_localizations(app, permissions=True)
+    info.update(fallback_strings('host'))
+    write_localizations(app, 'host')
     copy_notices(resources)
     return helper, info, helper_info
 
@@ -208,8 +209,8 @@ def main():
         run('bash', ROOT / 'apps/audio-plugin/build.sh', plugin_build, a.source_tree_sha256)
         plugin_payload = resources / 'AudioPlugin'
         plugin_payload.mkdir()
-        plugin = plugin_payload / 'MeldowWorkspaceMicrophone.driver'
-        shutil.copytree(plugin_build / 'MeldowWorkspaceMicrophone.driver', plugin)
+        plugin = plugin_payload / 'MeldowTestMicrophone.driver'
+        shutil.copytree(plugin_build / 'MeldowTestMicrophone.driver', plugin)
         installer = plugin_payload / 'install.sh'
         installer.write_bytes(microphone_installer(a.team))
         installer.chmod(0o755)
@@ -241,8 +242,8 @@ def main():
         symbols = a.output / 'symbols.noindex'
         symbols.mkdir(exist_ok=True)
         symbol_images = [mac / b[role] for role in ('backend', 'agent', 'crash_collector', 'file_provider_manager')]
-        plugin_image = plugin / 'Contents/MacOS/MeldowWorkspaceMicrophone'
-        plugin_dsym = plugin_build / 'MeldowWorkspaceMicrophone.dSYM'
+        plugin_image = plugin / 'Contents/MacOS/MeldowTestMicrophone'
+        plugin_dsym = plugin_build / 'MeldowTestMicrophone.dSYM'
         run('xcrun', 'dsymutil', plugin_image, '-o', plugin_dsym)
         symbol_images.append(plugin_image)
         symbol_images += [helper / 'Contents/MacOS' / b['ui'], ext / 'Contents/MacOS' / b['file_provider_extension']]
@@ -325,7 +326,7 @@ def main():
                             '--preserve-metadata=identifier,entitlements', path)
                 private_run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', a.identity,
                     '--preserve-metadata=identifier,entitlements', framework)
-            sign(plugin, 'app.meldow.workspace.microphone.driver')
+            sign(plugin, 'app.meldow.test.microphone.driver')
             sign(ext, I['macos']['file_provider_id'], tmp / 'extension.plist')
             sign(mac / b['file_provider_manager'], I['bundle_id'], tmp / 'host.plist')
             sign(helper, I['macos']['ui_id'])

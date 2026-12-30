@@ -1,0 +1,42 @@
+[
+  {
+    "slot": 0,
+    "frames": 60,
+    "changed": 59,
+    "first_stripe": 218.0,
+    "minimum_stripe": 218.0,
+    "minimum_bw": 254.5,
+    "bytes": 137819,
+    "sha256": "304b4ec86c45618f24f4078e19d25206e42983744bd8672c2569dd0b0477f3dc"
+  },
+  {
+    "slot": 1,
+    "frames": 60,
+    "changed": 59,
+    "first_stripe": 217.0,
+    "minimum_stripe": 217.0,
+    "minimum_bw": 253.25,
+    "bytes": 182990,
+    "sha256": "d73c0d930cd530e07a5db318db39ccc672c0588a18f21eb6760fc90368515521"
+  },
+  {
+    "slot": 2,
+    "frames": 60,
+    "changed": 59,
+    "first_stripe": 218.0,
+    "minimum_stripe": 218.0,
+    "minimum_bw": 254.5,
+    "bytes": 193169,
+    "sha256": "772d9ddecedc27bba0043d5db6623e147cade498f9393c809d79f8eb3baeff94"
+  },
+  {
+    "slot": 3,
+    "frames": 60,
+    "changed": 59,
+    "first_stripe": 217.0,
+    "minimum_stripe": 217.0,
+    "minimum_bw": 253.25,
+    "bytes": 210808,
+    "sha256": "abd2f71401f75badfc4875b8021d1fb67475b4ff9a15521d84765576c377e0cc"
+  }
+]

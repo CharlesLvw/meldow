@@ -9,6 +9,7 @@ import type { ReceivedFilesCleanup } from '../api/types';
 import { api as backend, shell } from '../api/client';
 import { agent, useAgent } from '../api/store';
 import { MicrophoneInput } from './MicrophoneInput';
+import { DisplayDriverControl, displayDriverDescription } from './DisplayDriver';
 import { DeviceRoles } from './DeviceRoles';
 import { ScreenPointerGains } from './ScreenPointerGains';
 import { VirtualMicrophoneDescription, VirtualMicrophone, MicrophonePermission } from './VirtualMicrophone';
@@ -86,6 +87,14 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     const [logDraft,setLogDraft] = useState(prefs.logMaxMb);
     useEffect(()=>setLogDraft(prefs.logMaxMb),[prefs.logMaxMb]);
     const agentState = useAgent();
+    useEffect(() => {
+        if (!open || platform !== 'win') return;
+        // Both the search rail and the settings page use this snapshot. Older
+        // backends do not expose the driver interface.
+        void agent.refresh('displayDriver', backend.displayDriverStatus).catch(() => {
+            if (agent.get().displayDriver) agent.adopt('displayDriver', null);
+        });
+    }, [open, platform]);
     const { theme, setTheme, accent, setAccent, motion, setMotion } = useOink();
     const scroller = useRef<HTMLDivElement | null>(null);
     const uid = useId();
@@ -266,6 +275,7 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             case 'scrollInvertWin':
             case 'forwardWheelByLines':
             case 'forwardInjectedInput':
+            case 'computerUse':
             case 'takeForegroundOnLeave':
             case 'keepAwake':
             case 'pointerTrail':
@@ -369,9 +379,21 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
                                 return tr('不限制');
                             } }]}/>),
                 };
+            case 'windowDrag': return { node: <Select size="sm" aria-label={label} value={prefs.windowDrag} onChange={v => set('windowDrag', v as Prefs['windowDrag'])} options={[
+                {value:'key_at_edge',label:platform==='mac'?tr('拖到屏幕边缘，再按 ⌘ 或 Ctrl'):tr('拖到屏幕边缘，再按 Ctrl')},
+                {value:'key_held',label:platform==='mac'?tr('先按住右侧 ⌘ 或 Ctrl 再拖'):tr('先按住右侧 Ctrl 再拖')},
+                {value:'push',label:tr('不按键，顶住屏幕边缘半秒')},
+            ]}/> };
             case 'screenPointerGains': return { node: <ScreenPointerGains/>, panel: true };
             case 'pointerGain':
                 return { node: <GainControl label={label} value={prefs.pointerGain} onChange={(v) => set('pointerGain', v)} onCommit={(v) => onLog(tr('被控时指针速度增益 → {0}x', v.toFixed(2)))}/> };
+            case 'displayDriver': {
+                const status = agentState.displayDriver;
+                return status ? {
+                    desc: hl(displayDriverDescription(status), query),
+                    node: <DisplayDriverControl status={status}/>,
+                } : { node: null };
+            }
             case 'virtualMicrophone': return {desc:<VirtualMicrophoneDescription windows={platform==='win'}/>,node:<VirtualMicrophone windows={platform==='win'} active={open}/>};
             case 'microphoneInput': return {node:<MicrophoneInput/>};
             case 'microphonePermission': return {node:<MicrophonePermission/>};

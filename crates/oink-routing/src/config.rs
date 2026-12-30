@@ -52,6 +52,19 @@ pub enum ButtonHandoff {
     Allow,
 }
 
+/// How a person says that a window, dragged against an edge, goes to the computer behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowDrag {
+    /// Push the window against the edge, then press Command or Control.
+    #[default]
+    KeyAtEdge,
+    /// Hold the right Command or Control key from before the drag on.
+    KeyHeld,
+    /// Keep pushing against the edge for a moment.
+    Push,
+}
+
 /// Existing focus-handoff confirmation window's lower bound (milliseconds).
 /// The serialized heartbeat name is retained; actual link liveness uses network's
 /// fixed 500 ms Pulse / 2 s timeout. Accepted focus changes confirm immediately,
@@ -119,6 +132,8 @@ pub struct RoutingSettings {
     pub dnd: bool,
     /// 拖放推边距离占离开屏幕对角线的比例（本机点 / 像素）。
     pub dnd_push_fraction: f64,
+    /// Source-local; never published to peers.
+    pub window_drag: WindowDrag,
     /// Length on each adjacent edge reserved for an active corner, in physical screen diagonals.
     pub edge_resistance_corner_fraction: f64,
     /// Platform damping profile and optional manual edge segments.
@@ -162,6 +177,7 @@ impl Default for RoutingSettings {
             wake_displays_on_input: true,
             dnd: true,
             dnd_push_fraction: 0.024,
+            window_drag: WindowDrag::default(),
             edge_resistance_corner_fraction: 0.005,
             damping: Default::default(),
             cursor_trail: true,

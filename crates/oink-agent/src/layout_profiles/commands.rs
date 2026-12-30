@@ -430,9 +430,7 @@ impl Node {
                     .iter()
                     .map(|p| {
                         let displays = self
-                            .device_facts(p.device.0)
-                            .and_then(|f| f.displays().ok())
-                            .map(|facts| facts.0.iter().filter_map(crate::agent_api::display_fact).collect())
+                            .canvas_displays(p.device.0)
                             .ok_or_else(|| unavailable("Display facts are unavailable"))?;
                         Ok((p.device.0, displays))
                     })

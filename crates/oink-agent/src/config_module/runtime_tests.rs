@@ -956,6 +956,54 @@ async fn concurrent_owner_display_observations_survive_a_whole_layout_lww_winner
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_virtual_display_is_a_fact_and_never_enters_the_canvas() {
+    let nodes = start(same_group(2)).await;
+    assert!(until(|| ready(&nodes)).await);
+    let (source, viewer) = (&nodes[0].group, &nodes[1].group);
+    let own = ScreenId::new(nodes[0].identity.id(), "own");
+    let desk = ScreenId::new(nodes[1].identity.id(), "desk");
+    let mut extended = display("own");
+    extended.is_primary = false;
+    extended.bounds.x = 800.;
+    viewer.initialize_displays(vec![display("desk")]).unwrap();
+    source.place_virtual_display("own".into(), None);
+    source.initialize_displays(vec![display("main"), extended]).unwrap();
+    assert!(
+        until(|| {
+            let (a, b) = (source.applied(), viewer.applied());
+            a.version == b.version && a.layout.screens.len() == 2 && a.layout.screen(&own).is_none()
+        })
+        .await
+    );
+    // Its facts and its native displays still name it.
+    assert_eq!(source.local_facts().displays().unwrap().0.len(), 2);
+    assert_eq!(source.local_displays().displays.len(), 2);
+    let router = source.router_layout().load();
+    assert!(router.topology.topology().is_virtual_display(&own));
+    assert!(router.topology.topology().screen(&own).is_none());
+
+    let version = source.applied().version.clone();
+    source.place_virtual_display("own".into(), Some(desk.clone()));
+    assert!(
+        until(|| {
+            let router = source.router_layout().load();
+            let topology = router.topology.topology();
+            topology.shown_on(&own) == Some(&desk)
+                && topology.screen(&own).map(|s| s.rect) == topology.screen(&desk).map(|s| s.rect)
+        })
+        .await
+    );
+    assert_eq!(
+        source.applied().version,
+        version,
+        "only the router of its computer knows"
+    );
+    let router = viewer.router_layout().load();
+    assert!(!router.topology.topology().is_virtual_display(&own));
+    stop(&nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_submit_after_link_loss_is_closed_and_no_code_state_resumes() {
     let nodes = start(fresh(2)).await;
     let id = request(&nodes[0], &nodes[1], [1; 16]).await;

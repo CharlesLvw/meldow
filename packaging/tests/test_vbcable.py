@@ -88,3 +88,12 @@ class VBCableBundle(unittest.TestCase):
                 (root / 'File/archive').write_bytes(b'modified')
                 with self.assertRaisesRegex(RuntimeError, 'archive hash mismatch'):
                     V.verify_extracted(manifest, root)
+
+    def test_display_driver_embeds_the_same_uninstall_entrypoint_with_its_own_symbol(self):
+        import re
+        script = "Write-Output 'done'\n"
+        header = V.cleanup_header(script, 'DISPLAY_DRIVER_CLEANUP')
+        self.assertIn('char DISPLAY_DRIVER_CLEANUP[]', header)
+        self.assertNotIn('MICROPHONE_CLEANUP', header)
+        raw = bytes(int(value, 16) for value in re.findall(r'\\x([0-9a-f]{2})', header))
+        self.assertEqual(raw, ("$Action='uninstall';$Cleanup=$true;\n" + script).encode('utf-8'))

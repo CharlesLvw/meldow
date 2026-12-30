@@ -24,7 +24,7 @@
                       Name="$(var.RunValue)" Type="raw" />
     </Property>
     <SetProperty Id="OinkLogin" Action="DefaultLoginChoice" Value="1" Before="OinkWelcomeDlg" Sequence="ui"
-                 Condition="UILevel = 5 AND NOT Installed AND (NOT WIX_UPGRADE_DETECTED OR OINK_SAVED_LOGIN)" />
+                 Condition="UILevel = 5 AND NOT Installed AND OINK_SAVED_LOGIN" />
     <Property Id="OINK_SAVED_DESKTOP">
       <RegistrySearch Id="SavedDesktopChoice" Root="HKLM" Key="$(var.RegistryKey)"
                       Name="DesktopShortcut" Type="raw" Bitness="always64" />
@@ -167,6 +167,9 @@
     <CustomAction Id="CheckInstallPath" BinaryRef="InstallerCA" DllEntry="CheckInstallPath" Execute="immediate" Return="check" />
     <CustomAction Id="CheckProtectedState" BinaryRef="InstallerCA" DllEntry="CheckProtectedState" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="CheckQuiescence" BinaryRef="InstallerCA" DllEntry="CheckQuiescence" Execute="deferred" Impersonate="no" Return="check" />
+    <?if $(var.HasDisplayDriver) = 1 ?>
+    <CustomAction Id="CleanupDisplayDriver" BinaryRef="InstallerCA" DllEntry="CleanupDisplayDriver" Execute="commit" Impersonate="no" Return="ignore" />
+    <?endif?>
     <CustomAction Id="CleanupMicrophone" BinaryRef="InstallerCA" DllEntry="CleanupMicrophone" Execute="commit" Impersonate="no" Return="ignore" />
     <CustomAction Id="CleanupUserData" BinaryRef="InstallerCA" DllEntry="CleanupUserData" Execute="commit" Impersonate="no" Return="ignore" />
     <CustomAction Id="CleanupMaintenance" BinaryRef="InstallerCA" DllEntry="CleanupMaintenance" Execute="commit" Impersonate="no" Return="ignore" />
@@ -208,6 +211,9 @@
       <Custom Action="CheckQuiescence" After="StopServices" />
       <!-- Commit-only: never destroy user data if MSI rolls back. Cloud Files
            unregister happens inside this action before deleting any data tree. -->
+      <?if $(var.HasDisplayDriver) = 1 ?>
+      <Custom Action="CleanupDisplayDriver" Before="CleanupMicrophone" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <?endif?>
       <Custom Action="CleanupMicrophone" Before="CleanupUserData" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupUserData" Before="CleanupMaintenance" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupMaintenance" Before="InstallFinalize" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

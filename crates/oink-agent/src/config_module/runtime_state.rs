@@ -207,7 +207,7 @@ impl Owner {
             &layout,
             self.identity.id(),
             &members,
-            &self.displays,
+            &self.canvas_displays(),
             &self.detached,
             now_ms(),
         )
@@ -376,12 +376,18 @@ impl Owner {
                 .collect()
         };
         let version = register.version().map_err(internal)?;
+        let mut effective = layout.effective(&owners);
+        for display in &self.displays {
+            if let Some(monitor) = self.virtual_displays.get(&display.key) {
+                effective.place_virtual_display(self.identity.id(), display, monitor.as_ref(), &owners);
+            }
+        }
         let router = RouterLayout {
             group: self.state.roster().anchor().group,
             version: version.clone(),
             layout: layout.clone(),
             owners: owners.clone(),
-            topology: TopologyLayout::from_effective(&layout.effective(&owners), |d| devices.contains(d)),
+            topology: TopologyLayout::from_effective(&effective, |d| devices.contains(d)),
             devices,
         };
         let pause_changed = {
@@ -718,7 +724,7 @@ impl Owner {
             &before,
             self.identity.id(),
             &members,
-            &displays,
+            &self.canvas_displays(),
             &self.detached,
             now_ms(),
         )
@@ -751,6 +757,21 @@ impl Owner {
         self.publish()?;
         self.shared.emit(ConfigChange::LocalDisplays);
         Ok(())
+    }
+    pub(crate) fn place_virtual_display(&mut self, key: String, monitor: Option<ScreenId>) {
+        if self.virtual_displays.get(&key) != Some(&monitor) {
+            self.virtual_displays.insert(key, monitor);
+            let _ = self.publish();
+        }
+    }
+    /// The displays that belong on the shared canvas. Our own virtual displays are shown
+    /// on a monitor that is already there; a place of their own would be a second one.
+    fn canvas_displays(&self) -> Vec<DisplayInfo> {
+        self.displays
+            .iter()
+            .filter(|d| !self.virtual_displays.contains_key(&d.key))
+            .cloned()
+            .collect()
     }
     pub(crate) fn publish_displays(&mut self) -> ApiResult<()> {
         self.observe_display_facts()?;

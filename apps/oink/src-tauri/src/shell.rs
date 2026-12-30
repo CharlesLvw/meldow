@@ -2,6 +2,8 @@
 use std::sync::Mutex;
 
 use oink_agent::backend::PanelAnchor;
+#[cfg(any(windows, test))]
+use oink_foundation::window_share::{ViewerSize, WindowRect};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::shell_policy::{Activation, OpenTrigger, PANEL_HEIGHT, PANEL_WIDTH, View, panel_bounds};
@@ -76,7 +78,7 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
             let result = result.map_err(|error| error.to_string());
             if let Err(error) = &result {
                 tracing::error!(view = label, %error, "could not open product window");
-                crate::viewer::creation_failed(&handle, &label);
+                crate::viewer::remove(&handle, &label);
             }
             if let Some(reply) = reply {
                 let _ = reply.send(result);
@@ -279,7 +281,7 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
     // App URLs preserve the query in both devUrl and the embedded asset protocol.
     let path = format!("index.html?view={}", view.label());
     let builder = WebviewWindowBuilder::new(app, view.label(), WebviewUrl::App(path.into()))
-        .title("Meldow")
+        .title("Meldow Test")
         .initialization_script(crate::app::ERROR_REPORTER)
         .initialization_script(crate::system_locale::initialization_script());
     #[cfg(windows)]
@@ -287,25 +289,180 @@ fn builder(app: &AppHandle, view: View) -> WebviewWindowBuilder<'_, tauri::Wry, 
     builder
 }
 
-fn viewer_title(window: &str, source: &str) -> String {
+pub(crate) fn viewer_title(window: &str, source: &str) -> String {
     const SUFFIX: &str = " — Meldow";
     // Identifying the source comes first when several displays are open.
-    let mut title: String = format!("{source} · {window}")
-        .chars()
-        .take(160 - SUFFIX.chars().count())
-        .collect();
+    let title = if source.trim().is_empty() {
+        window.to_owned()
+    } else if window.trim().is_empty() || window == source {
+        source.to_owned()
+    } else {
+        format!("{source} · {window}")
+    };
+    let mut title: String = title.chars().take(160 - SUFFIX.chars().count()).collect();
     title.push_str(SUFFIX);
     title
 }
 
 pub(crate) fn extended_display_title(source: &str, language: oink_agent::config::UiLanguage) -> String {
-    use oink_agent::config::UiLanguage;
-    let label = match language {
-        UiLanguage::Auto => return extended_display_title(source, crate::system_locale::auto_language()),
-        UiLanguage::English => "Extended display",
-        UiLanguage::SimplifiedChinese => "扩展屏",
+    let language = match language {
+        oink_agent::config::UiLanguage::Auto => crate::system_locale::auto_language(),
+        chosen => chosen,
     };
-    viewer_title(label, source)
+    viewer_title(&oink_agent::native_controls::extended_display(source, language), "")
+}
+
+/// Size an application viewer in physical pixels, including its toolbar but
+/// excluding the OS frame. Leave the title bars accessible when opening
+/// several large windows together. The desktop position is local to Windows.
+#[cfg(any(windows, test))]
+pub(crate) fn app_placement(
+    slot: usize,
+    picture: (u32, u32),
+    work: (u32, u32),
+    frame: (u32, u32),
+    scale: f64,
+) -> ((u32, u32), (u32, u32)) {
+    let pixels = |css: f64| (css * scale).round() as u32;
+    let bar = pixels(44.);
+    let room = (work.0.saturating_sub(frame.0), work.1.saturating_sub(frame.1));
+    // If the original pixels fit, reduce the offset before shrinking the image.
+    let fits = picture.0 <= room.0 && picture.1 <= room.1.saturating_sub(bar);
+    let step = |available: u32, original: u32, minimum: u32| {
+        let reserve = if fits { original.max(minimum) } else { minimum };
+        pixels(28.).min(available.saturating_sub(reserve) / 3)
+    };
+    let dx = step(room.0, picture.0, pixels(320.));
+    let dy = step(room.1, picture.1 + bar, pixels(240.));
+    let width = room.0 - 3 * dx;
+    let height = room.1 - 3 * dy;
+    let fit = (f64::from(width) / f64::from(picture.0.max(1)))
+        .min(f64::from(height.saturating_sub(bar)) / f64::from(picture.1.max(1)))
+        .min(1.);
+    let client = (
+        ((f64::from(picture.0) * fit).round() as u32)
+            .max(pixels(320.))
+            .min(width),
+        ((f64::from(picture.1) * fit).round() as u32 + bar)
+            .max(pixels(240.))
+            .min(height),
+    );
+    let column = (slot % 4) as u32;
+    let row = ((slot % 4 + slot / 4) % 4) as u32;
+    (
+        client,
+        ((width - client.0) / 2 + dx * column, (height - client.1) / 2 + dy * row),
+    )
+}
+
+/// How large the picture opens for a window from another computer to keep its
+/// size: that computer fits the window to the picture, at the density it
+/// chooses for this monitor. The first pictures may have another density.
+#[cfg(any(windows, test))]
+pub(crate) fn app_picture(source: WindowRect, monitor: (u32, u32), scale: f64) -> (u32, u32) {
+    let viewer = ViewerSize {
+        width: monitor.0,
+        height: monitor.1,
+        scale,
+        refresh_hz: 0,
+    };
+    let density = f64::from(viewer.display_mode(true).density);
+    (
+        (source.width * density).round() as u32,
+        (source.height * density).round() as u32,
+    )
+}
+
+#[cfg(windows)]
+fn place_app_window(window: &tauri::WebviewWindow, slot: usize, source: WindowRect) -> tauri::Result<()> {
+    let monitor = window
+        .cursor_position()
+        .ok()
+        .and_then(|point| window.monitor_from_point(point.x, point.y).ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return Ok(()) };
+    let work = monitor.work_area();
+    let client = window.inner_size()?;
+    let outer = window.outer_size()?;
+    let scale = monitor.scale_factor();
+    let relative = scale / window.scale_factor()?;
+    let border = |out: u32, inside: u32| (f64::from(out.saturating_sub(inside)) * relative).round() as u32;
+    let (size, offset) = app_placement(
+        slot,
+        app_picture(source, (monitor.size().width, monitor.size().height), scale),
+        (work.size.width, work.size.height),
+        (border(outer.width, client.width), border(outer.height, client.height)),
+        scale,
+    );
+    if size.0 > 0 && size.1 > 0 {
+        window.set_position(tauri::PhysicalPosition::new(
+            work.position.x.saturating_add_unsigned(offset.0),
+            work.position.y.saturating_add_unsigned(offset.1),
+        ))?;
+        window.set_size(tauri::PhysicalSize::new(size.0, size.1))?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IconWindow {
+    id: u32,
+    pid: i32,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct WindowIcon {
+    id: u32,
+    pid: i32,
+    png_base64: String,
+}
+
+fn picker_icons(windows: Vec<IconWindow>, read: impl Fn(u32, i32) -> Option<String>) -> Vec<WindowIcon> {
+    if windows.len() > 8 {
+        return vec![];
+    }
+    windows
+        .into_iter()
+        .filter(|w| w.id != 0 && w.id != u32::MAX && w.pid > 0)
+        .filter_map(|IconWindow { id, pid }| {
+            Some(WindowIcon {
+                id,
+                pid,
+                png_base64: read(id, pid)?,
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub(crate) async fn independent_window_icons(
+    window: tauri::WebviewWindow,
+    windows: Vec<IconWindow>,
+) -> Vec<WindowIcon> {
+    if window.label() != "main" || !option_env!("OINK_RELEASE_VERSION").is_some_and(|v| v.ends_with("-test")) {
+        return vec![];
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        picker_icons(windows, |id, pid| {
+            oink_video::capture::application_icon_png(id, pid, 64)
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[test]
+fn application_icons_only_resolve_valid_local_batches_and_skip_lost_windows() {
+    let w = |id| IconWindow { id, pid: 7 };
+    assert!(picker_icons((1..=9).map(w).collect(), |_, _| panic!()).is_empty());
+    let result = picker_icons(vec![w(0), w(1), w(2), w(u32::MAX)], |id, pid| {
+        assert_eq!(pid, 7);
+        assert!((1..=2).contains(&id));
+        (id == 2).then(|| "png".to_string())
+    });
+    assert_eq!(result.len(), 1);
+    assert_eq!((result[0].id, result[0].pid), (2, 7));
 }
 
 fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
@@ -316,17 +473,29 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
     let Some(session) = crate::viewer::preparing(app, label, generation) else {
         return Ok(());
     };
+    // The backend starts a process for a viewer in the background unless the
+    // person asked for that display on this computer, or dragged the window here.
+    let own_process = crate::viewer::own_process(app);
+    let activation = if own_process && !std::env::args().any(|arg| arg == "--background") {
+        Activation::User
+    } else {
+        Activation::Background
+    };
     app.state::<Shell>()
         .activation
         .lock()
         .unwrap()
-        .insert(label.to_owned(), Activation::Background);
+        .insert(label.to_owned(), activation);
     #[cfg(target_os = "macos")]
     {
         crate::app_icon::dock(app, true);
         app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
     }
-    let title = viewer_title(&session.source_window.title, &session.source_window.app_name);
+    let title = if session.display {
+        extended_display_title(&session.source_window.app_name, oink_agent::config::UiLanguage::Auto)
+    } else {
+        viewer_title(&session.source_window.title, &session.source_window.app_name)
+    };
     let width = (session.geometry.width as f64).clamp(480.0, 1280.0);
     let height =
         (width * session.geometry.height as f64 / session.geometry.width.max(1) as f64 + 44.0).clamp(320.0, 900.0);
@@ -336,18 +505,54 @@ fn create_viewer(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .min_inner_size(320.0, 240.0)
         // A narrow screen, such as an upright one, is smaller than the picture.
         .prevent_overflow()
-        .center()
         .visible(false)
         .focused(false)
         .decorations(true)
+        // Two processes must not share one store on disk.
+        .incognito(own_process)
         .initialization_script(crate::app::ERROR_REPORTER)
         .initialization_script(crate::system_locale::initialization_script())
         .initialization_script(format!(
             "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});"
         ));
+    let slot = crate::viewer::placement_index(app, label);
+    let builder = if slot.is_some() {
+        builder.background_color(tauri::window::Color(32, 33, 37, 255))
+    } else {
+        builder
+    };
+    // Tauri's default visible title bar extends the backing view underneath
+    // the title. WebKit subtracts that area but the native video cannot.
+    #[cfg(target_os = "macos")]
+    let builder = if slot.is_some() {
+        builder.title_bar_style(tauri::TitleBarStyle::Transparent)
+    } else {
+        builder.center()
+    };
     #[cfg(windows)]
-    let builder = builder.data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+    let builder = builder
+        .center()
+        .data_directory(oink_foundation::paths::data_dir().join("WebView2"));
+    // The person waits for this one under their pointer. It is shown there as
+    // soon as it exists, before its page is ready.
+    crate::viewer::held::follow(app, label, &session);
+    #[cfg(windows)]
+    let builder = if session.dragged() {
+        builder.window_classname(crate::viewer::held::window_class(label))
+    } else {
+        builder
+    };
     let window = builder.build()?;
+    if let Some(slot) = slot {
+        #[cfg(target_os = "macos")]
+        crate::viewer::macos::prepare_application(&window, slot, session.geometry.rect);
+        #[cfg(windows)]
+        if !session.dragged()
+            && let Err(error) = place_app_window(&window, slot, session.geometry.rect)
+        {
+            tracing::warn!(%error, "could not position application window on the selected monitor");
+        }
+    }
     #[cfg(windows)]
     return finish_normal_windows(app, window, true, false);
     #[cfg(target_os = "macos")]
@@ -508,6 +713,9 @@ fn finish_normal_windows(
     on_ui(app, move || {
         crate::cursor_dispatch_windows::prepare(&window)?;
         crate::redraw_windows::prepare(&window)?;
+        if created {
+            crate::viewer::own_button(&handle, &window);
+        }
         // Win32 child creation and subclassing require the owning UI thread.
         if prepare_main {
             crate::main_window_windows::prepare(&window)?;
@@ -529,14 +737,21 @@ fn finish_normal_windows(
 }
 
 fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    // First, because a viewer that hung on the pointer may have the focus already.
+    #[cfg(windows)]
+    crate::app_icon::prepare_window(_app, window);
     // Startup, retained ShowWindow and LaunchServices Reopen can request the
     // same view. Restore only when needed; an already focused window needs no
     // further activation (and no second initial reveal).
     if window.is_visible()? && window.is_focused()? {
         return Ok(());
     }
-    #[cfg(windows)]
-    crate::app_icon::prepare_window(_app, window);
+    #[cfg(target_os = "macos")]
+    if crate::viewer::macos::reveal_application(_app, window) {
+        // For the same reason as below.
+        crate::app_icon::dock(_app, true);
+        return Ok(());
+    }
     #[cfg(not(windows))]
     window.unminimize()?;
     #[cfg(target_os = "macos")]
@@ -546,26 +761,29 @@ fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
         native.setIgnoresMouseEvents(false);
         native.setAlphaValue(1.0);
     }
+    let activation = _app
+        .state::<Shell>()
+        .activation
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .copied()
+        .unwrap_or(Activation::Background);
     #[cfg(windows)]
-    {
-        let activation = _app
-            .state::<Shell>()
-            .activation
-            .lock()
-            .unwrap()
-            .get(window.label())
-            .copied()
-            .unwrap_or(Activation::Background);
-        show_windows(window, activation)?;
-    }
+    show_windows(window, activation)?;
     #[cfg(not(windows))]
     window.show()?;
     #[cfg(target_os = "macos")]
     {
         if crate::viewer::registered(_app, window.label()) {
+            // The Dock can miss an icon that is set before it knows the application,
+            // and this window may never get the focus that sets it again.
+            crate::app_icon::dock(_app, true);
             // Remote sharing creates a visible receiver without stealing focus
             // from the user's current local application.
-            return Ok(());
+            if activation == Activation::Background {
+                return Ok(());
+            }
         }
         // AppKit activation and all native preparation stay on its main thread.
         let mtm = objc2::MainThreadMarker::new().expect("normal window on main thread");
@@ -596,7 +814,7 @@ fn show_windows(window: &tauri::WebviewWindow, activation: Activation) -> tauri:
     Ok(())
 }
 
-fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+pub(crate) fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     #[cfg(windows)]
     {
         // Tao's set_focus falls back to injecting Alt down/up when Windows
@@ -619,10 +837,11 @@ fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 pub fn sync_activation(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
-        let normal = app
-            .webview_windows()
-            .keys()
-            .any(|label| View::from_label(label).is_some_and(View::normal) || crate::viewer::registered(app, label));
+        // A viewer also counts while its window is still being made.
+        let normal = crate::viewer::busy(app)
+            || app.webview_windows().keys().any(|label| {
+                View::from_label(label).is_some_and(View::normal) || crate::viewer::registered(app, label)
+            });
         let policy = if normal {
             tauri::ActivationPolicy::Regular
         } else {
@@ -715,15 +934,61 @@ fn extended_display_titles_use_the_viewing_devices_language() {
         (UiLanguage::English, "Extended display"),
         (UiLanguage::SimplifiedChinese, "扩展屏"),
     ] {
-        assert_eq!(
-            extended_display_title("工作室 Mac", language),
-            format!("工作室 Mac · {label} — Meldow")
-        );
+        for source in ["工作室 Mac", "Office PC"] {
+            assert_eq!(
+                extended_display_title(source, language),
+                format!("{source} · {label} — Meldow")
+            );
+        }
+        assert_eq!(extended_display_title("  ", language), format!("{label} — Meldow"));
     }
     assert_eq!(
         extended_display_title("Studio", UiLanguage::Auto),
         extended_display_title("Studio", crate::system_locale::auto_language())
     );
+}
+
+#[test]
+fn application_windows_preserve_pixels_and_cascade_in_the_work_area() {
+    let position = |slot, picture| app_placement(slot, picture, (2560, 1392), (24, 58), 1.5);
+    let offsets: std::collections::HashSet<_> = (0..oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS)
+        .map(|i| position(i, (1280, 720)).1)
+        .collect();
+    assert_eq!(offsets.len(), oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS);
+    let (size, initial) = position(0, (1280, 720));
+    assert_eq!(size, (1280, 720 + 66));
+    assert_eq!(app_placement(3, (1280, 720), (1440, 865), (16, 39), 1.0).0, (1280, 764));
+    let (next_size, next) = position(1, (1280, 720));
+    assert_eq!(next_size, size);
+    assert_eq!(next, (initial.0 + 42, initial.1 + 42));
+    for slot in 0..4 {
+        let ((w, h), (x, y)) = position(slot, (3840, 2160));
+        assert!(x + w + 24 <= 2560 && y + h + 58 <= 1392);
+        assert!((f64::from(w) / f64::from(h - 66) - 16. / 9.).abs() < 0.002);
+    }
+    assert_eq!(app_placement(3, (3840, 2160), (480, 360), (12, 38), 2.).0, (468, 322));
+}
+
+#[test]
+fn a_window_from_another_computer_opens_as_large_as_it_is_there() {
+    let source = WindowRect {
+        x: 40.,
+        y: 60.,
+        width: 1200.,
+        height: 800.,
+    };
+    let picture = |monitor, scale| app_picture(source, monitor, scale);
+    assert_eq!(picture((3840, 2160), 1.25), (1200, 800));
+    // For a larger scale the other computer sends two pixels for each point.
+    assert_eq!(picture((3840, 2160), 1.5), (2400, 1600));
+    let opened = app_placement(0, picture((3840, 2160), 1.5), (3840, 2088), (22, 56), 1.5).0;
+    assert_eq!(opened, (2400, 1600 + 66));
+}
+
+#[test]
+fn application_titles_omit_empty_and_repeated_names() {
+    assert_eq!(viewer_title("", "TextEdit"), "TextEdit — Meldow");
+    assert_eq!(viewer_title("Notes", "Notes"), "Notes — Meldow");
 }
 
 #[cfg(all(test, windows))]

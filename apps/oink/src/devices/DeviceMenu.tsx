@@ -12,7 +12,7 @@ import { faultReason, screenValue } from './data';
 import type { ShareKind, ShareValue } from './data';
 import type { IncomingRequest, Peer } from '../pairing/data';
 import type { DisplayAccess } from '../window-share/api';
-import { extendScreenLabel, type ExtendScreenStatus } from '../window-share/extendScreen';
+import { extendScreenLabel, offeredDirections, type DisplayDirection, type DisplayDirections } from '../window-share/extendScreen';
 type Ctx = {
     kind: 'device' | 'screen' | 'tray' | 'request' | 'nearby';
     id: string;
@@ -145,14 +145,16 @@ export interface SideContextMenuProps {
     onPause: (id: string, paused: boolean) => void;
     onLeave: (id: string) => void;
     onEditAddress: (id: string) => void;
-    displayRole?: 'source' | 'viewer';
     displayAccess?: readonly DisplayAccess[];
     displayAccessSaving?: string | null;
     onDisplayAccess?: (access: DisplayAccess) => void;
-    onExtendScreen?: (id: string) => void;
+    onExtendScreen?: (id: string, direction: DisplayDirection) => void;
+    windowPeers?: readonly string[];
+    onWindows?: (id: string) => void;
+    hostingWindows?: boolean;
     onStopExtendScreen?: (id: string) => void;
     activeExtendedScreens?: ReadonlySet<string>;
-    extendScreenStatus?: ReadonlyMap<string, ExtendScreenStatus>;
+    extendScreenStatus?: ReadonlyMap<string, DisplayDirections>;
     onShowWindow: () => void;
     onAbout: () => void;
     onQuit: () => void;
@@ -165,7 +167,7 @@ export interface SideContextMenuProps {
     children: ReactNode;
     standalone?: boolean;
 }
-export function SideContextMenu({ devices, screens = [], onHideScreen, onScreensHidden, screenEditPending, requests, nearby, onShare, onMicrophone, onGrantPermission, onGameMode, onPause, onLeave, onEditAddress, onExtendScreen, onStopExtendScreen, activeExtendedScreens, extendScreenStatus, displayRole, displayAccess, displayAccessSaving, onDisplayAccess, onShowWindow, onAbout, onQuit, onAccept, onReject, onPair, onBlock, onOpenChange, children, standalone = false }: SideContextMenuProps) {
+export function SideContextMenu({ devices, screens = [], onHideScreen, onScreensHidden, screenEditPending, requests, nearby, onShare, onMicrophone, onGrantPermission, onGameMode, onPause, onLeave, onEditAddress, onExtendScreen, windowPeers, onWindows, hostingWindows, onStopExtendScreen, activeExtendedScreens, extendScreenStatus, displayAccess, displayAccessSaving, onDisplayAccess, onShowWindow, onAbout, onQuit, onAccept, onReject, onPair, onBlock, onOpenChange, children, standalone = false }: SideContextMenuProps) {
     const [ctx, setCtx] = useState<Ctx | null>(null);
     const [open, setOpenState] = useState(false);
     const ctxRef = useRef<Ctx | null>(null);
@@ -222,19 +224,22 @@ export function SideContextMenu({ devices, screens = [], onHideScreen, onScreens
           icon={glyph('screen')} disabled={!!displayAccessSaving} onSelect={() => onDisplayAccess(access)}>
           {access.allowed ? tr('取消这台设备的扩展屏请求权限') : tr('允许这台设备发起扩展屏并回传键鼠')}
         </MenuItem>;
-        const participant = !displayRole || (displayRole === 'source' ? d.os === 'win' : d.os === 'mac');
         const unavailable = (kind: ShareKind) => d.unknown || d.actionability?.[kind] === 'unavailable';
         const leaveItem = <MenuItem icon={LeaveIcon} tone="danger" onSelect={() => onLeave(d.id)}>{leave}</MenuItem>;
         body = <Fragment key={`${tray ? 'tray' : 'device'}:${d.id}`}>
           {ro ? <><MenuItem icon="edit" onSelect={() => onEditAddress(d.id)}>{tr('编辑 IP')}</MenuItem>{displayPermission}<MenuSeparator/>{leaveItem}</> : <>
             <MenuItem icon={locked ? UnlockIcon : 'lock'} disabled={unavailable('screen')} onSelect={() => onShare(d.id, 'screen', locked ? 'shared' : 'locked')}>{locked ? tr('解锁指针') : tr('锁定指针')}</MenuItem>
             <MenuItem icon={anyHidden ? 'eye' : EyeOffIcon} disabled={unavailable('screen') || screenEditPending?.(d.id)} onSelect={() => onScreensHidden(d.id, !anyHidden)}>{anyHidden ? tr('显示全部屏幕') : tr('隐藏全部屏幕')}</MenuItem>
+            {!self && windowPeers?.includes(d.id) && onWindows &&
+              <MenuItem icon={glyph('screen')} onSelect={() => onWindows(d.id)}>
+                {hostingWindows ? tr('管理独立窗口') : tr('独立窗口')}
+              </MenuItem>}
             {!self && activeExtendedScreens?.has(d.id) && onStopExtendScreen
               ? <MenuItem icon={glyph('screen')} onSelect={() => onStopExtendScreen(d.id)}>{tr('停止扩展屏')}</MenuItem>
-              : !self && participant && onExtendScreen && <MenuItem icon={glyph('screen')}
-              disabled={d.paused || extendScreenStatus?.get(d.id) !== 'supported'} onSelect={() => onExtendScreen(d.id)}>
-              {extendScreenLabel(extendScreenStatus?.get(d.id), displayRole === 'viewer' ? d.name : undefined)}
-            </MenuItem>}
+              : !self && onExtendScreen && offeredDirections(extendScreenStatus?.get(d.id)).map(direction =>
+                <MenuItem key={direction} icon={glyph('screen')} onSelect={() => onExtendScreen(d.id, direction)}>
+                  {extendScreenLabel(direction, d.name)}
+                </MenuItem>)}
             {displayPermission}
             <MenuSub label={tr('输入设备')} icon={glyph('keyboard')}>
               <div className="devmenu__inputs" onKeyDownCapture={onKeyDownCapture} onKeyDown={e => {if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.stopPropagation();}}>

@@ -1,0 +1,534 @@
+//! AppKit delivers screen and full-screen changes even when the WebView
+//! keeps the same dimensions. Native objects never leave the main thread.
+use super::{Away, Viewers, held::corner, monitor_hz, refresh_surface};
+use block2::RcBlock;
+use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSWindow, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowTabbingMode,
+};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
+};
+use oink_foundation::window_share::{WINDOW_SLOTS, WindowRect, WindowRelease};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
+
+fn native_window(window: &WebviewWindow) -> Option<Retained<NSWindow>> {
+    MainThreadMarker::new()?;
+    // SAFETY: Tauri's live window is retained on its event-loop thread.
+    unsafe { Retained::retain(window.ns_window().ok()?.cast::<NSWindow>()) }
+}
+
+// Use AppKit points throughout, including on external displays above or to the
+// left of the primary screen. A Retina window's encoded width can be twice its
+// logical width. Using the former here would resize the original application.
+fn application_frame(slot: usize, source: WindowRect, work: NSRect, chrome: NSSize) -> NSRect {
+    let client_w = (work.size.width - chrome.width).max(1.);
+    let client_h = (work.size.height - chrome.height).max(1.);
+    let steps = (WINDOW_SLOTS - 1) as f64;
+    let dx = ((client_w - 320.) / steps).clamp(0., 28.).floor();
+    let dy = ((client_h - 240.) / steps).clamp(0., 28.).floor();
+    let available_w = client_w - steps * dx;
+    let available_h = client_h - steps * dy;
+    let toolbar = 44.;
+    let scale = (available_w / source.width)
+        .min((available_h - toolbar).max(1.) / source.height)
+        .min(1.);
+    let width = (source.width * scale).round().max(320.).min(available_w);
+    let height = ((source.height * scale).round() + toolbar).max(240.).min(available_h);
+    // Keep the first four on the familiar diagonal. Further windows
+    // occupy the unused intersections without shrinking the source more.
+    let col = slot % WINDOW_SLOTS;
+    let row = (col + slot / WINDOW_SLOTS) % WINDOW_SLOTS;
+    let left = ((available_w - width) * 0.5).floor() + col as f64 * dx;
+    let top = ((available_h - height) * 0.5).floor() + row as f64 * dy;
+    let size = NSSize::new(width + chrome.width, height + chrome.height);
+    NSRect::new(
+        NSPoint::new(
+            work.origin.x + left,
+            work.origin.y + work.size.height - top - size.height,
+        ),
+        size,
+    )
+}
+
+pub(crate) fn prepare_application(window: &WebviewWindow, slot: usize, source: WindowRect) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(native) = native_window(window) else { return };
+    // A user's "always prefer tabs" setting must not merge different tracks.
+    native.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    native.setTitlebarAppearsTransparent(false);
+    let screen = screen_at(mtm, NSEvent::mouseLocation()).or_else(|| native.screen());
+    let Some(screen) = screen else { return };
+    native.setFrame_display(
+        application_frame(slot, source, screen.visibleFrame(), chrome(&native)),
+        false,
+    );
+}
+
+/// AppKit's y points up, and the pointer at the upper edge of a screen has
+/// the y of that edge.
+fn screen_at(mtm: MainThreadMarker, pointer: NSPoint) -> Option<Retained<NSScreen>> {
+    NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| {
+            let r = screen.frame();
+            (r.origin.x..r.origin.x + r.size.width).contains(&pointer.x)
+                && r.origin.y < pointer.y
+                && pointer.y <= r.origin.y + r.size.height
+        })
+        .or_else(|| NSScreen::mainScreen(mtm))
+}
+
+/// What the title bar and the borders add to the content.
+fn chrome(native: &NSWindow) -> NSSize {
+    let frame = native.frame();
+    let content = native.contentRectForFrameRect(frame);
+    NSSize::new(
+        frame.size.width - content.size.width,
+        frame.size.height - content.size.height,
+    )
+}
+
+/// The three buttons on the left.
+const ENDS: (f64, f64) = (80., 12.);
+
+fn held_frame(pointer: (f64, f64), share: f64, source: WindowRect, work: NSRect, chrome: NSSize) -> NSRect {
+    let size = application_frame(0, source, work, chrome).size;
+    let top = -(work.origin.y + work.size.height);
+    let (x, y) = corner(pointer, share, size.width, chrome.height, ENDS, top);
+    NSRect::new(NSPoint::new(x, -y - size.height), size)
+}
+
+pub(super) fn pointer() -> Option<(f64, f64)> {
+    let point = NSEvent::mouseLocation();
+    Some((point.x, -point.y))
+}
+
+/// AppKit counts from the lower left corner of the primary screen, its first one.
+pub(super) fn released(release: WindowRelease) -> Option<(f64, f64)> {
+    let primary = NSScreen::screens(MainThreadMarker::new()?).firstObject()?;
+    Some((release.x, release.y - primary.frame().size.height))
+}
+
+/// `true` once the window is in its place.
+pub(super) fn hang(app: &AppHandle, label: &str, pointer: (f64, f64), share: f64, source: WindowRect) -> bool {
+    let Some(window) = app.get_webview_window(label) else {
+        return false;
+    };
+    let (done, placed) = std::sync::mpsc::sync_channel(1);
+    crate::app::on_main(app, move |_| {
+        let _ = done.send(place_held(&window, pointer, share, source).is_some());
+    });
+    placed.recv().unwrap_or(false)
+}
+
+fn place_held(window: &WebviewWindow, pointer: (f64, f64), share: f64, source: WindowRect) -> Option<()> {
+    let mtm = MainThreadMarker::new()?;
+    let native = native_window(window)?;
+    let screen = screen_at(mtm, NSPoint::new(pointer.0, -pointer.1)).or_else(|| native.screen())?;
+    let frame = held_frame(pointer, share, source, screen.visibleFrame(), chrome(&native));
+    native.setFrame_display(frame, false);
+    if !native.isVisible() {
+        // Nobody would see a window of a hidden application.
+        NSApplication::sharedApplication(mtm).unhideWithoutActivation();
+        native.setLevel(NSFloatingWindowLevel);
+        native.orderFrontRegardless();
+    }
+    Some(())
+}
+
+pub(super) fn lower(window: &WebviewWindow) {
+    if let Some(native) = native_window(window) {
+        native.setLevel(NSNormalWindowLevel);
+        native.orderFrontRegardless();
+    }
+}
+
+/// Tao's show() makes the new window key, even when it was built unfocused.
+/// A remote window should take keyboard input only after local activation.
+pub(crate) fn reveal_application(app: &AppHandle, window: &WebviewWindow) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let siblings = {
+        let registry = app.state::<Viewers>();
+        let entries = registry.entries.lock().unwrap();
+        let Some(entry) = entries.get(window.label()).filter(|e| e.group.is_some()) else {
+            return false;
+        };
+        entries
+            .iter()
+            .filter(|(label, other)| {
+                **label != window.label() && other.group.is_some() && other.session.peer == entry.session.peer
+            })
+            .map(|(label, _)| label.clone())
+            .collect::<Vec<_>>()
+    };
+    let Some(native) = native_window(window) else {
+        return false;
+    };
+    // It came here in the person's hand and is where they want it.
+    if native.isVisible() {
+        return true;
+    }
+    // Do not cover an already focused viewer: its input surface is still live.
+    let application = NSApplication::sharedApplication(mtm);
+    if let Some(key) = application.keyWindow()
+        && siblings
+            .iter()
+            .filter_map(|label| app.get_webview_window(label))
+            .any(|s| s.ns_window().ok() == Some(Retained::as_ptr(&key).cast_mut().cast()))
+    {
+        native.orderWindow_relativeTo(NSWindowOrderingMode::Below, key.windowNumber());
+    } else if application.isActive() || application.isHidden() || oink_agent::backend::viewer_app::one_is_active() {
+        // That may be the viewer of another process. This stays below its window.
+        native.orderFront(None);
+    } else {
+        // A receiver often runs in the background. Put the incoming picture
+        // in view without activating the application or taking the keyboard.
+        native.orderFrontRegardless();
+    }
+    refresh_surface(app, window.label());
+    true
+}
+
+pub(super) fn on_active_space(window: &WebviewWindow) -> bool {
+    native_window(window).is_some_and(|w| w.isOnActiveSpace())
+}
+
+/// AppKit answers no for a window on a Space that no monitor shows, behind
+/// other windows, and while the screen is locked or asleep.
+pub(super) fn in_front(window: &WebviewWindow) -> bool {
+    native_window(window).is_some_and(|w| w.occlusionState().contains(NSWindowOcclusionState::Visible))
+}
+
+/// Whether a click would go to something that lies over the window.
+pub(super) fn covered(window: &WebviewWindow) -> bool {
+    let (Some(mtm), Some(native)) = (MainThreadMarker::new(), native_window(window)) else {
+        return false;
+    };
+    let (pointer, frame) = (NSEvent::mouseLocation(), native.frame());
+    (frame.origin.x..frame.origin.x + frame.size.width).contains(&pointer.x)
+        && (frame.origin.y..frame.origin.y + frame.size.height).contains(&pointer.y)
+        && NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(pointer, 0, mtm) != native.windowNumber()
+}
+
+pub(super) fn display_hz(window: &WebviewWindow) -> Option<u32> {
+    let screen = native_window(window)?.screen()?;
+    Some(monitor_hz(screen.maximumFramesPerSecond().try_into().ok()?))
+}
+
+/// A window in full screen cannot be put away. A viewer leaves full screen
+/// first, and `watch_displays` takes it from there to the Dock and back.
+pub(crate) fn minimize(app: &AppHandle, window: &WebviewWindow) {
+    let leaves = window.is_fullscreen().unwrap_or(false)
+        && app
+            .state::<Viewers>()
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(window.label())
+            .is_some_and(|entry| {
+                entry.away = Some(Away::Leaving);
+                true
+            });
+    let _ = if leaves {
+        window.set_fullscreen(false)
+    } else {
+        put_away(app, window)
+    };
+    refresh_surface(app, window.label());
+}
+
+/// The process of an extended display is hidden. Command+Tab brings it back,
+/// but not a minimized window, and macOS may open such a window by itself when
+/// it activates the application after another one has quit. An application can
+/// have several windows here, and the others stay.
+fn put_away(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
+    if super::display_process(app) {
+        app.hide()
+    } else {
+        window.minimize()
+    }
+}
+
+/// AppKit may refuse full screen in the middle of another animation. The
+/// viewer then stays in its window, and the page shows its controls again.
+pub(super) fn stay_windowed(app: &AppHandle, label: &str) {
+    let refused = app
+        .state::<Viewers>()
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(label)
+        .is_some_and(|entry| entry.away.take_if(|away| *away == Away::Returning).is_some());
+    if refused {
+        tell_page(app, label, false);
+    }
+}
+
+/// Takes a viewer out of the Dock again when none is in sight. macOS leaves it
+/// there for someone who comes with Command+Tab or clicks on the icon.
+pub(crate) fn bring_back(app: &AppHandle) {
+    let windows = app.webview_windows();
+    if !super::own_process(app) || windows.values().any(|window| window.is_visible().unwrap_or(false)) {
+        return;
+    }
+    // Always the same one: a click on the icon also activates the application.
+    let minimized = windows
+        .iter()
+        .filter(|(_, window)| window.is_minimized().unwrap_or(false));
+    if let Some((_, window)) = minimized.max_by_key(|(label, _)| *label) {
+        let _ = window.unminimize();
+    }
+}
+
+fn tell_page(app: &AppHandle, label: &str, fullscreen: bool) {
+    let _ = app.emit_to(EventTarget::webview_window(label), "viewer-fullscreen", fullscreen);
+}
+
+pub(crate) fn watch_displays(app: &AppHandle) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
+    let center = NSNotificationCenter::defaultCenter();
+    // The end of what `put_away` does.
+    let back = if super::display_process(app) {
+        "NSApplicationDidUnhideNotification"
+    } else {
+        "NSWindowDidDeminiaturizeNotification"
+    };
+    [
+        ("NSWindowDidChangeScreenNotification", None),
+        // A minimized window may no longer get WebKit visibility events.
+        ("NSWindowDidMiniaturizeNotification", None),
+        ("NSWindowDidDeminiaturizeNotification", None),
+        // Switching Spaces can leave the NSWindow ordered and not minimized.
+        ("NSWindowDidChangeOcclusionStateNotification", None),
+        ("NSWindowDidChangeBackingPropertiesNotification", None),
+        ("NSApplicationDidHideNotification", None),
+        ("NSApplicationDidUnhideNotification", None),
+        ("NSApplicationDidBecomeActiveNotification", None),
+        ("NSApplicationDidChangeScreenParametersNotification", None),
+        ("NSWindowDidEnterFullScreenNotification", Some(true)),
+        ("NSWindowDidExitFullScreenNotification", Some(false)),
+    ]
+    .into_iter()
+    .map(|(name, fullscreen)| {
+        let app = app.clone();
+        let callback = RcBlock::new(move |notification: std::ptr::NonNull<NSNotification>| {
+            if name == "NSApplicationDidBecomeActiveNotification" {
+                return bring_back(&app);
+            }
+            // SAFETY: the notification is live throughout this main-queue callback.
+            let object = unsafe { notification.as_ref() }.object();
+            let labels: Vec<_> = app.state::<Viewers>().entries.lock().unwrap().keys().cloned().collect();
+            for label in labels {
+                let Some(window) = app.get_webview_window(&label) else {
+                    continue;
+                };
+                if !name.starts_with("NSApplication")
+                    && window.ns_window().ok() != object.as_ref().map(|o| Retained::as_ptr(o).cast_mut().cast())
+                {
+                    continue;
+                }
+                if name == back {
+                    let returns = app
+                        .state::<Viewers>()
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get_mut(&label)
+                        .is_some_and(|entry| {
+                            entry.away = entry.away.map(|_| Away::Returning);
+                            entry.away.is_some()
+                        });
+                    if returns {
+                        let _ = window.set_fullscreen(true);
+                    }
+                }
+                if let Some(fullscreen) = fullscreen {
+                    let watch = fullscreen.then(|| watch_toolbar(&window));
+                    let mut leaves = false;
+                    if let Some(entry) = app.state::<Viewers>().entries.lock().unwrap().get_mut(&label) {
+                        entry.toolbar_watch = watch;
+                        if !fullscreen {
+                            leaves = entry.away == Some(Away::Leaving);
+                        } else if entry.away == Some(Away::Returning) {
+                            entry.away = None;
+                        }
+                    }
+                    if leaves {
+                        // The page keeps its full-screen layout, and with it the
+                        // size that it asks for when the window is back. Tao
+                        // restores the window's style after this notification.
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::app::on_main(&app, move |app| {
+                                let _ = put_away(app, &window);
+                            });
+                        });
+                    } else {
+                        tell_page(&app, &label, fullscreen);
+                    }
+                }
+                refresh_surface(&app, &label);
+            }
+        });
+        // SAFETY: the block captures a thread-safe handle, runs only on the
+        // main queue and has the lifetime of the application event loop.
+        unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&NSString::from_str(name)),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &callback,
+            )
+        }
+    })
+    .collect()
+}
+
+// Leave an already visible toolbar alone as the pointer moves onto a
+// control. A drag all the way to the bottom edge belongs to the desktop.
+fn toolbar_state(x: f64, bottom: f64, width: f64, pressed: bool) -> Option<bool> {
+    if pressed {
+        return None;
+    }
+    let inside = (0.0..width).contains(&x) && bottom >= 0.;
+    if inside && bottom > 6. && bottom <= 48. {
+        return None;
+    }
+    Some(inside && bottom <= 6.)
+}
+
+fn watch_toolbar(window: &WebviewWindow) -> tokio::sync::oneshot::Sender<()> {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last = None;
+        loop {
+            tokio::select! {
+                _ = &mut stopped => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(90)) => {}
+            }
+            let (send, sampled) = tokio::sync::oneshot::channel();
+            let view = window.clone();
+            if window
+                .run_on_main_thread(move || {
+                    let Some(native) = native_window(&view) else { return };
+                    let Some(content) = native.contentView() else { return };
+                    let point = content.convertPoint_fromView(native.mouseLocationOutsideOfEventStream(), None);
+                    let bounds = content.bounds();
+                    let y = point.y - bounds.origin.y;
+                    let bottom = if content.isFlipped() { bounds.size.height - y } else { y };
+                    let state = toolbar_state(
+                        point.x - bounds.origin.x,
+                        bottom,
+                        bounds.size.width,
+                        NSEvent::pressedMouseButtons() != 0,
+                    );
+                    let _ = send.send(state);
+                })
+                .is_err()
+            {
+                return;
+            }
+            let sample = tokio::select! {
+                _ = &mut stopped => return,
+                result = sampled => result,
+            };
+            let Ok(sample) = sample else { return };
+            if let Some(show) = sample
+                && last != Some(show)
+            {
+                let _ = window.emit_to(
+                    EventTarget::webview_window(window.label().to_owned()),
+                    "viewer-toolbar",
+                    show,
+                );
+                last = Some(show);
+            }
+        }
+    });
+    stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn source(width: f64, height: f64) -> WindowRect {
+        WindowRect {
+            x: 5600.,
+            y: 200.,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn application_windows_preserve_logical_size_and_cascade_on_the_viewing_screen() {
+        let work = NSRect::new(NSPoint::new(-1920., 320.), NSSize::new(1920., 1000.));
+        let chrome = NSSize::new(0., 28.);
+        let frame = |slot| application_frame(slot, source(750., 470.), work, chrome);
+        // 1500x940 backing pixels on Retina remain 750x470 content points.
+        assert_eq!(frame(0).size, NSSize::new(750., 542.));
+        for slot in 1..WINDOW_SLOTS {
+            let f = frame(slot);
+            assert_eq!(f.origin.x, frame(slot - 1).origin.x + 28.);
+            assert_eq!(f.origin.y, frame(slot - 1).origin.y - 28.);
+            assert!(f.origin.x >= work.origin.x && f.origin.x + f.size.width <= 0.);
+            assert!(f.origin.y >= work.origin.y && f.origin.y + f.size.height <= 1320.);
+        }
+    }
+
+    #[test]
+    fn new_connection_does_not_put_the_fifth_window_over_the_first() {
+        let work = NSRect::new(NSPoint::new(-1600., 410.), NSSize::new(1440., 860.));
+        let mut origins = Vec::new();
+        for index in 0..oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS {
+            let frame = application_frame(index, source(750., 470.), work, NSSize::new(0., 32.));
+            assert!(!origins.contains(&frame.origin));
+            origins.push(frame.origin);
+            assert!(frame.origin.x >= -1600. && frame.origin.x + frame.size.width <= -160.);
+            assert!(frame.origin.y >= 410. && frame.origin.y + frame.size.height <= 1270.);
+        }
+    }
+
+    #[test]
+    fn maximized_or_small_application_windows_fit_around_the_dock_and_title_bars() {
+        let work = NSRect::new(NSPoint::new(28., -940.), NSSize::new(1360., 820.));
+        let chrome = NSSize::new(0., 28.);
+        for slot in 0..oink_foundation::window_share::MAX_INDEPENDENT_WINDOWS {
+            let large = application_frame(slot, source(2560., 1440.), work, chrome);
+            assert!(large.origin.x >= 28. && large.origin.x + large.size.width <= 1388.);
+            assert!(large.origin.y >= -940. && large.origin.y + large.size.height <= -120.);
+            assert!((large.size.width / (large.size.height - 72.) - 16. / 9.).abs() < 0.002);
+            let small = application_frame(slot, source(160., 100.), work, chrome);
+            assert_eq!(small.size, NSSize::new(320., 268.));
+        }
+    }
+
+    #[test]
+    fn a_held_window_hangs_by_its_title_bar_on_the_screen_under_the_pointer() {
+        let work = NSRect::new(NSPoint::new(-1920., 320.), NSSize::new(1920., 1000.));
+        let held = |y: f64| held_frame((-1000., -y), 0.5, source(750., 470.), work, NSSize::new(0., 28.));
+        let frame = held(900.);
+        assert_eq!(frame.size, NSSize::new(750., 542.));
+        assert_eq!(frame.origin.x, -1375.);
+        assert_eq!(frame.origin.y + frame.size.height, 914.);
+        // In the menu bar the pointer is above the window.
+        let frame = held(1340.);
+        assert_eq!(frame.origin.y + frame.size.height, 1320.);
+    }
+
+    #[test]
+    fn fullscreen_toolbar_can_be_reached_without_stealing_a_drag() {
+        let state = |x, y, pressed| toolbar_state(x, y, 800., pressed);
+        assert_eq!(state(10., 6., false), Some(true));
+        assert_eq!(state(10., 44., false), None);
+        assert_eq!(state(10., 49., false), Some(false));
+        assert_eq!(state(10., 1., true), None);
+        assert_eq!(state(10., -1., false), Some(false));
+        assert_eq!(state(800., 2., false), Some(false));
+        assert_eq!(state(-1., 0., false), Some(false));
+    }
+}

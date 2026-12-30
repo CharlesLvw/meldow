@@ -38,6 +38,11 @@ fn session(peer: DeviceId, direction: WindowDirection) -> WindowSession {
         error: None,
         display: true,
         source_display_key: Some(EXTENDED.into()),
+        place: None,
+        held: None,
+        released: None,
+        icon: None,
+        minimized: false,
     }
 }
 
@@ -185,6 +190,53 @@ fn extension_viewer_can_move_only_its_live_virtual_screen_and_undo_in_session() 
         let refused: serde_json::Value = call(&viewer, undo("extension-stale", replacement.token)).await;
         assert_eq!(refused["error"]["code"], "native_changed");
         assert_eq!(displays.calls.load(Ordering::SeqCst), 3);
+        owner.shutdown().await;
+        viewer.shutdown().await;
+    });
+}
+
+#[test]
+fn extension_windows_source_binds_only_the_enumerated_monitor_path() {
+    crate::test_watchdog::run(module_path!(), "Windows display binding", Some(6), async {
+        const PATH: &str = r"\\?\DISPLAY#TEST001#5&abc&0&UID7#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let displays = Displays::new();
+        {
+            let mut config = lock(&displays.state);
+            config.displays[1].key = PATH.into();
+            config.canonicalize();
+        }
+        displays.virtual_display.store(true, Ordering::SeqCst);
+        let owner = start_on(dirs[0].path(), displays.clone(), "windows").await;
+        let viewer = start_on(dirs[1].path(), Displays::new(), "macos").await;
+        let default = query(&viewer).await.active_profile_id.unwrap();
+        common::pair(&owner, &viewer).await;
+        common::profile_handoff(&[&owner, &viewer], &default).await;
+        let key = ScreenKey {
+            device: owner.id().into(),
+            display: PATH.into(),
+        };
+        let mut source = session(viewer.id(), WindowDirection::Source);
+        source.source_display_key = Some(PATH.into());
+        let mut receiver = session(owner.id(), WindowDirection::Viewer);
+        receiver.source_display_key = Some(PATH.into());
+        install_fixture(&owner, Some(source));
+        install_fixture(&viewer, Some(receiver.clone()));
+        assert_eq!(owner.projected_extension().as_deref(), Some(PATH));
+        assert!(viewer.projected_extension().is_none());
+        let state = query(&viewer).await;
+        let device = state.devices.iter().find(|device| device.device == key.device).unwrap();
+        assert_eq!(device.editable_extension.as_ref(), Some(&key));
+        let preview: PreviewReply = call(&viewer, move_request(&state, key)).await;
+        let moved: OperationReply = call(&viewer, commit(&state, &preview, "windows-extension")).await;
+        assert_eq!(moved.state.operation.unwrap().status, OperationStatus::Applied);
+        assert_eq!(displays.calls.load(Ordering::SeqCst), 1);
+
+        // The OS may assign a new instance to the same model. A syntactically
+        // valid key for a different instance must not confer any editing rights.
+        receiver.source_display_key = Some(PATH.replace("UID7", "UID8"));
+        install_fixture(&viewer, Some(receiver));
+        assert!(viewer.active_extension(viewer.id().into()).is_none());
         owner.shutdown().await;
         viewer.shutdown().await;
     });

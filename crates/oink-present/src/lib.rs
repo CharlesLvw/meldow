@@ -1,16 +1,22 @@
-//! Shows a received extended display on Windows: hardware H.264 decoding and
-//! a swap chain that takes each picture as soon as it is decoded. Nothing is
-//! held back for smoothness. When frames arrive faster than they can be
-//! shown, all are decoded and only the newest is shown.
-//!
-//! The picture lives in its own child window on top of the viewer's web
-//! content, so the web page can never draw over it: hide it to show the page.
+//! Hardware H.264 decoding and immediate presentation on macOS and Windows.
+//! Decode in order, but only show the newest picture if several arrive at once.
+//! The picture sits above the web content and passes input through to the page.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", test))]
+mod annex_b;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(any(windows, test))]
+mod nv12;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+use windows as platform;
 
 /// One encoded frame, in decoding order after the one submitted before it.
 #[derive(Clone, Debug)]
@@ -27,22 +33,22 @@ pub struct Frame {
     pub completed: Instant,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn effective_hz(hz: u32) -> u32 {
     if (30..=240).contains(&hz) { hz } else { 60 }
 }
 
-/// Media Foundation uses 100 ns units. Give the decoder the actual variable
+/// Use 100 ns units on both platforms. Give the decoder the actual variable
 /// cadence of the RTP stream, keeping sample times strictly increasing even
 /// across a restart or a wrapped timestamp. No playback timer is involved.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Default)]
 struct SampleClock {
     last_rtp: Option<u32>,
     time: i64,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl SampleClock {
     fn advance(&mut self, timestamp: u32, refresh_hz: u32) -> (i64, i64) {
         let previous = self.last_rtp.replace(timestamp);
@@ -58,6 +64,7 @@ impl SampleClock {
 }
 
 /// A rectangle in the viewer window's client area, in physical pixels.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -87,7 +94,7 @@ pub struct CursorOverlay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A decoded picture became the window's current one. It was handed to the
-    /// swap chain unless the window has no area to draw into just now.
+    /// renderer unless the window has no area to draw into just now.
     Presented {
         width: u32,
         height: u32,
@@ -111,7 +118,7 @@ pub struct Span {
 }
 
 impl Span {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn add(&mut self, from: Instant, to: Instant) {
         let micros = to.saturating_duration_since(from).as_micros() as u64;
         self.total_us += micros;
@@ -141,7 +148,7 @@ pub struct Stats {
     pub dropped: u64,
     pub decoded: u64,
     pub presented: u64,
-    /// Sizes in physical pixels of the last picture submitted to the swap chain.
+    /// Sizes in physical pixels of the last picture submitted to the renderer.
     pub picture: (u32, u32),
     pub client: (u32, u32),
     pub destination: (u32, u32),
@@ -158,14 +165,15 @@ pub struct Stats {
     pub queue: Span,
     /// Decoding one frame, over the `decoded` pictures.
     pub decode: Span,
-    /// Decoded to handed to the swap chain.
+    /// Decoded to handed to the renderer. On macOS this ends at enqueue,
+    /// before the system compositor displays the picture.
     pub present: Span,
-    /// First packet to handed to the swap chain.
+    /// First packet to handed to the renderer.
     pub total: Span,
 }
 
 impl Stats {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn record_picture(&mut self, picture: (u32, u32), client: (u32, u32)) {
         let target = fit(picture, client);
         self.picture = picture;
@@ -178,8 +186,8 @@ impl Stats {
 
 /// The hidden picture window inside a viewer window, before anything is shown in it.
 pub struct Window {
-    #[cfg(windows)]
-    inner: windows::PictureWindow,
+    #[cfg(any(windows, target_os = "macos"))]
+    inner: platform::PictureWindow,
 }
 
 impl std::fmt::Debug for Window {
@@ -189,26 +197,26 @@ impl std::fmt::Debug for Window {
 }
 
 impl Window {
-    /// Creates the picture window as a child of the window `parent` (an
-    /// `HWND`). Call on the thread that owns `parent`; it returns at once.
-    #[cfg(windows)]
+    /// Creates a hidden surface above the content of `parent` (an `HWND` or
+    /// an `NSWindow *`). Call on the window's thread, the main thread on macOS.
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn create(parent: isize) -> anyhow::Result<Self> {
         Ok(Self {
-            inner: windows::PictureWindow::create(parent)?,
+            inner: platform::PictureWindow::create(parent)?,
         })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn create(_parent: isize) -> anyhow::Result<Self> {
-        anyhow::bail!("native presentation is available on Windows only")
+        anyhow::bail!("native presentation is available on macOS and Windows only")
     }
 }
 
 /// Decodes and shows one stream in a picture window. Dropping it stops the
 /// stream and closes the window without waiting for either.
 pub struct Presenter {
-    #[cfg(windows)]
-    inner: windows::Presenter,
+    #[cfg(any(windows, target_os = "macos"))]
+    inner: platform::Presenter,
 }
 
 impl std::fmt::Debug for Presenter {
@@ -225,55 +233,74 @@ impl Presenter {
     /// Must not run on the thread that owns the window: the graphics system
     /// may message the window while the pipeline starts, and that thread has
     /// to keep answering. Such a call is refused.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn start(window: Window, on_event: EventCallback) -> anyhow::Result<Self> {
         Ok(Self {
-            inner: windows::Presenter::start(window.inner, on_event)?,
+            inner: platform::Presenter::start(window.inner, on_event)?,
         })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn start(_window: Window, _on_event: EventCallback) -> anyhow::Result<Self> {
-        anyhow::bail!("native presentation is available on Windows only")
+        anyhow::bail!("native presentation is available on macOS and Windows only")
+    }
+
+    /// An independent window shares a native connection with its siblings.
+    /// Windows can keep that connection on a machine without a DXVA device.
+    pub fn start_independent(window: Window, on_event: EventCallback) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        return Ok(Self {
+            inner: platform::Presenter::start_with_fallback(window.inner, on_event, true)?,
+        });
+        #[cfg(not(windows))]
+        Self::start(window, on_event)
+    }
+
+    /// True only when the Windows presenter actually selected a software decoder.
+    pub fn software(&self) -> bool {
+        #[cfg(windows)]
+        return self.inner.software;
+        #[cfg(not(windows))]
+        false
     }
 
     /// Queues a frame for decoding. Never blocks.
     pub fn submit(&self, frame: Frame) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.submit(frame);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         drop(frame);
     }
 
     /// The monitor hosting this viewer may change without resizing it.
     pub fn set_refresh_hz(&self, hz: u32) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.set_refresh_hz(hz);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = hz;
     }
 
     /// Report zero until the monitor's current display mode is known.
     pub fn refresh_hz(&self) -> u32 {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.inner.refresh_hz();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         0
     }
 
     /// Whether this viewer can draw a cursor independently of the video.
     pub fn cursor_available(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.inner.cursor_available();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         false
     }
 
     /// Replaces the pending cursor update, or hides the separate cursor with `None`.
     pub fn set_cursor(&self, cursor: Option<CursorOverlay>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.set_cursor(cursor);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         drop(cursor);
     }
 
@@ -282,32 +309,39 @@ impl Presenter {
     /// known, hidden if need be: pictures are drawn at the window's size
     /// whether or not it is visible. Never blocks.
     pub fn place(&self, rect: Rect, visible: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.place(rect, visible);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = (rect, visible);
     }
 
-    /// Reveal controls below this many rows of the picture window. The swap
-    /// chain stays at full resolution; `None` removes the clip.
+    /// Reveal controls below this many rows of the picture window. The
+    /// picture stays at full resolution; `None` removes the clip.
     pub fn clip_height(&self, height: Option<i32>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.clip_height(height);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = height;
     }
 
     /// Hides the picture window where it is. Decoding continues. Never blocks.
     pub fn hide(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.hide();
+    }
+
+    /// Restore the last picture after the Windows compositor lost its surface.
+    /// The Mac display layer already retains the current picture.
+    pub fn repaint(&self) {
+        #[cfg(windows)]
+        self.inner.repaint();
     }
 
     /// Returns and resets the statistics window.
     pub fn take_stats(&self) -> Stats {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.inner.take_stats();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         Stats::default()
     }
 }
@@ -320,7 +354,7 @@ const _: fn() = || {
 };
 
 /// The largest rectangle of the picture's shape centred in `(width, height)`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn fit(picture: (u32, u32), (width, height): (u32, u32)) -> Rect {
     if picture.0 == 0 || picture.1 == 0 || width == 0 || height == 0 {
         return Rect {
@@ -347,7 +381,7 @@ fn fit(picture: (u32, u32), (width, height): (u32, u32)) -> Rect {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn cursor_origin(rect: Rect, position: (u16, u16), hot_spot: (u16, u16)) -> (i32, i32) {
     let offset = |value: u16, extent: i32| (i64::from(value) * i64::from(extent) / 65_536) as i32;
     (
@@ -446,7 +480,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn other_systems_report_that_they_cannot_present() {
+    fn a_missing_parent_cannot_host_a_picture() {
         assert!(Window::create(0).is_err());
     }
 }

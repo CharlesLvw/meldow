@@ -7,11 +7,11 @@ import { WelcomeLogo } from './WelcomeLogo';
 const intro = {
   'zh-Hans': {
     title: 'Mac 和 Windows 协同工作',
-    text: '一套键鼠控制多台电脑，跨屏拖放文件、共享音频。还可以把 Mac 桌面扩展到 Windows 屏幕。',
+    text: '一套键鼠控制多台电脑，跨屏拖放文件、共享音频。还可以把桌面扩展到另一台电脑的屏幕上。',
   },
   en: {
     title: 'Mac and Windows together',
-    text: 'Use one keyboard and mouse across computers, drag files between screens, and share audio. Extend your Mac desktop to a Windows display.',
+    text: 'Use one keyboard and mouse across computers, drag files between screens, and share audio. Extend your desktop to another computer’s screen.',
   },
 } satisfies Record<Language, { title: string; text: string }>;
 

@@ -3,8 +3,8 @@ import type { Language } from '../i18n';
 
 const zh = {
   title: '屏幕排列',
-  extend: '扩展屏', show: '显示 Mac 桌面', stop: '停止扩展',
-  destination: '选择显示设备', source: '选择桌面来源', live: '键鼠与共享',
+  extend: '扩展屏', show: '显示扩展桌面', stop: '停止扩展',
+  live: '键鼠与共享',
   pauseDevice: '暂停本机共享', resumeDevice: '恢复本机共享', pauseGroup: '暂停整个设备组',
   paused: '已暂停', delivery: '暂停指令送达情况', unknown: '未确认', done: '已确认',
   pending: '等待回复', offline: '无法连接', stopped: '部分操作仍在结束中',
@@ -12,11 +12,10 @@ const zh = {
   independent: '单独移动屏幕', enable: '允许单独移动', disable: '改为整机移动',
   nativeHint: '开启后，拖动单块屏幕会更改这台电脑的系统显示器排列。双击屏幕可选中整台电脑。',
   moveHint: '拖动调整位置，双击选中整台电脑', extensionHint: '可单独拖动扩展屏',
-  extensionLink: '扩展桌面', restricted: '正在同步屏幕位置',
+  extensionLink: '扩展桌面',
   pointer: '指针', playback: '音频出口', primary: '主屏幕',
   empty: '添加电脑后即可跨设备共享',
-  setup: '连接 Windows 设备后，可将 Mac 桌面扩展到它的屏幕。',
-  setupSource: '连接 Mac 后，可在本机显示它的扩展桌面。',
+  setup: '连接另一台电脑后，即可选择扩展屏的方向。',
   pauseError: '未能暂停设备组',
 };
 type Copy = Record<keyof typeof zh, string>;
@@ -24,8 +23,8 @@ export const labels: Record<Language, Copy> = {
   'zh-Hans': zh,
   en: {
     title: 'Display layout',
-    extend: 'Extend display', show: 'Show Mac desktop', stop: 'Stop extending',
-    destination: 'Choose a viewing device', source: 'Choose the desktop source', live: 'Input and sharing',
+    extend: 'Extend display', show: 'Show desktop', stop: 'Stop extending',
+    live: 'Input and sharing',
     pauseDevice: 'Pause sharing on this device', resumeDevice: 'Resume sharing on this device', pauseGroup: 'Pause the whole group',
     paused: 'Paused', delivery: 'Group pause status', unknown: 'Unconfirmed', done: 'Confirmed',
     pending: 'Waiting', offline: 'Unreachable', stopped: 'Some operations are still closing',
@@ -33,11 +32,10 @@ export const labels: Record<Language, Copy> = {
     independent: 'Move displays separately', enable: 'Move separately', disable: 'Move together',
     nativeHint: 'When enabled, dragging a display changes the system layout on this computer. Double-click to select the entire computer.',
     moveHint: 'Drag to arrange. Double-click to select a computer.', extensionHint: 'Drag the extended display independently',
-    extensionLink: 'Extended desktop', restricted: 'Syncing display position',
+    extensionLink: 'Extended desktop',
     pointer: 'Pointer', playback: 'Audio output', primary: 'Main display',
     empty: 'Add a computer to start sharing',
-    setup: 'Connect a Windows computer to extend your Mac desktop to it.',
-    setupSource: 'Connect a Mac to show its extended desktop here.',
+    setup: 'Connect another computer to choose where to extend the desktop.',
     pauseError: 'Could not pause the device group',
   },
 };

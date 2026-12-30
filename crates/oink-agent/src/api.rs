@@ -984,6 +984,7 @@ pub struct Hotkey {
 }
 
 pub use oink_display::layout::EventFrequency;
+pub use oink_routing::WindowDrag;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeySupport {
     pub macos: Vec<oink_foundation::input::KeyCode>,
@@ -1028,12 +1029,18 @@ pub struct InputSettings {
     /// Windows source-local preference. Never replicated to peers.
     #[serde(default)]
     pub forward_injected_input: bool,
+    /// AI programs on paired computers may operate this one. Off after a restart or a locked screen.
+    #[serde(default)]
+    pub computer_use: bool,
     /// Windows source-local preference, default off for settings without this key.
     #[serde(default)]
     pub take_foreground_on_leave: bool,
     /// Physical source preference, persisted only by this device.
     #[serde(default = "default_true")]
     pub forward_wheel_by_lines: bool,
+    /// The gesture that takes a dragged window to another computer. Kept on this one only.
+    #[serde(default)]
+    pub window_drag: WindowDrag,
     /// Read-only live native injector availability; absent means unavailable.
     #[serde(default)]
     pub contacts_injection_available: bool,
@@ -1818,9 +1825,48 @@ pub struct DisplayAccess {
     pub allowed: bool,
 }
 
+/// Both directions are relative to this computer. A viewer may ask to show
+/// a desktop even when its own desktop cannot be shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDirections {
+    pub peer: DeviceKey,
+    pub give: DisplayAvailability,
+    pub show: DisplayAvailability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DisplayAvailability {
+    Available,
+    ActionRequired { reason: DisplayReason },
+    NotOffered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayReason {
+    UpdateRequired,
+    DirectRequired,
+    Paused,
+    Unavailable,
+}
+
 /// 界面调用服务进程的接口。实现必须线程安全；命令可能阻塞（例如 `connect_by_ip` 等待网络），
 /// 界面在后台线程调用。
 pub trait AgentApi: Send + Sync {
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        Err(ApiError::Unsupported {
+            message: "Display check unavailable".into(),
+        })
+    }
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        Ok(oink_vdisplay::Status::default())
+    }
+    fn change_display_driver(&self, _change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        Err(ApiError::Unsupported {
+            message: "Display driver installation unavailable".into(),
+        })
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         Ok(Vec::new())
     }
@@ -1834,7 +1880,11 @@ pub trait AgentApi: Send + Sync {
             message: "Display requests unavailable".into(),
         })
     }
-    /// Paired devices that can show this Mac's extended display.
+    /// A single snapshot keeps both choices consistent across reconnects.
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        Ok(Vec::new())
+    }
+    /// Paired devices that can show this computer's extended display.
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(Vec::new())
     }
@@ -1851,6 +1901,29 @@ pub trait AgentApi: Send + Sync {
     fn window_share_start(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
         Err(ApiError::Unsupported {
             message: "Window sharing unavailable".into(),
+        })
+    }
+    /// Directly connected computers that can show single windows of this one.
+    fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(Vec::new())
+    }
+    fn independent_start(&self, _peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
+    /// Available only through local IPC. Never publish the window list as a peer event.
+    fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
+    fn independent_stop_empty(&self, _session_id: String) -> ApiResult<bool> {
+        Ok(false)
+    }
+    fn independent_send(&self, _peer: DeviceKey, _id: u32, _pid: i32) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
         })
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
@@ -1870,6 +1943,18 @@ pub trait AgentApi: Send + Sync {
         &self,
         _session_id: String,
         _size: oink_foundation::window_share::ViewerSize,
+    ) -> ApiResult<()> {
+        Err(ApiError::Unsupported {
+            message: "Window sharing unavailable".into(),
+        })
+    }
+    /// `area` is the viewer window's content in this computer's desktop
+    /// coordinates. `covers`: see [`oink_foundation::window_share::ViewerPlace`].
+    fn window_share_viewer_place(
+        &self,
+        _session_id: String,
+        _area: oink_foundation::window_share::WindowRect,
+        _covers: bool,
     ) -> ApiResult<()> {
         Err(ApiError::Unsupported {
             message: "Window sharing unavailable".into(),
@@ -2106,6 +2191,12 @@ pub trait AgentApi: Send + Sync {
     fn set_audio_settings(&self, _settings: PreferencePatch<oink_audio::Settings>) -> ApiResult<()>;
     fn cache_usage(&self, _device: Option<DeviceKey>) -> ApiResult<Vec<CacheDevice>>;
     fn clear_cache(&self, _device: Option<DeviceKey>) -> ApiResult<CacheDeviceClear>;
+    /// Actions on the screen of another computer; the picture taken after them as Base64 JPEG.
+    fn computer_use(&self, _operation: crate::computer_use::Operation) -> ApiResult<String> {
+        Err(ApiError::Unsupported {
+            message: "computer use".into(),
+        })
+    }
     fn received_files_usage(&self) -> ApiResult<ReceivedFilesUsage> {
         Err(ApiError::Unsupported {
             message: "received files".into(),
@@ -2192,12 +2283,17 @@ pub trait AgentApi: Send + Sync {
 #[serde(tag = "method", content = "params", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    DisplayDriverStatus,
+    ConfirmDisplayDriver,
+    InstallDisplayDriver,
+    UninstallDisplayDriver,
     WindowDisplayAccess,
     SetWindowDisplayAccess {
         peer: DeviceKey,
         scope: String,
         allowed: bool,
     },
+    WindowShareDirections,
     WindowSharePeers,
     WindowShareSources,
     WindowShareRequest {
@@ -2205,6 +2301,19 @@ pub enum Request {
     },
     WindowShareStart {
         peer: DeviceKey,
+    },
+    IndependentPeers,
+    IndependentStart {
+        peer: DeviceKey,
+    },
+    IndependentWindows,
+    IndependentStopEmpty {
+        session_id: String,
+    },
+    IndependentSend {
+        peer: DeviceKey,
+        id: u32,
+        pid: i32,
     },
     WindowShareSessions,
     WindowShareAnswer {
@@ -2217,6 +2326,11 @@ pub enum Request {
     WindowShareViewerSize {
         session_id: String,
         size: oink_foundation::window_share::ViewerSize,
+    },
+    WindowShareViewerPlace {
+        session_id: String,
+        area: oink_foundation::window_share::WindowRect,
+        covers: bool,
     },
     WindowShareStop {
         session_id: String,
@@ -2463,6 +2577,7 @@ pub enum Request {
     ClearCache {
         device: Option<DeviceKey>,
     },
+    ComputerUse(crate::computer_use::Operation),
     ReceivedFilesUsage,
     SetReceivedFilesCleanup {
         cleanup: ReceivedFilesCleanup,
@@ -2524,9 +2639,13 @@ pub enum Request {
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum Reply {
+    DisplayDriver(oink_vdisplay::Status),
     WindowDisplayAccess(Vec<DisplayAccess>),
+    WindowShareDirections(Vec<DisplayDirections>),
     WindowSharePeers(Vec<DeviceKey>),
     WindowShareSession(oink_foundation::window_share::WindowSession),
+    IndependentWindows(Vec<oink_foundation::window_share::WindowInfo>),
+    IndependentStopped(bool),
     WindowShareSessions(Vec<oink_foundation::window_share::WindowSession>),
     LayoutProfile(serde_json::Value),
     ConnectionQuality(ConnectionQuality),
@@ -2561,6 +2680,7 @@ pub enum Reply {
     CacheUsage(Vec<CacheDevice>),
     ReceivedFilesUsage(ReceivedFilesUsage),
     CacheClear(CacheDeviceClear),
+    ComputerUse(String),
     ClipboardSettings(ClipboardSettings),
     ClipboardActivity(Vec<ClipActivity>),
     FileTransfer(Option<FileTransferStatus>),
@@ -2588,18 +2708,37 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
     use Request as R;
     let unit = |r: ApiResult<()>| r.map(|()| Reply::Unit);
     match req {
+        R::ConfirmDisplayDriver => api.confirm_display_driver().map(Reply::DisplayDriver),
+        R::DisplayDriverStatus => api.display_driver_status().map(Reply::DisplayDriver),
+        R::InstallDisplayDriver => api
+            .change_display_driver(oink_vdisplay::Change::Install)
+            .map(Reply::DisplayDriver),
+        R::UninstallDisplayDriver => api
+            .change_display_driver(oink_vdisplay::Change::Uninstall)
+            .map(Reply::DisplayDriver),
         R::WindowDisplayAccess => api.window_display_access().map(Reply::WindowDisplayAccess),
         R::SetWindowDisplayAccess { peer, scope, allowed } => api
             .set_window_display_access(peer, scope, allowed)
             .map(Reply::WindowDisplayAccess),
+        R::WindowShareDirections => api.window_share_directions().map(Reply::WindowShareDirections),
         R::WindowSharePeers => api.window_share_peers().map(Reply::WindowSharePeers),
         R::WindowShareSources => api.window_share_sources().map(Reply::WindowSharePeers),
         R::WindowShareRequest { peer } => api.window_share_request(peer).map(Reply::WindowShareSession),
         R::WindowShareStart { peer } => api.window_share_start(peer).map(Reply::WindowShareSession),
+        R::IndependentPeers => api.independent_peers().map(Reply::WindowSharePeers),
+        R::IndependentStart { peer } => api.independent_start(peer).map(Reply::WindowShareSession),
+        R::IndependentStopEmpty { session_id } => api.independent_stop_empty(session_id).map(Reply::IndependentStopped),
+        R::IndependentWindows => api.independent_windows().map(Reply::IndependentWindows),
+        R::IndependentSend { peer, id, pid } => unit(api.independent_send(peer, id, pid)),
         R::WindowShareSessions => api.window_share_sessions().map(Reply::WindowShareSessions),
         R::WindowShareAnswer { session_id, sdp } => unit(api.window_share_answer(session_id, sdp)),
         R::WindowShareSurface { surface } => unit(api.window_share_surface(surface)),
         R::WindowShareViewerSize { session_id, size } => unit(api.window_share_viewer_size(session_id, size)),
+        R::WindowShareViewerPlace {
+            session_id,
+            area,
+            covers,
+        } => unit(api.window_share_viewer_place(session_id, area, covers)),
         R::WindowShareStop { session_id } => unit(api.window_share_stop(session_id)),
         R::LayoutProfiles => api
             .layout_profile_command(crate::layout_profiles::types::Command::Query)
@@ -2779,6 +2918,7 @@ pub fn dispatch<A: AgentApi + ?Sized>(api: &A, req: Request) -> ApiResult<Reply>
         R::SetInputSettings { settings } => unit(api.set_input_settings(settings)),
         R::CacheUsage { device } => api.cache_usage(device).map(Reply::CacheUsage),
         R::ClearCache { device } => api.clear_cache(device).map(Reply::CacheClear),
+        R::ComputerUse(operation) => api.computer_use(operation).map(Reply::ComputerUse),
         R::ReceivedFilesUsage => api.received_files_usage().map(Reply::ReceivedFilesUsage),
         R::SetReceivedFilesCleanup { cleanup } => unit(api.set_received_files_cleanup(cleanup)),
         R::OpenReceivedFiles => unit(api.open_received_files()),
@@ -2833,6 +2973,87 @@ pub fn parse_address(input: &str, default_port: u16) -> ApiResult<std::net::Sock
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_window_ipc_selects_a_local_window_by_number_and_process() {
+        use serde_json::json;
+        let peer = DeviceKey(DeviceId([0xab; 32]));
+        for (request, value) in [
+            (Request::IndependentPeers, json!({"method":"independent_peers"})),
+            (
+                Request::IndependentStart { peer },
+                json!({"method":"independent_start","params":{"peer":peer}}),
+            ),
+            (
+                Request::IndependentStopEmpty {
+                    session_id: "a".repeat(32),
+                },
+                json!({"method":"independent_stop_empty","params":{"session_id":"a".repeat(32)}}),
+            ),
+            (Request::IndependentWindows, json!({"method":"independent_windows"})),
+            (
+                Request::IndependentSend { peer, id: 42, pid: 7 },
+                json!({"method":"independent_send","params":{"peer":peer,"id":42,"pid":7}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        }
+        for params in [
+            json!({"peer":peer,"id":42}),
+            json!({"peer":peer,"id":42,"pid":7,"title":"forbidden"}),
+        ] {
+            assert!(serde_json::from_value::<Request>(json!({"method":"independent_send", "params":params})).is_err());
+        }
+    }
+
+    #[test]
+    fn window_share_directions_keep_independent_states_and_reasons_over_ipc() {
+        use DisplayAvailability::{ActionRequired, Available, NotOffered};
+        use serde_json::json;
+
+        for (request, method) in [
+            (Request::WindowShareDirections, "window_share_directions"),
+            (Request::WindowSharePeers, "window_share_peers"),
+            (Request::WindowShareSources, "window_share_sources"),
+        ] {
+            let value = json!({ "method": method });
+            assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        }
+
+        let peer = DeviceKey(DeviceId([0xab; 32]));
+        for (reason, label) in [
+            (DisplayReason::UpdateRequired, "update_required"),
+            (DisplayReason::DirectRequired, "direct_required"),
+            (DisplayReason::Paused, "paused"),
+            (DisplayReason::Unavailable, "unavailable"),
+        ] {
+            let rows = vec![
+                DisplayDirections {
+                    peer,
+                    give: Available,
+                    show: ActionRequired { reason },
+                },
+                DisplayDirections {
+                    peer: DeviceId([0xcd; 32]).into(),
+                    give: NotOffered,
+                    show: Available,
+                },
+            ];
+            let value = serde_json::to_value(Reply::WindowShareDirections(rows.clone())).unwrap();
+            assert_eq!(
+                value,
+                json!([
+                    {"peer": "ab".repeat(32), "give": {"state": "available"},
+                     "show": {"state": "action_required", "reason": label}},
+                    {"peer": "cd".repeat(32), "give": {"state": "not_offered"}, "show": {"state": "available"}}
+                ])
+            );
+            assert_eq!(serde_json::from_value::<Vec<DisplayDirections>>(value).unwrap(), rows);
+        }
+        assert!(serde_json::from_value::<DisplayAvailability>(json!({"state":"action_required"})).is_err());
+    }
+
     #[test]
     fn backend_startup_detail_survives_both_ipc_hops() {
         let error = ApiError::Unavailable {
@@ -3214,8 +3435,10 @@ fn test_input_settings() -> InputSettings {
         native_multifinger: true,
         mac_scroll_feel: true,
         forward_injected_input: false,
+        computer_use: false,
         take_foreground_on_leave: false,
         forward_wheel_by_lines: true,
+        window_drag: WindowDrag::KeyAtEdge,
         emergency_hold_ms: 5000,
         device_gain: 1.,
         scroll: ScrollSettings { speed: 1. },

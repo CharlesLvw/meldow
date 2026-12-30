@@ -296,6 +296,10 @@ impl Driver {
         self.adapter
             .router_mut()
             .set_touchpad_contacts(self.inject.backend().touchpad_contacts());
+        // Windows only knows some time after the start whether its hardware allows this.
+        self.adapter
+            .router_mut()
+            .enable_window_drag(crate::streams::window_share::gives_windows());
         let layout = self.snapshots.layout.load();
         if !Arc::ptr_eq(&layout, &self.layout) {
             let focus = self.adapter.router().focus().holder;
@@ -310,7 +314,11 @@ impl Driver {
             // would cancel an in-progress gap crossing and edge resistance.
             let changed = layout.devices != self.layout.devices
                 || layout.layout != self.layout.layout
-                || layout.owners != self.layout.owners;
+                || layout.owners != self.layout.owners
+                || !layout
+                    .topology
+                    .topology()
+                    .same_virtual_displays(self.layout.topology.topology());
             self.layout = layout;
             self.sync_layout(changed);
         }
@@ -771,21 +779,20 @@ impl Driver {
                 .router_mut()
                 .set_window_share_source(session_id, peer, geometry),
             InputCommand::WindowShareInput(mut input) => {
+                use oink_foundation::window_share::WindowInputEvent;
                 if self.adapter.router().dnd_pointer_active() && !window_input_cleanup(&input.event) {
                     // The native drag raced the owner's ordinary-thread preflight.
                     // Release what the viewer still holds in place of this event.
                     // The source stays installed, which keeps the owner's
                     // input_active accurate, and the extended display stays open.
-                    input.event = oink_foundation::window_share::WindowInputEvent::Release;
-                } else if matches!(
-                    input.event,
-                    oink_foundation::window_share::WindowInputEvent::Pointer { .. }
-                ) {
-                    // The native Windows cursor leads this motion. Rendering the
-                    // injected position back on top of it would create a trailing copy.
+                    input.event = WindowInputEvent::Release;
+                }
+                // Ownership follows an accepted move or press, before queued
+                // injection runs. Stale geometry and replayed packets cannot
+                // hide the pointer that just took over on the source.
+                if self.adapter.router_mut().window_share_input(input) {
                     self.shared.viewer_pointer.store(true, Ordering::Release);
                 }
-                self.adapter.router_mut().window_share_input(input);
             }
             InputCommand::WindowShareRelease { session_id } => {
                 self.adapter.router_mut().release_window_share(&session_id)
@@ -1271,6 +1278,10 @@ impl Driver {
                 self.adapter.router_mut().on_dnd_event(event);
             }
             InputCommand::DndAvailable(available) => self.adapter.router_mut().set_dnd_available(available),
+            InputCommand::CarryWindow { reply } => {
+                let _ = reply.send(self.adapter.router_mut().carry_window());
+            }
+            InputCommand::KeepWindow => self.adapter.router_mut().keep_window(),
             InputCommand::DndItems {
                 peer,
                 stream,
@@ -2537,13 +2548,16 @@ impl CaptureLoop for Driver {
             self.adapter.router_mut().set_mac_caps_switch(enabled.unwrap_or(false));
         }
         let disposition = self.adapter.router_mut().on_local_event(event, now);
-        // A release/blur leaves the Mac cursor parked at its last injected
-        // position. Only real motion transfers ownership back to macOS: this
-        // one from local hardware, and the one from another computer's mouse
-        // where its motion is injected.
+        // A physical press can take over without moving first. Neither an
+        // injected echo nor the end of an older drag should switch it back.
+        let takes_pointer = match event.event {
+            oink_foundation::input::InputEvent::PointerDelta { dx, dy } => dx != 0. || dy != 0.,
+            oink_foundation::input::InputEvent::Button { pressed, .. } => pressed,
+            _ => false,
+        };
         if event.physical
             && disposition == Disposition::Pass
-            && matches!(event.event, oink_foundation::input::InputEvent::PointerDelta {dx,dy} if dx != 0. || dy != 0.)
+            && takes_pointer
             && self.shared.viewer_pointer.load(Ordering::Relaxed)
             && self.adapter.router().focus().holder == self.local
         {

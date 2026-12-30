@@ -5,10 +5,11 @@ use crate::{
     session::Boot,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// The W0 lane and its window-session messages, as first released.
 pub const CAPABILITY: &str = "oink.window-share/1";
-/// Sessions that show a Mac extended display: larger pictures, viewer sizes,
+/// Sessions that show an extended display: larger pictures, viewer sizes,
 /// no single source window. A peer with only [`CAPABILITY`] cannot take part.
 pub const DISPLAY_CAPABILITY: &str = "oink.display-extension/1";
 pub const MAX_SDP_BYTES: usize = 8 * 1024;
@@ -19,8 +20,51 @@ pub const FLEXIBLE_VIDEO_CAPABILITY: &str = "oink.display-geometry/1";
 pub const REFRESH_CAPABILITY: &str = "oink.display-refresh/1";
 /// The source may identify its virtual display in the acknowledged geometry.
 pub const DISPLAY_KEY_CAPABILITY: &str = "meldow.display-key/1";
-/// A Windows viewer may ask an authorized Mac source to open a display.
+/// A viewer may ask an authorized source to open a display.
 pub const DISPLAY_REQUEST_CAPABILITY: &str = "meldow.display-request/1";
+/// Both ends support a viewer on macOS.
+pub const MAC_VIEWER_CAPABILITY: &str = "meldow.display-viewer-macos/1";
+/// Both ends support a Windows source and its display device path.
+pub const WINDOWS_SOURCE_CAPABILITY: &str = "meldow.display-source-windows/1";
+/// Independent windows sharing one four-track video transport.
+pub const INDEPENDENT_CAPABILITY: &str = "meldow.independent-windows/1";
+/// The original four-track capability also covers Mac senders that cannot
+/// receive independent windows. A Mac viewer needs this additional agreement,
+/// so the computer that sends the windows offers it as well.
+pub const INDEPENDENT_MAC_VIEWER_CAPABILITY: &str = "meldow.independent-mac-viewer/1";
+/// Tracks per connection are part of the SDP contract, independent of the
+/// number of windows the owner can admit.
+pub const WINDOW_SLOTS: usize = 4;
+/// A resource guard on both ends. Allocate another connection only on demand.
+pub const MAX_INDEPENDENT_WINDOWS: usize = 4 * WINDOW_SLOTS;
+pub const WINDOW_RESUME_CAPABILITY: &str = "meldow.window-resume/1";
+pub const WINDOW_GROUPS_CAPABILITY: &str = "meldow.window-groups/1";
+/// The viewer reports which of its monitors shows the picture.
+pub const VIEWER_PLACE_CAPABILITY: &str = "meldow.display-place/1";
+/// The viewer takes a window that is still under the pointer's button, and the
+/// icon of a window's application.
+pub const WINDOW_CARRY_CAPABILITY: &str = "meldow.window-carry/1";
+/// Single windows come from Windows too. A Mac gets every application over a
+/// connection of its own, as it shows them in processes of their own.
+pub const WINDOW_APPS_CAPABILITY: &str = "meldow.window-apps/1";
+/// Base64 text of an icon. With its session id it has to fit one message of the
+/// control lane, whose content is limited to 15 KiB.
+pub const MAX_ICON_BYTES: usize = 14 * 1024;
+
+/// The prefix identifies one WebRTC connection. Each reuse of a track gets
+/// a fresh suffix, so an old viewer cannot issue commands for its successor.
+pub fn independent_group(id: &str) -> Option<&str> {
+    independent_slot(id).map(|_| &id[..24])
+}
+
+pub fn independent_slot(id: &str) -> Option<usize> {
+    if !valid_session_id(id) || !id.starts_with("af") || id.as_bytes()[30] != b'a' {
+        return None;
+    }
+    let slot = usize::from(id.as_bytes()[31] - b'0');
+    (slot < WINDOW_SLOTS).then_some(slot)
+}
+
 pub const DEFAULT_VIDEO_FPS: u32 = 60;
 pub const MAX_VIDEO_FPS: u32 = 240;
 pub const MAX_VIDEO_EDGE: u32 = 4096;
@@ -35,8 +79,20 @@ pub fn valid_session_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Exact CFUUID spelling is retained for matching the owner's DisplayInfo.key.
+/// An opaque monitor interface path from QueryDisplayConfig. Keep it exactly
+/// as enumerated for comparison with the owner's display inventory.
+pub fn valid_windows_display_key(key: &str) -> bool {
+    key.len() <= 256
+        && key
+            .strip_prefix(r"\\?\DISPLAY#")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| (b' '..=b'~').contains(&byte)))
+}
+
+/// The owner identifies its display by a macOS CFUUID or a Windows monitor path.
 pub fn valid_source_display_key(key: &str) -> bool {
+    if valid_windows_display_key(key) {
+        return true;
+    }
     key.len() == 36
         && key != "00000000-0000-0000-0000-000000000000"
         && key.bytes().enumerate().all(|(i, b)| match i {
@@ -114,6 +170,22 @@ pub struct ViewerSize {
     /// Zero when the monitor rate is unknown or the peer predates negotiation.
     #[serde(default, skip_serializing_if = "unknown_refresh")]
     pub refresh_hz: u32,
+}
+
+/// Which monitor of the viewing computer shows the picture. The picture covers
+/// it only in full screen and in front of the person: not in a window, while
+/// minimized, on another Space or behind another window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerPlace {
+    /// The monitor's key in the viewing computer's display inventory.
+    pub monitor: String,
+    pub covers: bool,
+}
+impl ViewerPlace {
+    pub fn valid(&self) -> bool {
+        !self.monitor.is_empty() && self.monitor.len() <= 512
+    }
 }
 
 fn unknown_refresh(hz: &u32) -> bool {
@@ -258,13 +330,69 @@ pub struct WindowSession {
     pub state: WindowState,
     pub offer_sdp: Option<String>,
     pub error: Option<String>,
-    /// The session shows the source Mac's extended display rather than one window.
+    /// The session shows the source computer's extended display.
     #[serde(default)]
     pub display: bool,
     /// Owned by this device for Source sessions, by `peer` for Viewer sessions.
     /// Only exposed while a dedicated display is ready and its binding is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_display_key: Option<String>,
+    /// Where the viewer shows a live session, known to both ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<ViewerPlace>,
+    /// Viewer only: the window hangs on the pointer until the person lets go. See [`valid_hold`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<f64>,
+    /// Viewer only: where the person let go of it, for a viewer that has no window yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<WindowRelease>,
+    /// Viewer only: the icon of the window's application. See [`valid_icon`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Arc<str>>,
+    /// Viewer only: the source's window is minimized, and so is the viewer's
+    /// until the person brings that one back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
+}
+impl WindowSession {
+    /// The person brings the window here with the pointer, or just did.
+    pub fn dragged(&self) -> bool {
+        self.held.is_some() || self.released.is_some()
+    }
+
+    /// Names what one viewer process on a Mac shows: an extended display by
+    /// itself, or all single windows of one media connection, which processes
+    /// cannot share. Only the first is a whole session id.
+    pub fn viewer_key(&self) -> &str {
+        independent_group(&self.id)
+            .filter(|_| !self.display)
+            .unwrap_or(&self.id)
+    }
+}
+
+/// The pointer's global position, as the viewer's system counts it: points from
+/// the upper left corner of the primary screen on a Mac, pixels on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowRelease {
+    pub x: f64,
+    pub y: f64,
+    /// What [`WindowSession::held`] was.
+    pub share: f64,
+}
+
+/// Where along the width of its title bar the pointer holds a window, from 0 to 1.
+pub fn valid_hold(share: f64) -> bool {
+    (0.0..=1.0).contains(&share)
+}
+
+/// A PNG as Base64 text, recognized by its signature.
+pub fn valid_icon(png: &str) -> bool {
+    png.len() <= MAX_ICON_BYTES
+        && png.starts_with("iVBORw0KGgo")
+        && png
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -276,6 +404,10 @@ pub struct WindowSurface {
     pub focused: bool,
     pub visible: bool,
     pub media_ready: bool,
+    /// Something else lies over the viewer where the pointer is, the Dock or a
+    /// notification for example. A click there is not meant for the picture.
+    #[serde(default)]
+    pub covered: bool,
 }
 impl WindowSurface {
     pub fn valid(&self) -> bool {
@@ -343,6 +475,12 @@ pub enum WindowInputEvent {
     Release,
 }
 impl WindowInput {
+    /// A viewer must leave unsupported HID pages to the local OS. They
+    /// cannot be represented as valid keyboard events on the control lane.
+    pub fn supports_key(code: KeyCode) -> bool {
+        matches!(code.page(), KeyCode::PAGE_KEYBOARD | KeyCode::PAGE_CONSUMER)
+    }
+
     pub fn valid(&self) -> bool {
         valid_session_id(&self.session_id)
             && self.sequence > 0
@@ -351,12 +489,10 @@ impl WindowInput {
                 WindowInputEvent::Pointer { u, v } => {
                     u.is_finite() && v.is_finite() && (0.0..=1.0).contains(u) && (0.0..=1.0).contains(v)
                 }
-                WindowInputEvent::Key { code, .. } | WindowInputEvent::Repeat { code, .. } => {
-                    code.page() == KeyCode::PAGE_KEYBOARD || code.page() == KeyCode::PAGE_CONSUMER
+                WindowInputEvent::Key { code, .. } | WindowInputEvent::Repeat { code, .. } => Self::supports_key(*code),
+                WindowInputEvent::ResolvedKey { physical, code, .. } => {
+                    Self::supports_key(*physical) && Self::supports_key(*code)
                 }
-                WindowInputEvent::ResolvedKey { physical, code, .. } => [physical, code]
-                    .into_iter()
-                    .all(|key| key.page() == KeyCode::PAGE_KEYBOARD || key.page() == KeyCode::PAGE_CONSUMER),
                 WindowInputEvent::Scroll {
                     dx, dy, wheel_steps, ..
                 } => {
@@ -383,6 +519,30 @@ impl WindowInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_display_keys_preserve_the_native_identities_and_bound_device_paths() {
+        let uuid = "12345678-90aB-Cdef-0123-456789ABCDEF";
+        assert!(valid_source_display_key(uuid));
+        assert!(!valid_windows_display_key(uuid));
+        let prefix = r"\\?\DISPLAY#";
+        let full = format!("{prefix}{}", "A".repeat(256 - prefix.len()));
+        assert!(valid_windows_display_key(&full));
+        assert!(!valid_source_display_key(&format!("{full}X")));
+        for invalid in [
+            "00000000-0000-0000-0000-000000000000",
+            "12345678-90ab-cdef-0123-456789ABCDEG",
+            r"\\.\DISPLAY1",
+            r"\\?\ROOT#DISPLAY#0000",
+            prefix,
+            r"\\?\DISPLAY#非ASCII",
+        ] {
+            assert!(!valid_source_display_key(invalid));
+        }
+        for control in ['\0', '\n', '\r', '\t', '\x1f', '\x7f'] {
+            assert!(!valid_source_display_key(&format!("{prefix}TEST{control}")));
+        }
+    }
+
     #[test]
     fn normalized_scroll_units_and_optional_raw_steps_roundtrip_without_notch_conversion() {
         let event = WindowInputEvent::Scroll {

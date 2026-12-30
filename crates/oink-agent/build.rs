@@ -63,7 +63,9 @@ fn sparkle() {
         .flag(format!("-F{directory}"))
         .compile("oink_update_macos");
     println!("cargo:rustc-link-search=framework={directory}");
-    println!("cargo:rustc-link-lib=framework=Sparkle");
+    // Only the programs of this package update the app. The interface links this
+    // library as well, and a copy of its bundle has no frameworks beside it.
+    println!("cargo:rustc-link-arg-bins=-Wl,-framework,Sparkle");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
 }

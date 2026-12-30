@@ -255,6 +255,10 @@ pub(super) struct Owner {
     held_config_states: Option<Vec<(LinkId, dto::GroupState)>>,
     last_state: Instant,
     displays: Vec<DisplayInfo>,
+    /// Native keys of the virtual displays this program made, each with the monitor that
+    /// shows it. A key stays for the life of the process: an observation made while the
+    /// display still existed may arrive after it is gone.
+    virtual_displays: BTreeMap<String, Option<ScreenId>>,
     displays_observed: bool,
     display_layout_dependency: Option<(GroupId, dto::ConfigVersion)>,
     detached: detached::DetachedScreens,
@@ -501,6 +505,7 @@ impl Owner {
             held_config_states: None,
             last_state: Instant::now(),
             displays: vec![],
+            virtual_displays: BTreeMap::new(),
             displays_observed: false,
             display_layout_dependency: None,
             detached,

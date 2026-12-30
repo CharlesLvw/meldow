@@ -1,5 +1,8 @@
+mod app_windows;
+pub use app_windows::WindowSender;
+
 use crate::capture::{self, CaptureSession, EncodedFrame};
-use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorSample};
+use crate::cursor::{CHANNEL_LABEL, CursorBitmap, CursorMessage, CursorOwner, CursorSample};
 use crate::receiver::CURSOR_SDP_HINT;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oink_foundation::window_share::{MAX_SDP_BYTES, WindowGeometry};
@@ -83,6 +86,8 @@ struct State {
     closed: AtomicBool,
     cursor_advertised: AtomicBool,
     connection: watch::Sender<ConnectionState>,
+    /// Only independent windows can resume their individual streams.
+    interrupted_at: Option<watch::Sender<Option<tokio::time::Instant>>>,
     gathering: watch::Sender<bool>,
     on_error: ErrorCallback,
     /// The receiver's declared H.264 `level_idc`, 0 until negotiated.
@@ -155,8 +160,25 @@ impl PeerConnectionEventHandler for Handler {
         match state {
             RTCPeerConnectionState::Connected if !self.0.closed.load(Ordering::Acquire) => {
                 self.0.connection.send_replace(ConnectionState::Connected);
+                if let Some(interrupted) = &self.0.interrupted_at {
+                    interrupted.send_if_modified(|at| at.take().is_some());
+                }
             }
-            RTCPeerConnectionState::Disconnected | RTCPeerConnectionState::Failed => {
+            RTCPeerConnectionState::Disconnected => {
+                if let Some(interrupted) = &self.0.interrupted_at {
+                    // Repeated callbacks for the same outage must not extend the grace period.
+                    interrupted.send_if_modified(|at| {
+                        if at.is_some() {
+                            return false;
+                        }
+                        *at = Some(tokio::time::Instant::now());
+                        true
+                    });
+                } else {
+                    self.0.fail("window video connection was interrupted");
+                }
+            }
+            RTCPeerConnectionState::Failed => {
                 self.0.fail("window video connection was interrupted");
             }
             RTCPeerConnectionState::Closed => {
@@ -170,13 +192,18 @@ impl PeerConnectionEventHandler for Handler {
 /// Owns capture, one video track, and its media task. SDP strings are plain SDP,
 /// not JSON descriptions. Callers must authenticate the peer before exchanging them.
 pub struct Sender {
-    connection: Arc<dyn PeerConnection>,
-    state: Arc<State>,
+    transport: Transport,
     capture: CaptureOwner,
     frames: Arc<FrameQueue>,
     cursor_geometry: Option<watch::Sender<WindowGeometry>>,
     task: Mutex<Option<JoinHandle<()>>>,
     reporter: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// One authenticated media route, shared by every track in an offer.
+struct Transport {
+    connection: Arc<dyn PeerConnection>,
+    state: Arc<State>,
     signaling: tokio::sync::Mutex<Signaling>,
     runtime: tokio::runtime::Handle,
     #[cfg(feature = "test-support")]
@@ -186,7 +213,7 @@ pub struct Sender {
 impl fmt::Debug for Sender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sender")
-            .field("closed", &self.state.closed.load(Ordering::Acquire))
+            .field("closed", &self.transport.state.closed.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -212,9 +239,12 @@ impl Sender {
         tracing::info!(%peer_address, requested_bind = %bind, "window video route selected");
         let (cursor_geometry, cursor_rect) = watch::channel(geometry);
         let mut sampler = capture::CursorSampler::new(display);
-        let cursor = CursorSource {
+        let owner = CursorOwner {
             owns_cursor_hide,
             viewer_pointer,
+        };
+        let cursor = CursorSource {
+            owner: owner.clone(),
             rect: cursor_rect,
             sample: Some(Box::new(move |geometry| sampler.sample(geometry))),
             #[cfg(feature = "test-support")]
@@ -222,12 +252,13 @@ impl Sender {
         };
         let mut sender = Self::new(bind, on_geometry, on_error, Some(cursor)).await?;
         sender.cursor_geometry = Some(cursor_geometry);
-        *lock(&sender.state.size) = (geometry.width, geometry.height);
+        *lock(&sender.transport.state.size) = (geometry.width, geometry.height);
         let frames = Arc::clone(&sender.frames);
-        let state = Arc::clone(&sender.state);
+        let pending = Arc::clone(&frames);
+        let state = Arc::clone(&sender.transport.state);
         let capture_state = Arc::clone(&state);
         let started = tokio::task::spawn_blocking(move || {
-            capture::start_display(
+            capture::start_sender_display(
                 display,
                 geometry,
                 Arc::new(move |frame| {
@@ -238,6 +269,9 @@ impl Sender {
                     }
                 }),
                 Arc::new(move |error| capture_state.fail(error)),
+                Arc::new(move || pending.recover()),
+                #[cfg(windows)]
+                owner,
             )
         })
         .await
@@ -248,7 +282,7 @@ impl Sender {
                 let mut pending = Some(capture);
                 {
                     let mut owner = lock(&sender.capture);
-                    if !sender.state.closed.load(Ordering::Acquire) {
+                    if !sender.transport.state.closed.load(Ordering::Acquire) {
                         *owner = pending.take().map(Arc::new);
                     }
                 }
@@ -272,119 +306,15 @@ impl Sender {
         on_error: ErrorCallback,
         cursor: Option<CursorSource>,
     ) -> Result<Self> {
-        let runtime = tokio::runtime::Handle::try_current().context("window video needs the agent runtime")?;
-        let (connection_state, _) = watch::channel(ConnectionState::Pending);
-        let (gathering, _) = watch::channel(false);
-        let state = Arc::new(State {
-            closed: AtomicBool::new(false),
-            cursor_advertised: AtomicBool::new(false),
-            connection: connection_state,
-            gathering,
-            on_error,
-            negotiated_level: AtomicU8::new(0),
-            size: Mutex::new((0, 0)),
-        });
-        let mut random = [0_u8; 4];
-        getrandom::fill(&mut random).map_err(|error| anyhow!("cannot generate video stream identity: {error}"))?;
-        let ssrc = u32::from_ne_bytes(random).max(1);
-        let markers = Arc::new(FrameMarkers::default());
-        let codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_H264.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
-                rtcp_feedback: vec![RTCPFeedback {
-                    typ: "ccm".into(),
-                    parameter: "fir".into(),
-                }],
-            },
-            payload_type: 102,
-        };
-        let mut media_engine = MediaEngine::default();
-        media_engine.register_codec(codec.clone(), RtpCodecKind::Video)?;
-        media_engine.register_header_extension(
-            RTCRtpHeaderExtensionCapability {
-                uri: PLAYOUT_DELAY_URI.to_owned(),
-            },
-            RtpCodecKind::Video,
-            None,
-        )?;
-        let playout_delay_id = Arc::new(AtomicU8::new(0));
-        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
-        #[cfg(feature = "test-support")]
-        let wire_loss = Arc::new(AtomicU64::new(0));
+        let ssrc = new_ssrc()?;
+        let track = video_track(ssrc, format!("window-video-{ssrc:08x}"))?;
         let frames = Arc::new(FrameQueue::default());
-        // Pace originals before the NACK cache. Repairs bypass the pacing
-        // backlog so they can still meet the receiver's 40 ms deadline.
-        let registry = registry.with(
-            Slot::from(4500),
-            PacerBuilder::new()
-                .with_target_bitrate(BASE_PACING_BPS as f64)
-                .with_burst_bits((BURST_BYTES * 8) as f64)
-                .with_queue_limit(4096)
-                .build(),
-        );
-        let registry = registry.with(
-            Slot::from(500),
-            WireObserver {
-                frames: Arc::clone(&frames),
-                read: VecDeque::new(),
-                write: VecDeque::new(),
-                #[cfg(feature = "test-support")]
-                remaining: Arc::clone(&wire_loss),
-            },
-        );
-        let registry = registry.with(
-            Slot::from(14_000),
-            MediaObserver {
-                read: VecDeque::new(),
-                write: VecDeque::new(),
-                ssrc,
-                last_timestamp: None,
-                last_geometry: None,
-                markers: Arc::clone(&markers),
-                on_geometry,
-                state: Arc::clone(&state),
-                playout_delay_id: Arc::clone(&playout_delay_id),
-            },
-        );
-        let connection: Arc<dyn PeerConnection> = Arc::new(
-            PeerConnectionBuilder::new()
-                .with_media_engine(media_engine)
-                .with_interceptor_registry(registry)
-                .with_handler(Arc::new(Handler(Arc::clone(&state))))
-                .with_setting_engine(media_settings())
-                .with_data_channel_send_buffer_limit(CURSOR_BUFFER_LIMIT)
-                // One kernel-selected route to the authenticated peer; never expand
-                // wildcard binds across unrelated VPN or virtual interfaces.
-                .with_udp_addrs(vec![bind])
-                .build()
-                .await?,
-        );
-        let track = match TrackLocalStaticSample::new(
-            Instant::now(),
-            MediaStreamTrack::new(
-                format!("oink-window-{ssrc:08x}"),
-                format!("window-video-{ssrc:08x}"),
-                "Meldow shared window".to_owned(),
-                RtpCodecKind::Video,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(ssrc),
-                        ..Default::default()
-                    },
-                    codec: codec.rtp_codec,
-                    ..Default::default()
-                }],
-            ),
-        ) {
-            Ok(track) => Arc::new(track),
-            Err(error) => {
-                let _ = connection.close().await;
-                return Err(error.into());
-            }
-        };
+        let observer = ObservedTrack::new(ssrc, Arc::clone(&frames), on_geometry);
+        let markers = Arc::clone(&observer.markers);
+        let playout_delay_id = Arc::clone(&observer.playout_delay_id);
+        let transport = Transport::new(bind, on_error, vec![observer]).await?;
+        let connection = Arc::clone(&transport.connection);
+        let state = Arc::clone(&transport.state);
         let rtp_sender = match connection.add_track(Arc::clone(&track) as Arc<dyn TrackLocal>).await {
             Ok(sender) => sender,
             Err(error) => {
@@ -427,13 +357,250 @@ impl Sender {
             cursor,
         }));
         Ok(Self {
-            connection,
-            state,
+            transport,
             capture,
             frames,
             cursor_geometry: None,
             task: Mutex::new(Some(task)),
             reporter: Mutex::new(Some(reporter)),
+        })
+    }
+
+    /// Returns the complete, non-trickle offer.
+    pub async fn offer(&self) -> Result<String> {
+        self.transport.offer().await
+    }
+
+    /// Applies one authenticated receiver answer.
+    pub async fn answer(&self, sdp: String) -> Result<()> {
+        self.transport.answer(sdp).await
+    }
+
+    /// A confirmed Mac desktop location, even if the picture size did not change.
+    pub fn display_bounds(&self) -> Option<oink_foundation::window_share::WindowRect> {
+        lock(&self.capture).as_ref()?.confirmed_bounds()
+    }
+
+    /// The viewer's rate ceiling, already fitted to the video dimensions.
+    /// Repeated viewport reports must not undo a pressure-induced reduction.
+    pub fn set_frame_rate(&self, fps: u32) -> Result<()> {
+        ensure!((30..=240).contains(&fps), "display rate must be between 30 and 240 fps");
+        self.transport.state.check_open()?;
+        let mut cadence = lock(&self.frames.cadence);
+        if cadence.requested != fps {
+            let session = lock(&self.capture).clone().context("display capture is not running")?;
+            session.set_frame_rate(fps)?;
+            cadence.reset(fps);
+            self.frames.pacing_update.store(pacing_bps(fps), Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Applies a new display rectangle and/or encoded size. Queued frames of the
+    /// previous geometry are dropped; the next sent frame is a keyframe.
+    pub fn resize(&self, geometry: WindowGeometry) -> Result<()> {
+        self.transport.state.check_open()?;
+        {
+            let capture = lock(&self.capture);
+            capture
+                .as_ref()
+                .context("display capture is not running")?
+                .resize(geometry)?;
+        }
+        *lock(&self.transport.state.size) = (geometry.width, geometry.height);
+        if let Some(cursor_geometry) = &self.cursor_geometry {
+            cursor_geometry.send_replace(geometry);
+        }
+        self.frames.recover();
+        Ok(())
+    }
+
+    /// Cumulative counts from screen capture to sent frames, for measuring rates.
+    pub fn counters(&self) -> VideoCounters {
+        counters(&self.transport.state, &self.capture, &self.frames)
+    }
+
+    /// Stops capture and waits for the media task and peer connection to close.
+    pub async fn close(&self) {
+        self.transport.state.stop();
+        self.frames.close();
+        let task = lock(&self.task).take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        stop_capture(&self.capture).await;
+        let _ = self.transport.connection.close().await;
+    }
+
+    /// Supplies real encoded fixtures to the same WebRTC sender, without opening
+    /// screen capture. Available only to explicitly enabled verification tools.
+    #[cfg(feature = "test-support")]
+    pub async fn from_encoded(on_geometry: GeometryCallback, on_error: ErrorCallback) -> Result<(Self, EncodedInput)> {
+        Self::from_encoded_source(on_geometry, on_error, None).await
+    }
+
+    /// Supplies fixture video and a sampled cursor without opening screen capture.
+    #[cfg(feature = "test-support")]
+    pub async fn from_encoded_with_cursor(
+        geometry: WindowGeometry,
+        sample: impl FnMut(WindowGeometry) -> Option<CursorSample> + Send + 'static,
+        on_geometry: GeometryCallback,
+        on_error: ErrorCallback,
+    ) -> Result<(Self, EncodedInput)> {
+        let (_, rect) = watch::channel(geometry);
+        Self::from_encoded_source(
+            on_geometry,
+            on_error,
+            Some(CursorSource {
+                owner: CursorOwner {
+                    owns_cursor_hide: || false,
+                    viewer_pointer: Arc::default(),
+                },
+                rect,
+                sample: Some(Box::new(sample)),
+                fixture: true,
+            }),
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn from_encoded_source(
+        on_geometry: GeometryCallback,
+        on_error: ErrorCallback,
+        cursor: Option<CursorSource>,
+    ) -> Result<(Self, EncodedInput)> {
+        let sender = Self::new(SocketAddr::from(([127, 0, 0, 1], 0)), on_geometry, on_error, cursor).await?;
+        let input = EncodedInput {
+            frames: Arc::clone(&sender.frames),
+            state: Arc::clone(&sender.transport.state),
+            wire_loss: Arc::clone(&sender.transport.wire_loss),
+        };
+        Ok((sender, input))
+    }
+}
+
+fn video_codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
+            rtcp_feedback: vec![RTCPFeedback {
+                typ: "ccm".into(),
+                parameter: "fir".into(),
+            }],
+        },
+        payload_type: 102,
+    }
+}
+
+fn new_ssrc() -> Result<u32> {
+    let mut random = [0_u8; 4];
+    getrandom::fill(&mut random).map_err(|error| anyhow!("cannot generate video stream identity: {error}"))?;
+    Ok(u32::from_ne_bytes(random).max(1))
+}
+
+fn video_track(ssrc: u32, id: String) -> Result<Arc<TrackLocalStaticSample>> {
+    Ok(Arc::new(TrackLocalStaticSample::new(
+        Instant::now(),
+        MediaStreamTrack::new(
+            format!("oink-window-{ssrc:08x}"),
+            id,
+            "Meldow shared window".to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: video_codec().rtp_codec,
+                ..Default::default()
+            }],
+        ),
+    )?))
+}
+
+impl Transport {
+    async fn new(bind: SocketAddr, on_error: ErrorCallback, streams: Vec<ObservedTrack>) -> Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current().context("window video needs the agent runtime")?;
+        let (connection_state, _) = watch::channel(ConnectionState::Pending);
+        let (gathering, _) = watch::channel(false);
+        let state = Arc::new(State {
+            closed: AtomicBool::new(false),
+            cursor_advertised: AtomicBool::new(false),
+            connection: connection_state,
+            interrupted_at: (streams.len() > 1).then(|| watch::channel(None).0),
+            gathering,
+            on_error,
+            negotiated_level: AtomicU8::new(0),
+            size: Mutex::new((0, 0)),
+        });
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_codec(video_codec(), RtpCodecKind::Video)?;
+        media_engine.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: PLAYOUT_DELAY_URI.to_owned(),
+            },
+            RtpCodecKind::Video,
+            None,
+        )?;
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        #[cfg(feature = "test-support")]
+        let wire_loss = Arc::new(AtomicU64::new(0));
+        // Keep the existing desktop's repair fast path. In a window group
+        // simultaneous NACKs can otherwise release hundreds of repairs in one
+        // burst. Meter the combined traffic just after the NACK responder.
+        let (pacer_slot, burst_bytes) = if streams.len() > 1 {
+            (Slot::Pacer, 16 * 1024)
+        } else {
+            (Slot::from(4500), BURST_BYTES)
+        };
+        let registry = registry.with(
+            pacer_slot,
+            PacerBuilder::new()
+                .with_target_bitrate(BASE_PACING_BPS as f64)
+                .with_burst_bits((burst_bytes * 8) as f64)
+                .with_queue_limit(4096)
+                .build(),
+        );
+        let registry = registry.with(
+            Slot::from(500),
+            WireObserver {
+                streams: streams.iter().map(|s| (s.ssrc, Arc::clone(&s.frames))).collect(),
+                read: VecDeque::new(),
+                write: VecDeque::new(),
+                #[cfg(feature = "test-support")]
+                remaining: Arc::clone(&wire_loss),
+            },
+        );
+        let registry = registry.with(
+            Slot::from(14_000),
+            MediaObserver {
+                read: VecDeque::new(),
+                write: VecDeque::new(),
+                streams,
+                state: Arc::clone(&state),
+            },
+        );
+        let connection: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
+                .with_handler(Arc::new(Handler(Arc::clone(&state))))
+                .with_setting_engine(media_settings())
+                .with_data_channel_send_buffer_limit(CURSOR_BUFFER_LIMIT)
+                // One kernel-selected route to the authenticated peer; never expand
+                // wildcard binds across unrelated VPN or virtual interfaces.
+                .with_udp_addrs(vec![bind])
+                .build()
+                .await?,
+        );
+
+        Ok(Self {
+            connection,
+            state,
             signaling: tokio::sync::Mutex::new(Signaling::default()),
             runtime,
             #[cfg(feature = "test-support")]
@@ -503,106 +670,15 @@ impl Sender {
         signaling.answer = Some(sdp);
         Ok(())
     }
+}
 
-    /// A confirmed Mac desktop location, even if the picture size did not change.
-    pub fn display_bounds(&self) -> Option<oink_foundation::window_share::WindowRect> {
-        lock(&self.capture).as_ref()?.confirmed_bounds()
-    }
-
-    /// The viewer's rate ceiling, already fitted to the video dimensions.
-    /// Repeated viewport reports must not undo a pressure-induced reduction.
-    pub fn set_frame_rate(&self, fps: u32) -> Result<()> {
-        ensure!((30..=240).contains(&fps), "display rate must be between 30 and 240 fps");
-        self.state.check_open()?;
-        let mut cadence = lock(&self.frames.cadence);
-        if cadence.requested != fps {
-            let session = lock(&self.capture).clone().context("display capture is not running")?;
-            session.set_frame_rate(fps)?;
-            cadence.reset(fps);
-            self.frames.pacing_update.store(pacing_bps(fps), Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// Applies a new display rectangle and/or encoded size. Queued frames of the
-    /// previous geometry are dropped; the next sent frame is a keyframe.
-    pub fn resize(&self, geometry: WindowGeometry) -> Result<()> {
-        self.state.check_open()?;
-        {
-            let capture = lock(&self.capture);
-            capture
-                .as_ref()
-                .context("display capture is not running")?
-                .resize(geometry)?;
-        }
-        *lock(&self.state.size) = (geometry.width, geometry.height);
-        if let Some(cursor_geometry) = &self.cursor_geometry {
-            cursor_geometry.send_replace(geometry);
-        }
-        self.frames.recover();
-        Ok(())
-    }
-
-    /// Cumulative counts from screen capture to sent frames, for measuring rates.
-    pub fn counters(&self) -> VideoCounters {
-        counters(&self.state, &self.capture, &self.frames)
-    }
-
-    /// Stops capture and waits for the media task and peer connection to close.
-    pub async fn close(&self) {
+impl Drop for Transport {
+    fn drop(&mut self) {
         self.state.stop();
-        self.frames.close();
-        let task = lock(&self.task).take();
-        if let Some(task) = task {
-            let _ = task.await;
-        }
-        stop_capture(&self.capture).await;
-        let _ = self.connection.close().await;
-    }
-
-    /// Supplies real encoded fixtures to the same WebRTC sender, without opening
-    /// screen capture. Available only to explicitly enabled verification tools.
-    #[cfg(feature = "test-support")]
-    pub async fn from_encoded(on_geometry: GeometryCallback, on_error: ErrorCallback) -> Result<(Self, EncodedInput)> {
-        Self::from_encoded_source(on_geometry, on_error, None).await
-    }
-
-    /// Supplies fixture video and a sampled cursor without opening screen capture.
-    #[cfg(feature = "test-support")]
-    pub async fn from_encoded_with_cursor(
-        geometry: WindowGeometry,
-        sample: impl FnMut(WindowGeometry) -> Option<CursorSample> + Send + 'static,
-        on_geometry: GeometryCallback,
-        on_error: ErrorCallback,
-    ) -> Result<(Self, EncodedInput)> {
-        let (_, rect) = watch::channel(geometry);
-        Self::from_encoded_source(
-            on_geometry,
-            on_error,
-            Some(CursorSource {
-                owns_cursor_hide: || false,
-                viewer_pointer: Arc::default(),
-                rect,
-                sample: Some(Box::new(sample)),
-                fixture: true,
-            }),
-        )
-        .await
-    }
-
-    #[cfg(feature = "test-support")]
-    async fn from_encoded_source(
-        on_geometry: GeometryCallback,
-        on_error: ErrorCallback,
-        cursor: Option<CursorSource>,
-    ) -> Result<(Self, EncodedInput)> {
-        let sender = Self::new(SocketAddr::from(([127, 0, 0, 1], 0)), on_geometry, on_error, cursor).await?;
-        let input = EncodedInput {
-            frames: Arc::clone(&sender.frames),
-            state: Arc::clone(&sender.state),
-            wire_loss: Arc::clone(&sender.wire_loss),
-        };
-        Ok((sender, input))
+        let connection = Arc::clone(&self.connection);
+        self.runtime.spawn(async move {
+            let _ = connection.close().await;
+        });
     }
 }
 
@@ -681,7 +757,7 @@ async fn log_selected_pair_summary(connection: &dyn PeerConnection) {
 
 impl Drop for Sender {
     fn drop(&mut self) {
-        self.state.stop();
+        self.transport.state.stop();
         self.frames.close();
         if let Some(task) = lock(&self.task).take() {
             task.abort();
@@ -692,10 +768,6 @@ impl Drop for Sender {
         // Native Drop revokes and drains callbacks before freeing their context.
         // Never call this from a capture callback; callbacks only post owner events.
         drop(lock(&self.capture).take());
-        let connection = Arc::clone(&self.connection);
-        self.runtime.spawn(async move {
-            let _ = connection.close().await;
-        });
     }
 }
 
@@ -731,7 +803,7 @@ impl EncodedInput {
 /// Count actual media and repairs after the NACK responder. Tests can
 /// simulate wire loss here without deleting the cached originals.
 struct WireObserver {
-    frames: Arc<FrameQueue>,
+    streams: Vec<(u32, Arc<FrameQueue>)>,
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
     #[cfg(feature = "test-support")]
@@ -748,7 +820,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireObserver {
     fn handle_read(&mut self, mut packet: TaggedPacket) -> std::result::Result<(), Self::Error> {
         // rtc's pacer accepts a local ceiling change on the read leg. Attach
         // it once, before slot 4500. This attribute never goes on the wire.
-        let bps = self.frames.pacing_update.swap(0, Ordering::AcqRel);
+        let bps = self
+            .streams
+            .iter()
+            .map(|(_, frames)| frames.pacing_update.swap(0, Ordering::AcqRel))
+            .max()
+            .unwrap_or_default();
         if bps != 0 {
             packet.message.add(Attribute::TargetBitrateChanged {
                 bits_per_second: bps as f64,
@@ -763,10 +840,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for WireObserver {
     }
 
     fn handle_write(&mut self, packet: TaggedPacket) -> std::result::Result<(), Self::Error> {
-        if matches!(packet.message.packet, Packet::Rtp(_)) {
-            self.frames.packets.fetch_add(1, Ordering::Relaxed);
+        if let Packet::Rtp(rtp) = &packet.message.packet
+            && let Some((_, frames)) = self.streams.iter().find(|(ssrc, _)| *ssrc == rtp.header.ssrc)
+        {
+            frames.packets.fetch_add(1, Ordering::Relaxed);
             if packet.message.has(&Attribute::Retransmission) {
-                self.frames.repairs.fetch_add(1, Ordering::Relaxed);
+                frames.repairs.fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "test-support")]
             if self
@@ -796,11 +875,7 @@ impl Interceptor for WireObserver {
 type SampleCursor = Box<dyn FnMut(WindowGeometry) -> Option<CursorSample> + Send>;
 
 struct CursorSource {
-    /// Whether a KVM handoff keeps this Mac's cursor hidden. The pointer is on
-    /// another computer then, and the Mac cursor rests where it was left.
-    owns_cursor_hide: fn() -> bool,
-    /// Set while the viewer's own pointer leads the motion on this display.
-    viewer_pointer: Arc<AtomicBool>,
+    owner: CursorOwner,
     rect: watch::Receiver<WindowGeometry>,
     sample: Option<SampleCursor>,
     #[cfg(feature = "test-support")]
@@ -808,16 +883,8 @@ struct CursorSource {
 }
 
 impl CursorSource {
-    /// Whether this Mac's cursor is kept out of the viewer. The viewer shows it
-    /// only while something on the Mac side moves it. The viewer's computer
-    /// draws its own pointer, and a cursor that a handoff left behind would be
-    /// a second, stale one.
-    fn withheld(&self) -> bool {
-        self.viewer_pointer.load(Ordering::Acquire) || (self.owns_cursor_hide)()
-    }
-
     async fn sample(&mut self, geometry: WindowGeometry) -> Option<CursorSample> {
-        if self.withheld() {
+        if self.owner.withheld() {
             return Some(CursorSample::Hidden);
         }
         let mut sampler = self.sample.take()?;
@@ -828,8 +895,8 @@ impl CursorSource {
         .await
         .ok()?;
         self.sample = Some(sampler);
-        // Ownership may have changed while AppKit was loading a bitmap.
-        if self.withheld() {
+        // Ownership may have changed while the system was loading a bitmap.
+        if self.owner.withheld() {
             Some(CursorSample::Hidden)
         } else {
             sample
@@ -1119,17 +1186,7 @@ struct Media<'a> {
     playout_delay_id: &'a AtomicU8,
 }
 
-async fn send_frames(media: Media<'_>) -> Result<()> {
-    let Media {
-        state,
-        capture,
-        frames,
-        track,
-        rtp_sender,
-        ssrc,
-        markers,
-        playout_delay_id,
-    } = media;
+async fn negotiate_payload(state: &State, rtp_sender: &Arc<dyn RtpSender>, playout_delay_id: &AtomicU8) -> Result<u8> {
     let parameters = rtp_sender.get_parameters().await?.rtp_parameters;
     // Zero while the receiver did not accept the extension; it then buffers as it sees fit.
     let playout_delay = parameters
@@ -1155,8 +1212,69 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
     );
     let negotiated = validate_h264_answer(&codec.rtp_codec.sdp_fmtp_line)?;
     state.negotiated_level.store(negotiated, Ordering::Relaxed);
-    log_negotiated_level(negotiated, *lock(&state.size), lock(&frames.cadence).target);
-    let payload_type = codec.payload_type;
+
+    Ok(codec.payload_type)
+}
+
+impl Media<'_> {
+    async fn write_frame(&self, payload_type: u8, queued: QueuedFrame) -> Result<()> {
+        let Self {
+            state,
+            track,
+            ssrc,
+            markers,
+            frames,
+            ..
+        } = *self;
+        let frame = queued.frame;
+        if !queued.skipped_duration.is_zero() {
+            // The pinned H.264 packetizer advances its clock for an empty
+            // sample without generating packets or sequence-number holes.
+            // Advance before the recovery IDR, not on the following frame.
+            let skipped = Sample {
+                duration: queued.skipped_duration,
+                ..Sample::new(frame.timestamp)
+            };
+            track.sample_writer(ssrc, payload_type).write_sample(&skipped).await?;
+        }
+        markers.push(frame.geometry)?;
+        let sample = Sample {
+            data: frame.data.into(),
+            duration: frame.duration,
+            ..Sample::new(frame.timestamp)
+        };
+        tokio::select! {
+            _ = state.closed() => return Ok(()),
+            result = tokio::time::timeout(WRITE_TIMEOUT, track.sample_writer(ssrc, payload_type).write_sample(&sample)) => {
+                result.context("window video send timed out")??;
+                frames.sent.fetch_add(1, Ordering::Relaxed);
+                frames.sent_bytes.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
+                if queued.idr {
+                    frames.sent_keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+async fn send_frames(media: Media<'_>) -> Result<()> {
+    let Media {
+        state,
+        capture,
+        frames,
+        track,
+        rtp_sender,
+        playout_delay_id,
+        ..
+    } = media;
+    let payload_type = negotiate_payload(state, rtp_sender, playout_delay_id).await?;
+    log_negotiated_level(
+        state.negotiated_level.load(Ordering::Relaxed),
+        *lock(&state.size),
+        lock(&frames.cadence).target,
+    );
     frames.restart();
     loop {
         if state.closed.load(Ordering::Acquire) {
@@ -1174,34 +1292,7 @@ async fn send_frames(media: Media<'_>) -> Result<()> {
             capture.request_keyframe();
         }
         if let Some(queued) = frames.pop() {
-            let frame = queued.frame;
-            if !queued.skipped_duration.is_zero() {
-                // The pinned H.264 packetizer advances its clock for an empty
-                // sample without generating packets or sequence-number holes.
-                // Advance before the recovery IDR, not on the following frame.
-                let skipped = Sample {
-                    duration: queued.skipped_duration,
-                    ..Sample::new(frame.timestamp)
-                };
-                track.sample_writer(ssrc, payload_type).write_sample(&skipped).await?;
-            }
-            markers.push(frame.geometry)?;
-            let sample = Sample {
-                data: frame.data.into(),
-                duration: frame.duration,
-                ..Sample::new(frame.timestamp)
-            };
-            tokio::select! {
-                _ = state.closed() => return Ok(()),
-                result = tokio::time::timeout(WRITE_TIMEOUT, track.sample_writer(ssrc, payload_type).write_sample(&sample)) => {
-                    result.context("window video send timed out")??;
-                    frames.sent.fetch_add(1, Ordering::Relaxed);
-                    frames.sent_bytes.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
-                    if queued.idr {
-                        frames.sent_keyframes.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
+            media.write_frame(payload_type, queued).await?;
             continue;
         }
         tokio::select! {
@@ -1325,7 +1416,7 @@ struct FrameQueue {
     state: Mutex<Frames>,
     cadence: Mutex<FrameRate>,
     pacing_update: AtomicU64,
-    changed: Notify,
+    changed: Arc<Notify>,
     /// Encoded frames queued for sending.
     queued: AtomicU64,
     /// Encoded frames never sent: superseded while waiting for a keyframe, or
@@ -1874,14 +1965,36 @@ fn is_keyframe_request(packet: &dyn rtc::rtcp::Packet) -> bool {
 struct MediaObserver {
     read: VecDeque<TaggedPacket>,
     write: VecDeque<TaggedPacket>,
+    streams: Vec<ObservedTrack>,
+    state: Arc<State>,
+}
+
+struct ObservedTrack {
     ssrc: u32,
+    frames: Arc<FrameQueue>,
     last_timestamp: Option<u32>,
     last_geometry: Option<WindowGeometry>,
     markers: Arc<FrameMarkers>,
     on_geometry: GeometryCallback,
-    state: Arc<State>,
+    /// A shared connection can retire a failed video track on its own.
+    on_track_error: Option<ErrorCallback>,
     /// The negotiated playout-delay extension ID, 0 while there is none.
     playout_delay_id: Arc<AtomicU8>,
+}
+
+impl ObservedTrack {
+    fn new(ssrc: u32, frames: Arc<FrameQueue>, on_geometry: GeometryCallback) -> Self {
+        Self {
+            ssrc,
+            frames,
+            last_timestamp: None,
+            last_geometry: None,
+            markers: Arc::default(),
+            on_geometry,
+            on_track_error: None,
+            playout_delay_id: Arc::default(),
+        }
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
@@ -1908,31 +2021,33 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for MediaObserver {
     }
 
     fn handle_write(&mut self, mut packet: TaggedPacket) -> std::result::Result<(), Self::Error> {
-        let retransmission = packet.message.has(&Attribute::Retransmission);
-        let playout_delay_id = self.playout_delay_id.load(Ordering::Acquire);
-        if playout_delay_id != 0
-            && !retransmission
+        if !packet.message.has(&Attribute::Retransmission)
             && let Packet::Rtp(rtp) = &mut packet.message.packet
-            && rtp.header.ssrc == self.ssrc
+            && let Some(stream) = self.streams.iter_mut().find(|s| s.ssrc == rtp.header.ssrc)
         {
-            rtp.header
-                .set_extension(playout_delay_id, PLAYOUT_DELAY_NONE.to_vec().into())?;
-        }
-        if let Packet::Rtp(rtp) = &packet.message.packet
-            && rtp.header.ssrc == self.ssrc
-            && !retransmission
-            && self.last_timestamp != Some(rtp.header.timestamp)
-        {
-            let Some(geometry) = lock(&self.markers.0).pop_front() else {
-                self.state.fail("window video frame lost its presentation metadata");
-                return Ok(());
-            };
-            self.last_timestamp = Some(rtp.header.timestamp);
-            if self.last_geometry != Some(geometry) {
-                self.last_geometry = Some(geometry);
-                let mut anchored = geometry;
-                anchored.rtp_timestamp = Some(rtp.header.timestamp);
-                (self.on_geometry)(anchored);
+            let playout_delay_id = stream.playout_delay_id.load(Ordering::Acquire);
+            if playout_delay_id != 0 {
+                rtp.header
+                    .set_extension(playout_delay_id, PLAYOUT_DELAY_NONE.to_vec().into())?;
+            }
+            if stream.last_timestamp != Some(rtp.header.timestamp) {
+                let geometry = lock(&stream.markers.0).pop_front();
+                let Some(geometry) = geometry else {
+                    let error = "window video frame lost its presentation metadata";
+                    if let Some(fail) = &stream.on_track_error {
+                        fail(error.into());
+                    } else {
+                        self.state.fail(error);
+                    }
+                    return Ok(());
+                };
+                stream.last_timestamp = Some(rtp.header.timestamp);
+                if stream.last_geometry != Some(geometry) {
+                    stream.last_geometry = Some(geometry);
+                    let mut anchored = geometry;
+                    anchored.rtp_timestamp = Some(rtp.header.timestamp);
+                    (stream.on_geometry)(anchored);
+                }
             }
         }
         self.write.push_back(packet);
@@ -2161,9 +2276,11 @@ mod tests {
         let geometry = cursor_geometry();
         let (_, rect) = watch::channel(geometry);
         let mut source = CursorSource {
-            owns_cursor_hide: || HANDED_OFF.load(Ordering::Acquire),
+            owner: CursorOwner {
+                owns_cursor_hide: || HANDED_OFF.load(Ordering::Acquire),
+                viewer_pointer: Arc::default(),
+            },
             rect,
-            viewer_pointer: Arc::default(),
             sample: Some(Box::new(|_| {
                 assert!(
                     !HANDED_OFF.load(Ordering::Acquire),
@@ -2186,6 +2303,29 @@ mod tests {
         assert_eq!(source.sample(geometry).await, Some(CursorSample::Hidden));
     }
 
+    #[test]
+    fn video_fallback_removes_the_cursor_when_the_viewer_takes_over() {
+        let owner = CursorOwner {
+            owns_cursor_hide: || false,
+            viewer_pointer: Arc::default(),
+        };
+        let sample = || Some(visible_cursor());
+        assert_eq!(owner.embedded(true, sample), sample());
+        assert_eq!(owner.embedded(false, || panic!("independent cursor")), None);
+        // Ownership can change while reading the system bitmap.
+        assert_eq!(
+            owner.embedded(true, || {
+                owner.viewer_pointer.store(true, Ordering::Release);
+                sample()
+            }),
+            None
+        );
+        assert_eq!(owner.embedded(true, || panic!("viewer owns cursor")), None);
+        owner.viewer_pointer.store(false, Ordering::Release);
+        assert_eq!(owner.embedded(true, sample), sample());
+        assert_eq!(owner.embedded(true, || Some(CursorSample::Hidden)), None);
+    }
+
     #[tokio::test]
     async fn viewer_pointer_suppresses_echo_until_the_mac_moves_again() {
         let geometry = cursor_geometry();
@@ -2193,9 +2333,11 @@ mod tests {
         let owner = Arc::new(AtomicBool::new(true));
         let sampler_owner = Arc::clone(&owner);
         let mut source = CursorSource {
-            owns_cursor_hide: || false,
+            owner: CursorOwner {
+                owns_cursor_hide: || false,
+                viewer_pointer: Arc::clone(&owner),
+            },
             rect,
-            viewer_pointer: Arc::clone(&owner),
             sample: Some(Box::new(move |_| {
                 if sampler_owner.swap(false, Ordering::AcqRel) {
                     panic!("an echoed cursor should not be sampled");
@@ -2301,6 +2443,7 @@ mod tests {
             closed: AtomicBool::new(false),
             cursor_advertised: AtomicBool::new(false),
             connection: watch::channel(ConnectionState::Pending).0,
+            interrupted_at: None,
             gathering: watch::channel(false).0,
             on_error: Arc::new(|_| {}),
             negotiated_level: AtomicU8::new(0),

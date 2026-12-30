@@ -105,12 +105,24 @@ impl DisplayBackend for Displays {
             return Err(DisplayError::Unsupported);
         }
         *state = state.with_origins(origins)?;
+        // A system may stand such a display a pixel away, and its backend reports that.
+        if let Some(own) = state.displays.iter_mut().find(|d| d.key == "own") {
+            own.bounds.y -= 1.0;
+            return Err(DisplayError::Arrangement(
+                oink_display::arrangement::ArrangementError::Changed,
+            ));
+        }
         Ok(state.clone())
     }
 }
 async fn start(dir: &std::path::Path, displays: Arc<Displays>) -> Node {
+    start_on(dir, displays, std::env::consts::OS).await
+}
+async fn start_on(dir: &std::path::Path, displays: Arc<Displays>, os: &str) -> Node {
+    let mut net = oink_test_support::network_config(dir.into(), "profiles-fixture", 0);
+    net.os = os.into();
     let node = Node::start(NodeOptions {
-        net: oink_test_support::network_config(dir.into(), "profiles-fixture", 0),
+        net,
         input: Arc::new(oink_test_support::input::FakeInput::new()),
         displays: displays.displays().unwrap(),
         display_backend: Some(displays),
@@ -1595,6 +1607,86 @@ fn new_virtual_screen_hotplug_is_visible_and_explicit_hidden_choice_survives_ref
     });
 }
 
+#[test]
+fn an_own_virtual_display_follows_an_arrangement_that_does_not_name_it() {
+    crate::test_watchdog::run(module_path!(), "own virtual display arrangement", Some(4), async {
+        let dir = tempfile::tempdir().unwrap();
+        let displays = Displays::new();
+        let node = start(dir.path(), displays.clone()).await;
+        enable(&node, node.id().into(), "enable-beside-own-display").await;
+        common::until("initial platform observation", || {
+            node.inner.platform_ready.load(Ordering::Acquire)
+        })
+        .await;
+        displays.virtual_display.store(true, Ordering::SeqCst);
+        lock(&displays.state).displays.push(NativeDisplay {
+            key: "own".into(),
+            bounds: Rect::new(200.0, 0.0, 100.0, 100.0),
+            primary: false,
+            mirror_of: None,
+            mode: "mode-c".into(),
+        });
+        let n = node.clone();
+        let observed = displays.displays().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let config = n.link_config().unwrap();
+            config.place_virtual_display("own".into(), None);
+            n.refresh_native_arrangement().unwrap();
+            config.initialize_displays(observed).unwrap();
+        })
+        .await
+        .unwrap();
+        // A saved arrangement does not wait for it either, nor miss it afterwards.
+        let observed = node.observe_profiles().unwrap();
+        assert!(super::topology::matches_native(
+            &observed.physical_topology.unwrap(),
+            &observed.snapshot
+        ));
+        let connected = observed.device_state.connected_screens.into_values().next().unwrap();
+        assert_eq!(connected.unwrap().into_iter().collect::<Vec<_>>(), ["main", "second"]);
+        let state = query(&node).await;
+        let current = state.snapshot.unwrap();
+        assert_eq!(current.native[0].screens.len(), 2);
+        // The second screen goes below the main one, away from the virtual display.
+        let p = &current.placements[0];
+        let preview: PreviewReply = call(
+            &node,
+            Request::PreviewSystemArrangement(PreviewRequest {
+                sequence: "1".into(),
+                expected_token: state.token.clone(),
+                device: node.id().into(),
+                moved_screen: crate::api::ScreenKey {
+                    device: node.id().into(),
+                    display: "second".into(),
+                },
+                desired_canvas_origin: Point::new(p.origin.x, p.origin.y + 100.0 * p.scale),
+            }),
+        )
+        .await;
+        let edited: OperationReply = call(
+            &node,
+            Request::CommitArrangement(CommitRequest {
+                request_id: "move-second".into(),
+                expected_token: state.token,
+                placements: preview.placements,
+                native_plan_tokens: vec![preview.plan_token],
+                disabled: Vec::new(),
+                screen_shared: Vec::new(),
+            }),
+        )
+        .await;
+        let operation = edited.state.operation.unwrap();
+        assert_eq!(operation.status, OperationStatus::Applied);
+        assert!(operation.adjustments.is_empty(), "{:?}", operation.adjustments);
+        let native = lock(&displays.state).clone();
+        for (key, x, y) in [("second", 0.0, 100.0), ("own", 100.0, -1.0)] {
+            let display = native.displays.iter().find(|d| d.key == key).unwrap();
+            assert_eq!((display.bounds.x, display.bounds.y), (x, y), "{key}");
+        }
+        node.shutdown().await;
+    });
+}
+
 /// Membership and the saved catalog can converge before every owner has been
 /// admitted and published its visibility. Ready also permits cached offline
 /// owners, so it alone cannot fence the online assertions below. Subscribe
@@ -2394,11 +2486,12 @@ fn physical_topology_ignores_online_state_and_profile_restores_plug_unplug_once(
         // restore echo: this replica still has the pre-hotplug register.
         b.link_config().unwrap().hold_incoming_config_states(true);
         let mut members = (*a.link_config().unwrap().members()).clone();
-        let physical = super::topology::from_facts(&members);
+        let layout = a.layout().0;
+        let physical = super::topology::from_facts(&members, &layout);
         for member in &mut members.members {
             member.online = !member.online;
         }
-        assert_eq!(super::topology::from_facts(&members), physical);
+        assert_eq!(super::topology::from_facts(&members, &layout), physical);
 
         let extra = NativeDisplay {
             key: "extra".into(),

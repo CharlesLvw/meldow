@@ -7,6 +7,7 @@ import { inTauri } from './api/transport';
 import { buttonLoadingMark } from './brand/Brand';
 import { presentControls, resourceAction } from './devices/project';
 import { useGrant } from './settings/useGrant';
+import { hasFileProvider } from './permissions/fileProvider';
 import { DeviceList } from './devices/DeviceList';
 import { PauseGlyph } from './devices/icons';
 import { SideContextMenu, type SideContextMenuProps } from './devices/DeviceMenu';
@@ -61,6 +62,8 @@ import type { SectionId } from './settings/schema';
 import { problemText, tr, useLanguage } from './i18n';
 import { version } from './version';
 import { useDisplayWorkspace } from './window-share/useDisplayWorkspace';
+import { IndependentAction, IndependentDialog } from './window-share/IndependentWindows';
+import { DisplaySourceSetup } from './window-share/DisplaySourceSetup';
 import './settings/settings.css';
 import { distinguishDevices } from './workspace/labels';
 import { DisplayAction, SharingMenu, UnavailableDisplays, WorkspaceHeading, WorkspaceInspector } from './workspace/Workspace';
@@ -126,7 +129,8 @@ export function App() {
     // next toggle from the newest intent, never a captured render's old value.
     const currentDevices=()=>presentControls(agent.get().cards,controls.targets(),agent.get().permissions);
     const self = devices.find(d => d.group === 'self');
-    const display = useDisplayWorkspace(view === 'main', platform, devices, state.permissions);
+    const display = useDisplayWorkspace(view === 'main', platform, devices, state.permissions,
+        state.boot?.version.endsWith('-test'));
     const [navOpen, setNavOpen] = useState(true);
     const [maximized,setMaximized] = useState(false);
     const [windowActive,setWindowActive] = useState(true);
@@ -584,7 +588,7 @@ export function App() {
     };
     useEffect(() => {
         const key = (event: KeyboardEvent) => {
-            if (onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
+            if (onboarding || event.defaultPrevented || event.isComposing || navMode === 'settings' || pairing.dialog.open || display.independent.selected || quitAsk || blockedOpen || createOpen || leaveId || address.device || canvas.current?.querySelector('[data-interacting]') || !(event.metaKey || event.ctrlKey) || event.altKey || (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable=true]'))) return;
             if (event.key.toLowerCase() === 'z') { event.preventDefault(); void travel(event.shiftKey ? 'redo' : 'undo'); }
             else if (event.ctrlKey && event.key.toLowerCase() === 'y') { event.preventDefault(); void travel('redo'); }
         };
@@ -608,6 +612,7 @@ export function App() {
     const enableFileProvider = async () => { if (await fileProvider.ask()) await api.openFileProviderEnable(); };
     useEffect(() => agent.onEvent(event => {
         if (event.type !== 'file_provider_required') return;
+        if (!hasFileProvider(agent.get().fileProvider)) return true;
         toast.warning({ id: 'file-provider-required', title: tr('需要启用文件提供服务'),
             action: { label: tr('启用'), onClick: () => { void enableFileProvider().catch(error =>
                 toast.danger({ title: tr('启用文件提供服务'), description: problemText(error instanceof ApiFailure ? error.problem.code : 'unavailable') })); } } });
@@ -672,10 +677,12 @@ export function App() {
         onPause: (id, paused) => { void invoke(id, 'pause', paused); }, onLeave: setLeaveId,
         onEditAddress: id => { const device=devices.find(d=>d.id===id); if(device)void address.open(device); },
         onExtendScreen: view === 'main' ? display.start : undefined,
+        windowPeers: display.independent.peers,
+        onWindows: display.independent.open,
+        hostingWindows: !!display.independent.host,
         onStopExtendScreen: display.stop,
         activeExtendedScreens: display.active,
         extendScreenStatus: display.status,
-        displayRole: display.role,
         displayAccess: display.grants,
         displayAccessSaving: display.saving,
         onDisplayAccess: display.setAccess,
@@ -731,7 +738,7 @@ export function App() {
                     } }} version={state.boot?.version ?? version} sideExtra={navMode === 'add' ? <SelfInfo container={winEl}/> : null} titleEnd={<><SharingMenu devices={devices} self={self} coverage={state.cards?.emergencyDelivery} onPause={menu.onPause}/><UpgradeButton/><PromoArea sponsor={!prefs.presentation.hide_sponsor} container={winEl}/></>} titleCenter={self?.paused ? <span className="win__paused"><PauseGlyph/>{tr('共享已暂停')}</span> : null} navBack={platform === 'win' && navMode !== 'devices' ? { title: navMode === 'add' ? tr('添加设备') : tr('设置'), label: tr('返回设备列表'), onBack: () => setNavMode('devices') } : null} nav={collapsed => <>
           <div className="nav-stack">
             {platform === 'win' && <RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/>}
-            <div className="nav-view" key={navMode} data-view={navMode} data-anim={navSwitched ? '' : undefined}>{platform === 'mac' && <><AddHead open={navMode !== 'devices'} title={navMode === 'add' ? tr('添加设备') : tr('设置')} onBack={() => setNavMode('devices')}/><RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/></>}{navMode === 'add' ? <AddPanel pairing={pairing}/> : navMode === 'settings' ? <SettingsNav platform={platform} query={query} onQuery={setQuery} active={section} onJump={id => setJump({ section: id, n: Date.now() })}/> : <DeviceList onGrantPermission={grantDevicePermission} onGrantAccessibility={() => { void accessibilityGrant.grant('accessibility'); }} devices={devices} selectedId={selectedDevice} onSelect={id => { setNavOpen(true); selectDevice(id); }} onToggle={toggle} onPause={menu.onPause} onSpeaker={menu.onSpeaker} onMicrophone={microphone} extendScreen={menu.onExtendScreen && menu.onStopExtendScreen ? { role: display.role, status: display.status, active: display.active, onStart: menu.onExtendScreen, onStop: menu.onStopExtendScreen } : undefined} hiddenScreens={hiddenScreens} collapsed={collapsed} now={Date.now()}/>}</div>
+            <div className="nav-view" key={navMode} data-view={navMode} data-anim={navSwitched ? '' : undefined}>{platform === 'mac' && <><AddHead open={navMode !== 'devices'} title={navMode === 'add' ? tr('添加设备') : tr('设置')} onBack={() => setNavMode('devices')}/><RequestsGroup pairing={pairing} collapsed={collapsed} onExpand={() => setNavOpen(true)} hidden={navMode === 'settings'}/></>}{navMode === 'add' ? <AddPanel pairing={pairing}/> : navMode === 'settings' ? <SettingsNav platform={platform} query={query} onQuery={setQuery} active={section} onJump={id => setJump({ section: id, n: Date.now() })}/> : <DeviceList onGrantPermission={grantDevicePermission} onGrantAccessibility={() => { void accessibilityGrant.grant('accessibility'); }} devices={devices} selectedId={selectedDevice} onSelect={id => { setNavOpen(true); selectDevice(id); }} onToggle={toggle} onPause={menu.onPause} onSpeaker={menu.onSpeaker} onMicrophone={microphone} extendScreen={menu.onExtendScreen && menu.onStopExtendScreen ? { status: display.status, active: display.active, onStart: menu.onExtendScreen, onStop: menu.onStopExtendScreen } : undefined} hiddenScreens={hiddenScreens} collapsed={collapsed} now={Date.now()}/>}</div>
           </div>
         </>}>
         <div className="disp" data-hidden={navMode === 'settings' ? '' : undefined} aria-hidden={navMode === 'settings' || undefined} inert={navMode === 'settings'}>
@@ -748,6 +755,7 @@ export function App() {
               {/* Two screens with arrows closing their gap: compaction after a manual edit. */}
               <Tooltip interactive={false} placement="bottom" content={tr('自动靠拢')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('自动靠拢')} aria-pressed={compactLayout} disabled={savingLayout} onClick={toggleCompact}><CompactIcon/></Button></Tooltip>
             </div>
+            <IndependentAction control={display.independent} devices={devices}/>
             <DisplayAction display={display} devices={devices}/>
           </header>
           <div className="disp__canvas" ref={canvas} aria-busy={savingLayout}>
@@ -773,6 +781,9 @@ export function App() {
         {view === 'main' && <UpgradeDialog container={winEl} covered={onboarding || !state.overview}/>}
         {view === 'main' && <CreateProfileDialog open={createOpen} state={profiles} container={winEl} onClose={() => setCreateOpen(false)} onSubmit={createProfile}/>}
         <FileProviderDialog {...fileProvider.dialog} container={winEl}/>
+        {view === 'main' && display.independent.selected && <IndependentDialog key={display.independent.selected}
+          control={display.independent} peer={display.independent.selected} devices={devices} permissions={state.permissions} container={winEl}/>}
+        {view === 'main' && display.driverPrompt && <DisplaySourceSetup {...display.driverPrompt} container={winEl}/>}
         <QuitDialog pendingOperations={[...controlTargets.values()].reduce((count,actions)=>count+actions.length,0)} open={quitAsk} container={winEl} onCancel={() => setQuitAsk(false)} onQuit={() => { void shell.quit().catch(fail); }}/>
         <LeaveDialog device={devices.find(d => d.id === leaveId) ?? null} container={winEl} onCancel={() => setLeaveId(null)} onConfirm={() => { const d = devices.find(d => d.id === leaveId); if (d)
             void (d.group === 'self' ? api.leaveGroup() : api.removeMember(d.id)).then(() => setLeaveId(null)).catch(fail); }}/>

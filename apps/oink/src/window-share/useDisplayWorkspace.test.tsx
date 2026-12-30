@@ -5,18 +5,19 @@ import { ApiFailure } from '../api/client';
 import type { PermissionItem } from '../api/types';
 import type { Device } from '../devices/types';
 import type { WindowSession } from './types';
-import { displayRole, useDisplayWorkspace } from './useDisplayWorkspace';
+import { useDisplayWorkspace } from './useDisplayWorkspace';
 
 const harness = vi.hoisted(() => ({
   listeners: new Set<(event: unknown) => void>(),
   refresh: vi.fn(async () => {}),
   query: vi.fn(async () => {}),
   grant: vi.fn(),
+  driver: vi.fn(),
   errors: vi.fn(),
   prompts: vi.fn(),
   hints: vi.fn(),
   notifications: vi.fn(async () => {}),
-  share: { peers: vi.fn(), sources: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: vi.fn(), stop: vi.fn(),
+  share: { independentPeers: vi.fn(async () => [] as string[]), directions: vi.fn(), start: vi.fn(), request: vi.fn(), sessions: vi.fn(), stop: vi.fn(),
     access: vi.fn(), setAccess: vi.fn() },
 }));
 vi.mock('../api/store', () => ({ agent: {
@@ -29,13 +30,21 @@ vi.mock('../api/store', () => ({ agent: {
 } }));
 vi.mock('../api/client', async original => {
   const actual = await original<typeof import('../api/client')>();
-  return { ...actual, api: { ...actual.api, requestPermission: harness.grant },
+  return { ...actual, api: { ...actual.api, requestPermission: harness.grant, displayDriverStatus: harness.driver },
     shell: { ...actual.shell, openNotificationSettings: harness.notifications } };
 });
 vi.mock('./api', () => ({ windowShare: harness.share }));
 vi.mock('oink-ui', () => ({ toast: { danger: harness.errors, warning: harness.prompts, info: harness.hints } }));
 
 const mac = 'a'.repeat(64), win = 'b'.repeat(64), third = 'c'.repeat(64);
+const available = { state: 'available' } as const;
+const hidden = { state: 'not_offered' } as const;
+const update = { state: 'action_required', reason: 'update_required' } as const;
+const rows = [
+  { peer: win, give: available, show: hidden },
+  { peer: mac, give: hidden, show: available },
+  { peer: third, give: update, show: hidden },
+];
 function cards(local: string) {
   return [mac, win, third].map(id => ({
     id, name: 'Studio', group: local === id ? 'self' : 'online', os: id === mac ? 'mac' : 'win',
@@ -67,25 +76,23 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   const s = harness.share;
-  s.peers.mockResolvedValue([win]);
-  s.sources.mockResolvedValue([mac]);
+  s.directions.mockResolvedValue(rows);
+  s.independentPeers.mockResolvedValue([]);
   s.sessions.mockResolvedValue([]);
   s.start.mockResolvedValue(session());
   s.request.mockResolvedValue(session('viewer'));
   s.stop.mockResolvedValue(null);
   s.access.mockResolvedValue([]);
   harness.grant.mockResolvedValue(null);
+  harness.driver.mockResolvedValue({ state: 'installed', confirmed: true });
 });
 afterEach(cleanup);
 
-it('only offers the implemented direction and never grants by a matching name', async () => {
-  expect(displayRole('win', 'win')).toBeNull();
-  expect(displayRole('mac', 'mac')).toBeNull();
-  expect(displayRole('win', 'mac')).toBe('viewer');
+it('uses the backend direction for each peer and never grants by a matching name', async () => {
   const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
-  await waitFor(() => expect(result.current.status.get(win)).toBe('supported'));
-  expect(result.current.status.get(third)).toBe('unsupported');
-  await act(async () => { result.current.start(third); result.current.start(win); result.current.start(win); });
+  await waitFor(() => expect(result.current.status.get(win)?.give).toEqual(available));
+  expect(result.current.status.get(third)?.give).toEqual(update);
+  await act(async () => { result.current.start(third, 'give'); result.current.start(win, 'give'); result.current.start(win, 'give'); });
   expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(win);
   expect(harness.share.request).not.toHaveBeenCalled();
   emit(session());
@@ -98,8 +105,8 @@ it('only offers the implemented direction and never grants by a matching name', 
 
 it('refreshes the viewer on UUID bind, mode change and close, never on each frame', async () => {
   const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win)));
-  await waitFor(() => expect(result.current.status.get(mac)).toBe('supported'));
-  await act(async () => { result.current.start(mac); });
+  await waitFor(() => expect(result.current.status.get(mac)?.show).toEqual(available));
+  await act(async () => { result.current.start(mac, 'show'); });
   expect(harness.share.request).toHaveBeenCalledExactlyOnceWith(mac);
   expect(harness.share.start).not.toHaveBeenCalled();
   const view = session('viewer');
@@ -143,9 +150,8 @@ it('sends the owner grant scope and displays only the acknowledged state', async
 it('asks for screen recording on the Mac before it opens a display', async () => {
   const { result, rerender } = renderHook(({ state }) => useDisplayWorkspace(true, 'mac', cards(mac), recording(state)),
     { initialProps: { state: 'NotGranted' as PermissionItem['state'] } });
-  await waitFor(() => expect(result.current.status.get(win)).toBe('supported'));
-  expect(result.current.needsRecording).toBe(true);
-  await act(async () => { result.current.start(win); });
+  await waitFor(() => expect(result.current.status.get(win)?.give).toEqual(available));
+  await act(async () => { result.current.start(win, 'give'); });
   expect(harness.share.start).not.toHaveBeenCalled();
   expect(harness.errors).not.toHaveBeenCalled();
   expect(harness.prompts).toHaveBeenCalledTimes(1);
@@ -154,8 +160,7 @@ it('asks for screen recording on the Mac before it opens a display', async () =>
   expect(harness.grant).toHaveBeenCalledExactlyOnceWith('screen_recording');
   expect(harness.query).toHaveBeenCalledWith('permissions', expect.any(Function));
   rerender({ state: 'Granted' });
-  expect(result.current.needsRecording).toBe(false);
-  await act(async () => { result.current.start(win); });
+  await act(async () => { result.current.start(win, 'give'); });
   expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(win);
   expect(harness.prompts).toHaveBeenCalledTimes(1);
 });
@@ -163,8 +168,8 @@ it('asks for screen recording on the Mac before it opens a display', async () =>
 it('offers the same grant when the Mac itself refuses to record', async () => {
   harness.share.start.mockRejectedValueOnce(refused());
   const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
-  await waitFor(() => expect(result.current.status.get(win)).toBe('supported'));
-  await act(async () => { result.current.start(win); });
+  await waitFor(() => expect(result.current.status.get(win)?.give).toEqual(available));
+  await act(async () => { result.current.start(win, 'give'); });
   expect(harness.prompts).toHaveBeenCalledTimes(1);
   // A viewer's request can fail on the Mac for the same reason.
   emit({ ...session(), state: 'failed', error: refusal });
@@ -178,9 +183,8 @@ it('offers the same grant when the Mac itself refuses to record', async () => {
 it('only reports the refusal on a viewer, which cannot grant it', async () => {
   harness.share.request.mockRejectedValueOnce(refused());
   const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win), recording('NotGranted')));
-  await waitFor(() => expect(result.current.status.get(mac)).toBe('supported'));
-  expect(result.current.needsRecording).toBe(false);
-  await act(async () => { result.current.start(mac); });
+  await waitFor(() => expect(result.current.status.get(mac)?.show).toEqual(available));
+  await act(async () => { result.current.start(mac, 'show'); });
   expect(harness.share.request).toHaveBeenCalledExactlyOnceWith(mac);
   emit({ ...session('viewer'), state: 'failed', error: refusal });
   expect(harness.errors).toHaveBeenCalledTimes(2);
@@ -189,7 +193,7 @@ it('only reports the refusal on a viewer, which cannot grant it', async () => {
 
 it('explains on the Mac that macOS holds back notifications, until the hint was closed once', async () => {
   const first = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
-  await waitFor(() => expect(first.result.current.status.get(win)).toBe('supported'));
+  await waitFor(() => expect(first.result.current.status.get(win)?.give).toEqual(available));
   emit({ ...session(), state: 'connecting' });
   expect(harness.hints).not.toHaveBeenCalled();
   emit(session());
@@ -216,8 +220,183 @@ it('explains on the Mac that macOS holds back notifications, until the hint was 
 
 it('says nothing about notifications on the computer that only shows the picture', async () => {
   const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win)));
-  await waitFor(() => expect(result.current.status.get(mac)).toBe('supported'));
+  await waitFor(() => expect(result.current.status.get(mac)?.show).toEqual(available));
   emit(session('viewer'));
   await waitFor(() => expect(result.current.active.has(mac)).toBe(true));
   expect(harness.hints).not.toHaveBeenCalled();
+});
+
+it('shows a Windows desktop on a Mac without asking the Mac to record its screen', async () => {
+  harness.share.directions.mockResolvedValue([{ peer: win, give: available, show: available }]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac), recording('Denied')));
+  await waitFor(() => expect(result.current.status.get(win)?.show).toEqual(available));
+  await act(async () => { result.current.start(win, 'show'); });
+  expect(harness.share.request).toHaveBeenCalledExactlyOnceWith(win);
+  expect(harness.share.start).not.toHaveBeenCalled();
+  emit({ ...session('viewer'), peer: win });
+  expect(harness.prompts).not.toHaveBeenCalled();
+  expect(harness.hints).not.toHaveBeenCalled();
+});
+
+it('a Windows source can start a session without a Mac permission or notification prompt', async () => {
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win), recording('Denied')));
+  await waitFor(() => expect(result.current.status.get(mac)?.give).toEqual(available));
+  await act(async () => { result.current.start(mac, 'give'); });
+  expect(harness.driver).toHaveBeenCalledOnce();
+  expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(mac);
+  emit({ ...session(), peer: mac });
+  expect(harness.prompts).not.toHaveBeenCalled();
+  expect(harness.hints).not.toHaveBeenCalled();
+});
+
+it('a Mac peer can offer both directions and a second start cannot race an active session', async () => {
+  const peers = cards(mac).map(d => ({ ...d, os: 'mac' as const }));
+  harness.share.directions.mockResolvedValue([{ peer: third, give: available, show: available }]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', peers));
+  await waitFor(() => expect(result.current.status.get(third)?.give).toEqual(available));
+  await act(async () => { result.current.start(third, 'give'); });
+  expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(third);
+  emit({ ...session(), peer: third, state: 'connecting' });
+  await act(async () => { result.current.start(third, 'show'); });
+  expect(harness.share.request).not.toHaveBeenCalled();
+  emit({ ...session(), peer: third, state: 'closed' });
+  await act(async () => { result.current.start(third, 'show'); });
+  expect(harness.share.request).toHaveBeenCalledExactlyOnceWith(third);
+});
+
+it.each((['emergency', 'pause', 'incoming', 'unmount'] as const).flatMap(reason => [
+  { reason, use: 'desktop' }, { reason, use: 'windows' },
+]))('discards a late driver reply for $use after $reason', async ({ reason, use }) => {
+  let finish!: (status: { state: string; confirmed: boolean }) => void;
+  harness.driver.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }]);
+  harness.share.independentPeers.mockResolvedValue([mac]);
+  const { result, rerender, unmount } = renderHook(({ paused }) =>
+    useDisplayWorkspace(true, 'win', cards(win).map(d => ({ ...d, paused: d.id === mac && paused }))),
+    { initialProps: { paused: false } });
+  await waitFor(() => expect(result.current.independent.peers).toEqual([mac]));
+  const ask = () => use === 'desktop' ? result.current.start(mac, 'give') : result.current.independent.open(mac);
+  act(() => { ask(); ask(); });
+  expect(harness.driver).toHaveBeenCalledOnce();
+  if (reason === 'emergency') {
+    act(() => { for (const listener of harness.listeners) listener({ type: 'emergency_stop' }); });
+  } else if (reason === 'pause') rerender({ paused: true });
+  else if (reason === 'incoming') emit({ ...session(), peer: mac });
+  else unmount();
+  await act(async () => { finish({ state: 'installed', confirmed: true }); });
+  expect(harness.share.start).not.toHaveBeenCalled();
+  if (reason === 'unmount') return;
+  expect(result.current.pending).toBeNull();
+  expect(result.current.independent.selected).toBeNull();
+});
+
+it.each([
+  { use: 'desktop', shown: 'a window', display: false }, { use: 'windows', shown: 'the desktop', display: true },
+] as const)('goes on preparing to give $use when $shown of the other computer appears here', async ({ use, display }) => {
+  let finish!: (status: { state: string; confirmed: boolean }) => void;
+  harness.driver.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }]);
+  harness.share.independentPeers.mockResolvedValue([mac]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'win', cards(win)));
+  await waitFor(() => expect(result.current.independent.peers).toEqual([mac]));
+  act(() => { if (use === 'desktop') result.current.start(mac, 'give'); else result.current.independent.open(mac); });
+  emit({ ...session('viewer'), display });
+  await act(async () => { finish({ state: 'installed', confirmed: true }); });
+  if (use === 'desktop') expect(harness.share.start).toHaveBeenCalledExactlyOnceWith(mac);
+  else expect(result.current.independent.selected).toBe(mac);
+  expect(harness.hints).not.toHaveBeenCalled();
+});
+
+it.each([
+  { windows: 'given', direction: 'source', closed: 'give', open: 'show' },
+  { windows: 'shown', direction: 'viewer', closed: 'show', open: 'give' },
+] as const)('says why it cannot $closed a desktop beside windows $windows, and can still $open one', async ({ direction, closed, open }) => {
+  harness.share.directions.mockResolvedValue([{ peer: win, give: available, show: available }]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
+  await waitFor(() => expect(result.current.status.get(win)?.show).toEqual(available));
+  emit({ ...session(direction), peer: win, display: false });
+  await act(async () => { result.current.start(win, closed); });
+  expect(harness.hints).toHaveBeenCalledExactlyOnceWith({ id: 'extend-unavailable',
+    title: 'Return the separate windows before extending the desktop.' });
+  expect(harness.share.start).not.toHaveBeenCalled();
+  expect(harness.share.request).not.toHaveBeenCalled();
+  await act(async () => { result.current.start(win, open); });
+  expect(open === 'give' ? harness.share.start : harness.share.request).toHaveBeenCalledExactlyOnceWith(win);
+  expect(harness.hints).toHaveBeenCalledOnce();
+});
+
+it('offers windows only to the computer something is shared with, and gives its reason once they cannot follow', async () => {
+  harness.share.independentPeers.mockResolvedValue([win, third]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
+  await waitFor(() => expect(result.current.independent.peers).toEqual([win, third]));
+  emit({ ...session('viewer'), peer: third });
+  expect(result.current.independent.peers).toEqual([third]);
+  expect(result.current.independent.issue).toBeUndefined();
+  emit({ ...session('viewer'), peer: third, state: 'closed' });
+  emit({ ...session(), peer: third });
+  expect(result.current.independent.peers).toEqual([]);
+  expect(result.current.independent.issue).toContain('Drag the window onto the extended display');
+});
+
+it('skips Windows setup for unsupported directions, paused devices and old peers', async () => {
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: update, show: available },
+    { peer: third, give: hidden, show: available }]);
+  const { result, rerender } = renderHook(({ paused }) =>
+    useDisplayWorkspace(true, 'win', cards(win).map(d => ({ ...d, paused: d.id === win && paused }))),
+    { initialProps: { paused: false } });
+  await waitFor(() => expect(result.current.status.get(mac)?.give).toEqual(update));
+  await act(async () => { result.current.start(mac, 'give'); result.current.start(third, 'give'); });
+  harness.share.directions.mockResolvedValue([{ peer: mac, give: available, show: available }, rows[2]]);
+  rerender({ paused: true });
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(result.current.status.get(mac)?.give).toEqual(available);
+  await act(async () => { result.current.start(mac, 'give'); });
+  expect(harness.driver).not.toHaveBeenCalled();
+  expect(harness.share.start).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['update_required', 'Update Meldow on Studio'], ['paused', 'Resume sharing'],
+  ['direct_required', 'direct connection'], ['unavailable', 'Check the connection'],
+])('explains %s without starting a session or asking for permission', async (reason, text) => {
+  harness.share.directions.mockResolvedValue([{ peer: win, give: { state: 'action_required', reason }, show: hidden }]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac), recording('NotGranted')));
+  await waitFor(() => expect(result.current.status.has(win)).toBe(true));
+  await act(async () => { result.current.start(win, 'give'); result.current.start(win, 'show'); });
+  expect(harness.hints).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: expect.stringContaining(text) }));
+  expect(harness.share.start).not.toHaveBeenCalled();
+  expect(harness.share.request).not.toHaveBeenCalled();
+  expect(harness.prompts).not.toHaveBeenCalled();
+});
+
+it('retries while the link is negotiating and ignores stale snapshots after reconnect', async () => {
+  harness.share.directions.mockResolvedValueOnce([]);
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'mac', cards(mac)));
+  await waitFor(() => expect(result.current.lookup).toBe('ready'));
+  expect(harness.share.directions).toHaveBeenCalledTimes(2);
+  let finish!: (rows: unknown) => void;
+  harness.share.directions.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce([{ peer: win, give: update, show: available }, rows[2]]);
+  await act(async () => {
+    for (const listener of harness.listeners) listener({ type: 'group' });
+    for (const listener of harness.listeners) listener({ type: 'pause' });
+  });
+  expect(result.current.status.get(win)?.give).toEqual(update);
+  await act(async () => { finish(rows); });
+  expect(result.current.status.get(win)?.give).toEqual(update);
+  expect(result.current.status.get(win)?.show).toEqual(available);
+});
+
+it('allows an offline peer’s saved display access to be revoked on Windows', async () => {
+  const grant = { peer: mac, scope: '7'.repeat(64), allowed: true };
+  harness.share.access.mockResolvedValue([grant]);
+  harness.share.setAccess.mockResolvedValue([{ ...grant, allowed: false }]);
+  const peers = cards(win).map(d => d.id === win ? d : { ...d, group: 'offline' as const });
+  const { result } = renderHook(() => useDisplayWorkspace(true, 'win', peers));
+  await waitFor(() => expect(result.current.grants).toEqual([grant]));
+  expect(harness.share.directions).not.toHaveBeenCalled();
+  await act(async () => { result.current.setAccess(grant); });
+  expect(harness.share.setAccess).toHaveBeenCalledExactlyOnceWith(mac, grant.scope, false);
+  expect(result.current.grants[0].allowed).toBe(false);
 });

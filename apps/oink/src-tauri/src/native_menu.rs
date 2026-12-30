@@ -1,6 +1,8 @@
 //! Native menus share the UI's explicit language choice.
 use oink_agent::config::UiLanguage;
 use tauri::AppHandle;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(serde::Deserialize)]
@@ -18,6 +20,8 @@ struct MenuLabels {
     window: String,
     minimize: String,
     close_window: String,
+    stop_display: String,
+    send_back: String,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -63,12 +67,20 @@ pub fn install(app: &AppHandle, language: UiLanguage) -> tauri::Result<()> {
     let about = MenuItem::with_id(app, "shell-about", &labels.about, true, None::<&str>)?;
     let open = MenuItem::with_id(app, "shell-main", &labels.open, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "shell-quit", &labels.quit, true, Some("CmdOrCtrl+Q"))?;
-    let product = Submenu::with_items(
-        app,
-        "Meldow",
-        true,
-        &[&about, &open, &PredefinedMenuItem::separator(app)?, &quit],
-    )?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    // A process beside the interface ends what it shows when it quits, not Meldow.
+    let viewer = crate::viewer::own_process(app);
+    let product = if viewer {
+        let label = if crate::viewer::display_process(app) {
+            &labels.stop_display
+        } else {
+            &labels.send_back
+        };
+        let end = MenuItem::with_id(app, "shell-end-viewer", label, true, Some("CmdOrCtrl+Q"))?;
+        Submenu::with_items(app, "Meldow", true, &[&open, &separator, &end])?
+    } else {
+        Submenu::with_items(app, "Meldow", true, &[&about, &open, &separator, &quit])?
+    };
     let edit = Submenu::with_items(
         app,
         &labels.edit,
@@ -85,7 +97,7 @@ pub fn install(app: &AppHandle, language: UiLanguage) -> tauri::Result<()> {
     )?;
     // The main window is borderless (custom title bar), so AppKit's predefined
     // performClose:/performMiniaturize: items have no native buttons to act on.
-    // These items act on the focused Tauri window directly (see app.rs).
+    // These items act on the focused Tauri window directly (see window_command).
     let window = Submenu::with_items(
         app,
         &labels.window,
@@ -101,8 +113,28 @@ pub fn install(app: &AppHandle, language: UiLanguage) -> tauri::Result<()> {
             )?,
         ],
     )?;
-    app.set_menu(Menu::with_items(app, &[&product, &edit, &window])?)?;
+    let menu = if viewer {
+        Menu::with_items(app, &[&product, &window])?
+    } else {
+        Menu::with_items(app, &[&product, &edit, &window])?
+    };
+    app.set_menu(menu)?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn window_command(app: &AppHandle, id: &str) {
+    let mut windows = app.webview_windows().into_values();
+    let Some(window) = windows.find(|window| window.is_focused().unwrap_or(false)) else {
+        return;
+    };
+    match id {
+        "shell-close-window" => {
+            let _ = window.close();
+        }
+        "shell-minimize" => crate::viewer::macos::minimize(app, &window),
+        _ => {}
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -140,6 +172,8 @@ mod tests {
                 &labels.window,
                 &labels.minimize,
                 &labels.close_window,
+                &labels.stop_display,
+                &labels.send_back,
                 &labels.paste,
                 &labels.select_all,
             ] {

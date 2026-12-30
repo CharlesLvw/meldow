@@ -6,6 +6,7 @@ export interface SharedWindow {
   title: string;
   rect: WindowRect;
 }
+export type SharedWindowIcon = Pick<SharedWindow, 'id' | 'pid'> & { png_base64: string };
 export interface WindowGeometry {
   revision: number;
   rect: WindowRect;
@@ -22,20 +23,39 @@ export interface WindowSession {
   state: 'connecting' | 'ready' | 'closed' | 'failed';
   offer_sdp: string | null;
   error: string | null;
-  /** The source Mac's whole extended display; false for one window from an older Mac. */
+  /** True for a whole extended display, false for individual windows. */
   display: boolean;
-  /** System display UUID on the desktop source, valid for this live session only. */
+  /** Native display key on the desktop source, valid for this live session only. */
   source_display_key?: string | null;
+  /** The viewer's monitor that shows a live session, and whether the picture covers all of it. */
+  place?: ViewerPlace | null;
+  /** Viewer only: the window hangs on the pointer, held at this share of its width, until the person lets go. */
+  held?: number | null;
+  /** Viewer only: where they let go of it, for a viewer that has no window yet. */
+  released?: WindowRelease | null;
+  /** Viewer only: the icon of the window's application, a PNG as Base64 text. */
+  icon?: string | null;
+  /** Viewer only: the source's window is minimized, and so is the viewer's until the person brings that one back. */
+  minimized?: boolean;
 }
+/** The pointer in the units of the viewer's system. `share` is what `held` was. */
+export interface WindowRelease { x: number; y: number; share: number }
+/** `monitor` is a display key of the viewing computer. */
+export interface ViewerPlace { monitor: string; covers: boolean }
 export interface ViewerBounds {
   rect: WindowRect;
   viewport_width: number;
   viewport_height: number;
   geometry_revision: number;
   media_ready: boolean;
-  /** The whole picture area in CSS pixels; the Mac's extended display follows it. */
+  /** Explicit request to resume a paused independent window. */
+  resume?: boolean;
+  /** The whole picture area in CSS pixels; the source uses it to choose a display mode. */
   stage_width: number;
   stage_height: number;
+  /** Where that area starts. The window fits a native picture into it. */
+  stage_x: number;
+  stage_y: number;
   /** Bottom controls covering the stage in full screen, in CSS pixels. */
   overlay_height: number;
   transport: ViewerTransport;
@@ -63,7 +83,9 @@ export function pictureRect(box: WindowRect, width: number, height: number): Win
   if (![box.x, box.y, box.width, box.height, width, height].every(Number.isFinite)
       || box.width <= 0 || box.height <= 0 || width <= 0 || height <= 0) return null;
   const scale = Math.min(box.width / width, box.height / height);
-  const w = width * scale, h = height * scale;
+  // The product can exceed the side it was divided from by one rounding step.
+  // The window refuses a rectangle that starts outside its box.
+  const w = Math.min(width * scale, box.width), h = Math.min(height * scale, box.height);
   return { x: box.x + (box.width - w) / 2, y: box.y + (box.height - h) / 2, width: w, height: h };
 }
 

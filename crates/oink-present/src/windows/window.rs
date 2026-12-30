@@ -6,33 +6,58 @@
 //! message to the other one, and on Windows 10 a single click in the picture
 //! then blocks the title bar, the toolbar and all other input of the viewer.
 
+use super::Command;
 use super::cursor::{CursorWindow, UPDATE_CURSOR};
+use super::software::Bitmap;
 use crate::{CursorOverlay, Rect};
 use anyhow::{Context, Result, bail};
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HBRUSH, SetWindowRgn, ValidateRect};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateRectRgn, DeleteObject, EndPaint, GetUpdateRect, HBRUSH, InvalidateRect, PAINTSTRUCT,
+    RDW_INVALIDATE, RDW_NOCHILDREN, RDW_UPDATENOW, RedrawWindow, SetWindowRgn, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_TOP, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY,
-    WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY,
+    CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetQueueStatus, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_TOP, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, QS_INPUT, RegisterClassExW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED_AFTERPARENT,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOPARENTNOTIFY,
 };
 use windows::core::{PCWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("MeldowExtendedDisplayPicture");
 const UPDATE_CLIP: u32 = WM_APP + 2;
+const PREPARE_SOFTWARE: u32 = WM_APP + 3;
+const PAINT_SOFTWARE: u32 = WM_APP + 4;
 const UNCLIPPED: i32 = -1;
 
 /// The window procedure owns one reference through the window's user data and
 /// clears the flag when the window goes.
 struct Shared {
     alive: AtomicBool,
+    preparing_software: AtomicBool,
+    paint_pending: AtomicBool,
+    gpu_repaint: OnceLock<mpsc::Sender<Command>>,
     clip: AtomicI32,
     cursor: Option<CursorWindow>,
+    bitmap: Mutex<Option<Arc<Bitmap>>>,
+}
+
+impl Shared {
+    // One wakeup per damaged GPU surface, independent of how many exposure
+    // events arrive before the presenter can consume it.
+    fn request_gpu_repaint(&self) {
+        if let Some(sender) = self.gpu_repaint.get()
+            && !self.paint_pending.swap(true, Ordering::AcqRel)
+        {
+            let _ = sender.send(Command::Repaint);
+        }
+    }
 }
 
 pub(crate) struct PictureWindow {
@@ -97,6 +122,10 @@ impl PictureWindow {
         };
         let shared = Arc::new(Shared {
             alive: AtomicBool::new(true),
+            preparing_software: AtomicBool::new(false),
+            paint_pending: AtomicBool::new(false),
+            gpu_repaint: OnceLock::new(),
+            bitmap: Mutex::default(),
             clip: AtomicI32::new(UNCLIPPED),
             cursor,
         });
@@ -145,6 +174,73 @@ impl PictureWindow {
         if let Some((window, overlay)) = self.hwnd().zip(self.shared.cursor.as_ref()) {
             overlay.set_cursor(window, cursor);
         }
+    }
+
+    pub(super) fn enable_gpu_repaint(&self, sender: mpsc::Sender<Command>) {
+        let _ = self.shared.gpu_repaint.set(sender);
+    }
+
+    pub(super) fn take_gpu_repaint(&self) {
+        self.shared.paint_pending.store(false, Ordering::Release);
+    }
+
+    pub(super) fn repaint(&self) {
+        let Some(hwnd) = self.hwnd() else { return };
+        if self.shared.gpu_repaint.get().is_some() {
+            self.shared.request_gpu_repaint();
+        } else {
+            let _ = self.queue_software_paint(hwnd);
+        }
+    }
+
+    /// Only the software presenter needs a redirected GDI surface. Ask
+    /// the owner while the picture is still hidden and before sending Ready.
+    pub(super) fn prepare_software_surface(&self) -> Result<()> {
+        let hwnd = self.hwnd().context("the picture window is gone")?;
+        self.shared.preparing_software.store(true, Ordering::Release);
+        let mut result = 0;
+        // SAFETY: only a private message with no pointers goes to the window
+        // owner. The sender runs on the presenter thread and holds no locks.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                PREPARE_SOFTWARE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                2000,
+                Some(&mut result),
+            )
+        };
+        self.shared.preparing_software.store(false, Ordering::Release);
+        if sent.0 == 0 || result != 1 || self.hwnd().is_none() {
+            bail!("the software picture surface could not be prepared");
+        }
+        Ok(())
+    }
+
+    // The last CPU picture survives an uncover, a resize or a move even if
+    // the window is static and no new video samples arrive.
+    pub(super) fn publish(&self, bitmap: Bitmap) -> Result<()> {
+        let hwnd = self.hwnd().context("the picture window is gone")?;
+        *super::lock(&self.shared.bitmap) = Some(Arc::new(bitmap));
+        self.queue_software_paint(hwnd)
+    }
+
+    fn queue_software_paint(&self, hwnd: HWND) -> Result<()> {
+        // A busy front window can keep winning ordinary WM_PAINT selection.
+        // Queue one turn per picture, replacing its frame until that turn.
+        if !self.shared.paint_pending.swap(true, Ordering::AcqRel) {
+            // SAFETY: no pointers cross threads. The owner reads the cached frame.
+            if let Err(error) = unsafe { PostMessageW(Some(hwnd), PAINT_SOFTWARE, WPARAM(0), LPARAM(0)) } {
+                self.shared.paint_pending.store(false, Ordering::Release);
+                // SAFETY: request a normal repaint if the posted queue is full.
+                if !unsafe { InvalidateRect(Some(hwnd), None, false) }.as_bool() {
+                    return Err(error).context("the software picture could not be queued");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn picture_size(&self, size: (u32, u32)) {
@@ -235,10 +331,82 @@ pub(super) fn client_size(hwnd: isize) -> Option<(u32, u32)> {
 extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
         WM_ERASEBKGND => LRESULT(1),
+        // A minimized window can return at exactly the old size. Moving it
+        // to a new display can also leave the viewport dimensions unchanged.
+        WM_SHOWWINDOW | WM_DISPLAYCHANGE | WM_DPICHANGED_AFTERPARENT => {
+            // SAFETY: this procedure owns hwnd. The invalidated region is
+            // painted once the window becomes visible, never on a timer.
+            unsafe {
+                if message != WM_SHOWWINDOW || wparam.0 != 0 {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
         WM_PAINT => {
-            // SAFETY: the system passes this window's own live handle.
-            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            let state = shared_for_message(hwnd);
+            let bitmap = state.as_ref().and_then(|s| super::lock(&s.bitmap).clone());
+            if let Some(bitmap) = bitmap
+                && let Some(client) = client_size(hwnd.0 as isize)
+            {
+                let mut paint = PAINTSTRUCT::default();
+                // SAFETY: this window is servicing WM_PAINT on its own thread.
+                unsafe {
+                    let dc = BeginPaint(hwnd, &mut paint);
+                    if !dc.is_invalid() {
+                        bitmap.paint(dc, client);
+                    }
+                    let _ = EndPaint(hwnd, &paint);
+                }
+            } else {
+                // A flip-discard back buffer cannot be used as the retained
+                // frame. Validate real damage before asking the D3D thread
+                // to blit its last decoded texture. Ignore internal paint
+                // messages without damage, and coalesce repeated invalidations.
+                // SAFETY: this is the window's own WM_PAINT callback.
+                let damaged = unsafe {
+                    let damaged = GetUpdateRect(hwnd, None, false).as_bool();
+                    let _ = ValidateRect(Some(hwnd), None);
+                    damaged
+                };
+                if damaged && let Some(state) = state {
+                    state.request_gpu_repaint();
+                }
+            }
             LRESULT(0)
+        }
+        PAINT_SOFTWARE => {
+            // Disarm before drawing, so a frame arriving during the blit
+            // can request another turn at the back of the owner's queue.
+            if shared_for_message(hwnd).is_some_and(|state| state.paint_pending.swap(false, Ordering::AcqRel)) {
+                let mut flags = RDW_INVALIDATE | RDW_NOCHILDREN;
+                // Posted messages precede hardware input. If a click, drag or
+                // key is waiting, leave this blit to ordinary WM_PAINT.
+                // SAFETY: checks the current thread's queue without dispatching.
+                if unsafe { GetQueueStatus(QS_INPUT) } >> 16 == 0 {
+                    flags |= RDW_UPDATENOW;
+                }
+                // SAFETY: the owner may enter WM_PAINT here. No locks are held.
+                if !unsafe { RedrawWindow(Some(hwnd), None, None, flags) }.as_bool() {
+                    // SAFETY: request a normal repaint on this same window.
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+            }
+            LRESULT(0)
+        }
+        PREPARE_SOFTWARE => {
+            // Only an armed picture window may change its style. Ignore a
+            // delayed message sent to a handle since reused by another viewer.
+            if !shared_for_message(hwnd).is_some_and(|state| state.preparing_software.swap(false, Ordering::AcqRel)) {
+                return LRESULT(0);
+            }
+            match redirect_software(hwnd) {
+                Ok(()) => LRESULT(1),
+                Err(error) => {
+                    tracing::warn!(%error, "software picture redirection failed");
+                    LRESULT(0)
+                }
+            }
         }
         UPDATE_CLIP => {
             if let Some(state) = shared_for_message(hwnd) {
@@ -277,6 +445,29 @@ extern "system" fn window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         // SAFETY: default handling of this window's own message.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+// Give GDI its own opaque compositor backing above WebView2. Changing
+// only the extended style leaves WS_DISABLED and input routing untouched.
+fn redirect_software(hwnd: HWND) -> windows::core::Result<()> {
+    // SAFETY: the picture's own window procedure runs this before reveal.
+    // WS_EX_NOPARENTNOTIFY is present from creation, so the old style is nonzero.
+    unsafe {
+        let previous = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if previous == 0 || SetWindowLongPtrW(hwnd, GWL_EXSTYLE, previous | WS_EX_LAYERED.0 as isize) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+        )
     }
 }
 
@@ -342,6 +533,16 @@ mod tests {
     }
 
     fn test_window(parent: Option<HWND>, style: WINDOW_STYLE, extended: WINDOW_EX_STYLE) -> HWND {
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_procedure),
+                lpszClassName: TEST_CLASS,
+                ..Default::default()
+            };
+            // SAFETY: the class name and the procedure are static.
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        });
         // SAFETY: a plain window of the registered class, owned by the calling thread.
         unsafe {
             CreateWindowExW(
@@ -376,18 +577,52 @@ mod tests {
         unsafe { WindowFromPoint(POINT { x, y }) }.0 as isize
     }
 
+    // A real picture HWND with a recording command channel exercises the GPU
+    // wakeup path even on a Windows machine without a hardware video decoder.
+    #[test]
+    fn a_static_gpu_picture_replays_once_per_exposure_even_without_a_size_change() {
+        let viewer = test_window(None, WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        let picture = PictureWindow::create(viewer.0 as isize).unwrap();
+        let (tx, rx) = mpsc::channel();
+        picture.enable_gpu_repaint(tx);
+        let child = picture.hwnd().unwrap();
+        let damage = || {
+            // SAFETY: this thread owns the test window and its visible child.
+            unsafe { RedrawWindow(Some(child), None, None, RDW_INVALIDATE | RDW_UPDATENOW) }
+                .ok()
+                .unwrap();
+        };
+        picture.place(AREA, true);
+        pump();
+        damage();
+        damage();
+        picture.repaint();
+        assert!(matches!(rx.try_recv(), Ok(Command::Repaint)));
+        assert!(rx.try_recv().is_err());
+        picture.take_gpu_repaint();
+        // An internal paint with no damage must not start a present loop.
+        window_procedure(child, WM_PAINT, WPARAM(0), LPARAM(0));
+        assert!(rx.try_recv().is_err());
+        let size = picture.client_size();
+        picture.hide();
+        pump();
+        picture.place(AREA, true);
+        pump();
+        assert_eq!(picture.client_size(), size);
+        assert!(matches!(rx.try_recv(), Ok(Command::Repaint)));
+        assert!(rx.try_recv().is_err());
+        picture.take_gpu_repaint();
+        damage();
+        assert!(matches!(rx.try_recv(), Ok(Command::Repaint)));
+        // SAFETY: this thread owns the entire test window hierarchy.
+        let _ = unsafe { DestroyWindow(viewer) };
+    }
+
     /// The page belongs to the browser's process; a window of another thread
     /// stands in for it here. Windows asks each of the two threads whose mouse
     /// it is, so both have to find the page, never the picture over it.
     #[test]
     fn every_thread_finds_the_page_under_the_picture_and_its_cursor() {
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(test_procedure),
-            lpszClassName: TEST_CLASS,
-            ..Default::default()
-        };
-        // SAFETY: the class name and the procedure are static.
-        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
         let viewer = test_window(None, WS_POPUP, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
         let parent = viewer.0 as isize;
         let centre = (60 + AREA.width / 2, 60 + AREA.height / 2);

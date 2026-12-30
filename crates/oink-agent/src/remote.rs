@@ -423,6 +423,18 @@ impl RemoteApi {
 }
 
 impl AgentApi for RemoteApi {
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.call(Request::ConfirmDisplayDriver)
+    }
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.call(Request::DisplayDriverStatus)
+    }
+    fn change_display_driver(&self, change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        self.call(match change {
+            oink_vdisplay::Change::Install => Request::InstallDisplayDriver,
+            oink_vdisplay::Change::Uninstall => Request::UninstallDisplayDriver,
+        })
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         self.call(Request::WindowDisplayAccess)
     }
@@ -433,6 +445,9 @@ impl AgentApi for RemoteApi {
         allowed: bool,
     ) -> ApiResult<Vec<DisplayAccess>> {
         self.call(Request::SetWindowDisplayAccess { peer, scope, allowed })
+    }
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        self.call(Request::WindowShareDirections)
     }
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         self.call(Request::WindowSharePeers)
@@ -445,6 +460,21 @@ impl AgentApi for RemoteApi {
     }
     fn window_share_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
         self.call(Request::WindowShareStart { peer })
+    }
+    fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        self.call(Request::IndependentPeers)
+    }
+    fn independent_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.call(Request::IndependentStart { peer })
+    }
+    fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
+        self.call(Request::IndependentWindows)
+    }
+    fn independent_stop_empty(&self, session_id: String) -> ApiResult<bool> {
+        self.call(Request::IndependentStopEmpty { session_id })
+    }
+    fn independent_send(&self, peer: DeviceKey, id: u32, pid: i32) -> ApiResult<()> {
+        self.call(Request::IndependentSend { peer, id, pid })
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         self.call(Request::WindowShareSessions)
@@ -461,6 +491,18 @@ impl AgentApi for RemoteApi {
         size: oink_foundation::window_share::ViewerSize,
     ) -> ApiResult<()> {
         self.call(Request::WindowShareViewerSize { session_id, size })
+    }
+    fn window_share_viewer_place(
+        &self,
+        session_id: String,
+        area: oink_foundation::window_share::WindowRect,
+        covers: bool,
+    ) -> ApiResult<()> {
+        self.call(Request::WindowShareViewerPlace {
+            session_id,
+            area,
+            covers,
+        })
     }
     fn window_share_stop(&self, session_id: String) -> ApiResult<()> {
         self.call(Request::WindowShareStop { session_id })

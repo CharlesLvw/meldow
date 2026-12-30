@@ -24,6 +24,8 @@ pub mod service;
 pub mod shell_policy;
 #[cfg(any(target_os = "macos", windows, test))]
 mod sponsor;
+#[cfg(windows)]
+mod taskbar_windows;
 #[cfg(any(windows, test))]
 mod tray_windows;
 #[cfg(any(target_os = "macos", test))]
@@ -63,6 +65,8 @@ mod app;
 mod live_views;
 #[cfg(any(target_os = "macos", windows))]
 mod viewer;
+#[cfg(target_os = "macos")]
+mod viewer_process;
 #[cfg(any(target_os = "macos", windows))]
 pub use app::run;
 

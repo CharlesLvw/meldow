@@ -1,6 +1,7 @@
 //! AppKit is owned by the backend main thread. No WebView is created here.
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,8 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBitmapImageRep, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSImage, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
+    NSEventModifierFlags, NSEventType, NSImage, NSRunningApplication, NSSquareStatusItemLength, NSStatusBar,
+    NSStatusItem,
 };
 use objc2_foundation::{NSBundle, NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString};
 
@@ -74,12 +76,11 @@ static EXIT: AtomicU8 = AtomicU8::new(0);
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn ui_helper_identifier(entry: &std::path::Path) -> std::io::Result<Retained<NSString>> {
-    let contents = entry
-        .parent()
-        .and_then(std::path::Path::parent)
-        .ok_or_else(|| std::io::Error::other("application Contents unavailable"))?;
-    let helper = contents.join("Helpers/Meldow.app");
-    let path = helper
+    bundle_identifier(&super::ui_helper(entry)?)
+}
+
+fn bundle_identifier(app: &std::path::Path) -> std::io::Result<Retained<NSString>> {
+    let path = app
         .to_str()
         .ok_or_else(|| std::io::Error::other("UI helper path is not UTF-8"))?;
     let bundle = NSBundle::bundleWithPath(&NSString::from_str(path))
@@ -88,6 +89,23 @@ fn ui_helper_identifier(entry: &std::path::Path) -> std::io::Result<Retained<NSS
         .bundleIdentifier()
         .filter(|identifier| !identifier.to_string().trim().is_empty())
         .ok_or_else(|| std::io::Error::other("UI helper bundle identifier unavailable"))
+}
+
+/// The running application of exactly this bundle. Its copies, see `viewer_app`,
+/// have the identifier of the interface program as well.
+pub(super) fn running_application(app: &std::path::Path) -> Option<Retained<NSRunningApplication>> {
+    // One bundle can have several paths, and AppKit may spell a name differently.
+    let identity = |path: &std::path::Path| std::fs::metadata(path).ok().map(|file| (file.dev(), file.ino()));
+    let expected = identity(app)?;
+    objc2::rc::autoreleasepool(|_| {
+        let identifier = bundle_identifier(app).ok()?;
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&identifier)
+            .iter()
+            .find(|running| {
+                let path = running.bundleURL().and_then(|url| url.path());
+                path.and_then(|path| identity(path.to_string().as_ref())) == Some(expected)
+            })
+    })
 }
 
 fn request_window() {
@@ -100,15 +118,13 @@ fn request_window() {
     // covers a helper that has not been started yet (public AppKit contract).
     // Read the helper shipped beside this backend, so an isolated development
     // bundle never gives activation to an unrelated installed UI.
-    match std::env::current_exe().and_then(|entry| ui_helper_identifier(&entry)) {
-        Ok(identifier) => {
-            let running = objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(&identifier);
-            if let Some(helper) = running.firstObject() {
-                app.yieldActivationToApplication(&helper);
-            } else {
-                app.yieldActivationToApplicationWithBundleIdentifier(&identifier);
-            }
-        }
+    let helper = std::env::current_exe().and_then(|entry| {
+        let running = running_application(&super::ui_helper(&entry)?);
+        Ok((ui_helper_identifier(&entry)?, running))
+    });
+    match helper {
+        Ok((_, Some(running))) => app.yieldActivationToApplication(&running),
+        Ok((identifier, None)) => app.yieldActivationToApplicationWithBundleIdentifier(&identifier),
         Err(error) => tracing::warn!(%error, "could not resolve UI helper activation identity"),
     }
     if let Err(error) = super::show_ui() {
@@ -443,7 +459,7 @@ mod tests {
     fn helper_bundle(identifier: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let contents = root.path().join("Host.app/Contents");
-        let helper = contents.join("Helpers/Meldow.app/Contents");
+        let helper = contents.join("Helpers/Meldow Test.app/Contents");
         std::fs::create_dir_all(helper.join("MacOS")).unwrap();
         std::fs::create_dir_all(contents.join("MacOS")).unwrap();
         std::fs::write(helper.join("MacOS/meldow"), b"").unwrap();
@@ -465,7 +481,7 @@ mod tests {
     #[test]
     fn activation_identity_comes_from_the_shipped_ui_helper() {
         objc2::rc::autoreleasepool(|_| {
-            for expected in ["app.meldow.workspace.ui", "app.meldow.workspace.development.ui"] {
+            for expected in ["app.meldow.test.ui", "app.meldow.test.development.ui"] {
                 let (_root, entry) = helper_bundle(Some(expected));
                 assert_eq!(super::ui_helper_identifier(&entry).unwrap().to_string(), expected);
             }

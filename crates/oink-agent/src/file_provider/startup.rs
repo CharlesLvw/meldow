@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const MARKER: &str = "file-provider-launch.json";
-const INSTALLED_APP: &str = "/Applications/Meldow.app";
-const PROVIDER_ID: &str = "app.meldow.workspace.fileprovider";
+const INSTALLED_APP: &str = "/Applications/Meldow Test.app";
+const PROVIDER_ID: &str = "app.meldow.test.fileprovider";
 const PROVIDER_PATH: &str = "Contents/PlugIns/MeldowFileProvider.appex";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +214,25 @@ fn installed_backend(home: &Path, data: &Path, executable: &Path) -> bool {
         && data.canonicalize().is_ok_and(|actual| actual == data)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProviderInstallation {
+    Absent,
+    OutsideInstallation,
+    Installed,
+}
+
+fn provider_installation(home: &Path, data: &Path, executable: &Path) -> ProviderInstallation {
+    // An unpacked self-signed build also lacks the manager. Its location
+    // cannot turn an optional component into a failed installation.
+    if !package_has_provider(&executable.with_file_name(oink_clipboard::file_provider::MANAGER_NAME)) {
+        ProviderInstallation::Absent
+    } else if installed_backend(home, data, executable) {
+        ProviderInstallation::Installed
+    } else {
+        ProviderInstallation::OutsideInstallation
+    }
+}
+
 fn with_verified_host(
     state: Option<LaunchState>,
     verify: impl FnOnce() -> anyhow::Result<()>,
@@ -228,22 +247,22 @@ fn with_verified_host(
 pub(crate) fn prepare(data: &Path) -> anyhow::Result<Option<Worker>> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME unavailable"))?;
     let executable = std::env::current_exe()?;
-    // Isolated instances and bare development executables never manipulate the
-    // installed provider's namespace. The registered manager is required by macOS.
-    if !installed_backend(Path::new(&home), data, &executable) {
-        set_failure(Some(
-            "File Provider requires the installed Meldow app and its default data directory.".into(),
-        ));
-        oink_clipboard::file_provider::block_after_startup_failure();
-        return Ok(None);
-    }
-    // Remote files reach such a package as plain files. The gate closes as it
-    // does after a failed launch, and the status says unsupported, not error.
-    if !package_has_provider(&executable.with_file_name(oink_clipboard::file_provider::MANAGER_NAME)) {
-        ABSENT.store(true, std::sync::atomic::Ordering::Release);
-        tracing::info!("this package has no File Provider; remote files arrive as plain files");
-        oink_clipboard::file_provider::block_after_startup_failure();
-        return Ok(None);
+    match provider_installation(Path::new(&home), data, &executable) {
+        ProviderInstallation::Absent => {
+            ABSENT.store(true, std::sync::atomic::Ordering::Release);
+            tracing::info!("this package has no File Provider; remote files arrive as plain files");
+            oink_clipboard::file_provider::block_after_startup_failure();
+            return Ok(None);
+        }
+        ProviderInstallation::OutsideInstallation => {
+            // A copied manager or an isolated instance may never manage the installed domain.
+            set_failure(Some(
+                "File Provider requires the installed Meldow app and its default data directory.".into(),
+            ));
+            oink_clipboard::file_provider::block_after_startup_failure();
+            return Ok(None);
+        }
+        ProviderInstallation::Installed => {}
     }
     // Choose and persist Reset before identity generation. The expensive native
     // work runs independently of IPC/window startup, while clipboard's gate
@@ -560,17 +579,38 @@ mod tests {
     }
 
     #[test]
+    fn unpacked_app_without_a_manager_is_unsupported_even_outside_applications() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let data = home.join("isolated-store");
+        let macos = home.join("Downloads/Meldow Test.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let backend = macos.join("meldow-backend");
+        std::fs::write(&backend, b"").unwrap();
+        assert_eq!(
+            provider_installation(&home, &data, &backend),
+            ProviderInstallation::Absent
+        );
+        std::fs::write(macos.join(oink_clipboard::file_provider::MANAGER_NAME), b"").unwrap();
+        assert_eq!(
+            provider_installation(&home, &data, &backend),
+            ProviderInstallation::OutsideInstallation
+        );
+        assert!(!data.exists());
+    }
+
+    #[test]
     fn only_the_installed_backend_and_default_store_may_manage_domains() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let data = home.join("Library/Application Support/Meldow Workspace");
+        let data = home.join("Library/Application Support/Meldow Test");
         std::fs::create_dir_all(&data).unwrap();
-        let backend = Path::new("/Applications/Meldow.app/Contents/MacOS/meldow-backend");
+        let backend = Path::new("/Applications/Meldow Test.app/Contents/MacOS/meldow-backend");
         assert!(installed_backend(&home, &data, backend));
         for path in [
             "/Applications/Oink.app/Contents/MacOS/oink-backend",
-            "/Applications/Meldow.app/Contents/MacOS/Meldow",
-            "/Applications/Meldow.app/Contents/MacOS/meldow-agent",
+            "/Applications/Meldow Test.app/Contents/MacOS/Meldow",
+            "/Applications/Meldow Test.app/Contents/MacOS/meldow-agent",
             "/tmp/target/debug/meldow-backend",
         ] {
             assert!(!installed_backend(&home, &data, Path::new(path)), "{path}");
@@ -705,7 +745,7 @@ mod tests {
 
     #[test]
     fn already_selected_installed_provider_is_not_registered_again() {
-        let app = Path::new("/Applications/Meldow.app");
+        let app = Path::new("/Applications/Meldow Test.app");
         let own = app.join("Contents/PlugIns/MeldowFileProvider.appex");
         let mut mutations = vec![];
         register_provider_with(
@@ -713,7 +753,7 @@ mod tests {
             |program, args| {
                 if args.first() == Some(&std::ffi::OsStr::new("-m")) {
                     return Ok(format!(
-                        " app.meldow.workspace.fileprovider(0.2.0)\tUUID\tDATE\t{}\n",
+                        " app.meldow.test.fileprovider(0.2.0)\tUUID\tDATE\t{}\n",
                         own.display()
                     ));
                 }
@@ -788,14 +828,14 @@ mod tests {
 
     #[test]
     fn registration_prunes_only_meldow_duplicates_then_waits_for_own_selection() {
-        let app = Path::new("/Applications/Meldow.app");
+        let app = Path::new("/Applications/Meldow Test.app");
         let own = app.join("Contents/PlugIns/MeldowFileProvider.appex");
-        let duplicate = "/Volumes/Meldow Update/Meldow.app/Contents/PlugIns/MeldowFileProvider.appex";
-        let row = |path: &str| format!("-    app.meldow.workspace.fileprovider(0.1.0)\tUUID\tDATE\t{path}\n");
+        let duplicate = "/Volumes/Meldow Update/Meldow Test.app/Contents/PlugIns/MeldowFileProvider.appex";
+        let row = |path: &str| format!("-    app.meldow.test.fileprovider(0.1.0)\tUUID\tDATE\t{path}\n");
         let all = row(own.to_str().unwrap())
             + &row(duplicate)
             + "     com.hachiwii.oink.fileprovider(0.2.0)\tUUID\tDATE\t/Applications/Oink.app/Contents/PlugIns/OinkFileProvider.appex\n"
-            + "     app.meldow.workspace.fileprovider.test(1.0)\tUUID\tDATE\t/Applications/Other.app/Contents/PlugIns/MeldowFileProvider.appex\n"
+            + "     app.meldow.test.fileprovider.test(1.0)\tUUID\tDATE\t/Applications/Other.app/Contents/PlugIns/MeldowFileProvider.appex\n"
             + &row("/Applications/Oink.app/Contents/PlugIns/OinkFileProvider.appex")
             + "     com.example.other(1.0)\tUUID\tDATE\t/Applications/Other.appex\n (3 plug-ins)\n";
         let mut calls = vec![];
@@ -845,7 +885,7 @@ mod tests {
     #[test]
     fn registration_wait_failure_is_reported_without_accessing_a_domain() {
         let result = register_provider_with(
-            Path::new("/Applications/Meldow.app"),
+            Path::new("/Applications/Meldow Test.app"),
             |_, _| Ok(String::new()),
             || anyhow::bail!("registration timed out"),
         );

@@ -44,6 +44,7 @@ export interface AgentState {
   clipboard: T.ClipboardSettings | null;
   audio: T.AudioStatus | null;
   microphonePlugin: T.MicrophonePluginStatus | null;
+  displayDriver: T.DisplayDriverStatus | null;
   permissions: T.PermissionItem[];
   fileProvider: T.FileProviderStatus | null;
   receivedFiles:T.ReceivedFilesUsage | null;
@@ -51,7 +52,7 @@ export interface AgentState {
   layoutProfiles: LayoutProfilesState | null;
   /** @deprecated Legacy bottom-centred backend notice; new code must use the in-app oink-ui toast instead. */
 }
-const initial = (): AgentState => ({ launch: null, diagnostics: null, update: null, localPreferences: null, report:null, boot: null, cards: null, blocked: null, overview: null, layout: null, network: null, nearby: null, pairings: null, pairingEvents: [], input: null, clipboard: null, audio: null, microphonePlugin:null, permissions: [], fileProvider: null, receivedFiles:null, wallpapers: {}, layoutProfiles: null });
+const initial = (): AgentState => ({ launch: null, diagnostics: null, update: null, localPreferences: null, report:null, boot: null, cards: null, blocked: null, overview: null, layout: null, network: null, nearby: null, pairings: null, pairingEvents: [], input: null, clipboard: null, audio: null, microphonePlugin:null, displayDriver: null, permissions: [], fileProvider: null, receivedFiles:null, wallpapers: {}, layoutProfiles: null });
 
 /** A stream belongs to one subscription; a late query cannot select another stream. */
 export function acceptSnapshot<T extends { stream: string; revision: string }>(current: T | null, incoming: T): T | null {

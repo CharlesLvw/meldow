@@ -134,6 +134,16 @@ pub const CAPABILITIES: &[&str] = &[
     "oink.display-refresh/1",
     "meldow.display-key/1",
     "meldow.display-request/1",
+    "meldow.display-viewer-macos/1",
+    "meldow.display-source-windows/1",
+    "meldow.computer-use/1",
+    "meldow.independent-windows/1",
+    "meldow.independent-mac-viewer/1",
+    "meldow.window-groups/1",
+    "meldow.window-resume/1",
+    "meldow.display-place/1",
+    "meldow.window-carry/1",
+    "meldow.window-apps/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {
@@ -198,6 +208,7 @@ pub const STREAMS: &[Stream] = &[
         false,
         true
     ),
+    stream!(17, "ComputerUse", 1, &["meldow.computer-use/1"], false, false, true),
 ];
 pub fn stream(kind: u16) -> Option<&'static Stream> {
     STREAMS.iter().find(|s| s.kind == kind)

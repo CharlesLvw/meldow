@@ -105,6 +105,16 @@ pub trait LayoutQuery: Send + Sync {
     fn gap_topology(&self) -> Option<&oink_display::layout::Topology> {
         None
     }
+    /// A virtual display that this program made here; one of another program is an ordinary
+    /// screen. The shared layout does not contain it, and nothing leads onto it.
+    fn is_virtual_display(&self, _screen: &ScreenId) -> bool {
+        false
+    }
+    /// The monitor that shows this virtual display. It stands there while the picture covers
+    /// that monitor and has no place otherwise.
+    fn shown_on(&self, _screen: &ScreenId) -> Option<ScreenId> {
+        None
+    }
 
     /// 本机全局坐标 → 视平面 plane。屏幕未知时 `None`。
     fn to_plane(&self, pos: &ScreenPos) -> Option<Point>;

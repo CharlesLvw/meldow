@@ -24,7 +24,7 @@ impl CallClass {
         use crate::InjectEvent::*;
         match event {
             MoveTo { .. } | MoveToWithDelta { .. } | MoveRelative { .. } => Self::Motion,
-            Button { .. } | ReturnedPress { .. } => Self::Button,
+            Button { .. } | ReturnedPress { .. } | EarlyRelease { .. } => Self::Button,
             Key { .. } | KeyWithoutLock { .. } | Volume { .. } => Self::Key,
             Scroll { .. } | TouchpadScroll { .. } => Self::Scroll,
             Gesture(_) | TouchpadContacts(_) => Self::Gesture,

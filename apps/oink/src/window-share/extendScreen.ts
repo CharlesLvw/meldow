@@ -1,13 +1,53 @@
 import { tr } from '../i18n';
+import { shareErrorText } from './errors';
+import type { WindowSession } from './types';
 
-/** Whether a paired device can show this Mac's extended display. */
-export type ExtendScreenStatus = 'checking' | 'supported' | 'unsupported' | 'unavailable';
+export type DisplayDirection = 'give' | 'show';
+/** What a person can ask for: single windows, or an extended display in one direction. */
+export type SharingUse = 'windows' | DisplayDirection;
+export type DisplayAvailability =
+  | { state: 'available' }
+  | { state: 'action_required'; reason: 'update_required' | 'direct_required' | 'paused' | 'unavailable' }
+  | { state: 'not_offered' };
+export interface DisplayDirections {
+  peer: string;
+  give: DisplayAvailability;
+  show: DisplayAvailability;
+}
 
-/** The entry's label; a peer that only knows the first window-share release must update first. */
-export function extendScreenLabel(status: ExtendScreenStatus | undefined, sourceName?: string): string {
-  if (sourceName && status === 'supported') return tr('显示「{0}」的扩展桌面', sourceName);
-  if (sourceName && status === 'unsupported') return tr('这台 Mac 暂不支持从显示端发起扩展，请在 Mac 上开启扩展屏。');
-  return status === 'supported' ? tr('开启扩展屏')
-    : status === 'unsupported' ? tr('开启扩展屏（显示桌面的设备需更新 Meldow）')
-    : status === 'unavailable' ? tr('扩展屏暂不可用') : tr('正在检查扩展屏支持…');
+const directions: DisplayDirection[] = ['give', 'show'];
+
+/** A resolvable problem keeps its action. Only the backend can offer a direction. */
+export function offeredDirections(row?: DisplayDirections): DisplayDirection[] {
+  return row ? directions.filter(direction => row[direction].state !== 'not_offered') : [];
+}
+
+export function extendScreenLabel(direction: DisplayDirection, name: string): string {
+  return direction === 'give'
+    ? tr('把本机桌面扩展到「{0}」', name)
+    : tr('在本机显示「{0}」的扩展桌面', name);
+}
+
+export function displayIssue(status: DisplayAvailability, name: string): string | undefined {
+  if (status.state !== 'action_required') return;
+  switch (status.reason) {
+    case 'update_required': return tr('请在「{0}」上更新 Meldow，再使用这个方向的扩展屏。', name);
+    case 'direct_required': return tr('扩展屏需要直连。请将两台电脑接入同一局域网后重试。');
+    case 'paused': return tr('共享已暂停。请在暂停共享的电脑上恢复共享，再开启扩展屏。');
+    case 'unavailable': return tr('暂时无法开启扩展屏，请检查两台电脑的连接后重试。');
+  }
+}
+
+/** Why `wanted` cannot begin beside what is shared already. A computer gives
+ * either its desktop or single windows, whatever it shows meanwhile. All of it
+ * is with one peer, and only one desktop is extended at a time. */
+export function sharingIssue(shared: readonly WindowSession[], peer: string, wanted: SharingUse): string | undefined {
+  const display = wanted !== 'windows';
+  // For "show" it is the other computer that gives.
+  const direction = wanted === 'show' ? 'viewer' : 'source';
+  if (display && shared.some(s => s.display)) return shareErrorText('display_request_busy');
+  if (shared.some(s => s.peer !== peer)) return shareErrorText('independent_other_peer');
+  if (shared.some(s => s.direction === direction && s.display !== display)) {
+    return shareErrorText(display ? 'independent_gives_windows' : 'independent_gives_screen');
+  }
 }

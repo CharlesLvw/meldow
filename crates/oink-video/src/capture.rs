@@ -1,11 +1,12 @@
-//! macOS extended-display capture. Call blocking entry points away from the UI thread.
-//! The host must initialize AppKit on its main thread first; Oink's macOS backend
+//! Extended-display and application window capture. Call blocking entry points away from the UI thread.
+//! On macOS the host must initialize AppKit on its main thread first; Oink's macOS backend
 //! already owns that application/run-loop lifetime.
 //!
 //! The native owner serializes capture/encoder work and disables callbacks before
 //! it stops. Callback closures must enqueue work and must not destroy their own
 //! capture session from inside the callback.
 
+#[cfg(any(not(windows), test))]
 use anyhow::{Result, bail};
 use oink_foundation::window_share::{WindowGeometry, WindowInfo, WindowRect};
 use std::{
@@ -26,7 +27,7 @@ pub struct EncodedFrame {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CaptureCounters {
-    /// New screen pictures accepted from ScreenCaptureKit.
+    /// New screen pictures, including updates DXGI combined during encoding.
     pub screen_frames: u64,
     /// Pictures handed to the encoder, including idle repeats.
     pub submitted: u64,
@@ -36,7 +37,7 @@ pub struct CaptureCounters {
     pub encoded: u64,
     /// Frames the encoder dropped or failed.
     pub encoder_dropped: u64,
-    /// New pictures that waited because the encoder had two frames in flight.
+    /// New pictures delayed by an occupied encoder.
     pub encoder_busy: u64,
     /// `level_idc` of the latest encoded SPS, 0 before the first keyframe.
     pub sps_level: u64,
@@ -51,7 +52,20 @@ pub struct CaptureCounters {
 pub type FrameCallback = Arc<dyn Fn(EncodedFrame) + Send + Sync>;
 pub type ErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
-#[cfg(any(target_os = "macos", test))]
+/// Why a window cannot be seen right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absence {
+    Closed,
+    /// On a Mac also one of a hidden application.
+    Minimized,
+    /// Its program has taken it off the desktop and goes on without it, for example in the
+    /// notification area. On a Mac such a window has become transparent.
+    Hidden,
+    /// It is on another desktop, or its program does not answer.
+    Unclear,
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
 fn normalized_cursor(rect: WindowRect, x: f64, y: f64) -> Option<(u16, u16)> {
     let x = (x - rect.x) / rect.width;
     let y = (y - rect.y) / rect.height;
@@ -63,7 +77,7 @@ fn normalized_cursor(rect: WindowRect, x: f64, y: f64) -> Option<(u16, u16)> {
     Some((quantize(x), quantize(y)))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const MAX_ACCESS_UNIT: usize = 8 * 1024 * 1024;
 
 /// Convert a complete AVCC access unit without assuming aligned four-byte NAL lengths.
@@ -97,6 +111,27 @@ fn annex_b(avcc: &[u8], length_bytes: usize, parameters: &[u8]) -> Result<Vec<u8
         cursor = end;
     }
     Ok(result)
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn geometry_at_scale(window: &WindowInfo, revision: u64, backing: f64) -> Option<WindowGeometry> {
+    if !window.valid() || revision == 0 || !backing.is_finite() || backing <= 0.0 {
+        return None;
+    }
+    let rect = window.rect;
+    let pixels = (
+        (rect.width * backing).round() as u32,
+        (rect.height * backing).round() as u32,
+    );
+    let (width, height) = oink_foundation::window_share::encode_size(pixels, None);
+    let geometry = WindowGeometry {
+        revision,
+        rtp_timestamp: None,
+        rect,
+        width,
+        height,
+    };
+    geometry.valid().then_some(geometry)
 }
 
 #[cfg(target_os = "macos")]
@@ -136,6 +171,23 @@ mod platform {
 
     unsafe extern "C" {
         fn oink_video_windows(error: *mut *mut c_char) -> *mut c_char;
+        fn oink_window_left_drag_point(x: *mut f64, y: *mut f64) -> bool;
+        fn oink_window_at_point(x: f64, y: f64) -> *mut c_char;
+        fn oink_window_info(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_icon_png(window: u32, expected_pid: i32, edge: u32) -> *mut c_char;
+        fn oink_window_observed(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_shown(window: u32, expected_pid: i32) -> *mut c_char;
+        fn oink_window_absence(window: u32, expected_pid: i32) -> i32;
+        fn oink_window_unminimize(window: u32, expected_pid: i32);
+        fn oink_leave_full_screen(x: f64, y: f64, width: f64, height: f64) -> bool;
+        fn oink_windows_on(x: f64, y: f64, width: f64, height: f64) -> *mut c_char;
+        fn oink_window_stands_alone(window: u32, expected_pid: i32) -> bool;
+        fn oink_window_takes(window: u32, expected_pid: i32, x: f64, y: f64) -> bool;
+        fn oink_window_ensure_focus(window: u32, expected_pid: i32, x: f64, y: f64, width: f64, height: f64) -> bool;
+        fn oink_window_focus(window: u32, expected_pid: i32, activate: bool) -> bool;
+        fn oink_window_park(window: u32, expected_pid: i32, place: u32) -> bool;
+        fn oink_window_resize(window: u32, expected_pid: i32, width: f64, height: f64) -> bool;
+        fn oink_window_scale(x: f64, y: f64, width: f64, height: f64) -> f64;
         fn oink_window_move_to_display(
             window: u32,
             expected_pid: i32,
@@ -167,6 +219,15 @@ mod platform {
         fn oink_vdisplay_destroy(handle: *mut c_void);
         fn oink_vdisplay_is_dedicated(display: u32) -> bool;
         fn oink_vdisplay_return_windows(handle: *mut c_void, moved: *mut u32, left: *mut u32) -> i32;
+        fn oink_video_start_window(
+            window: u32,
+            expected_pid: i32,
+            geometry: NativeGeometry,
+            context: *mut c_void,
+            frame: NativeFrameCallback,
+            error_callback: NativeErrorCallback,
+            error: *mut *mut c_char,
+        ) -> *mut c_void;
         fn oink_video_start_display(
             display: u32,
             geometry: NativeGeometry,
@@ -193,9 +254,18 @@ mod platform {
             hot_x: *mut u16,
             hot_y: *mut u16,
         ) -> bool;
+        fn oink_video_set_window_visible(handle: *mut c_void, visible: bool);
+        fn oink_video_look(handle: *mut c_void, seconds: f64);
         fn oink_video_keyframe(handle: *mut c_void);
         fn oink_video_counters(handle: *mut c_void, out: *mut CaptureCounters);
         fn oink_video_stop(handle: *mut c_void);
+        fn oink_video_screenshot(
+            area: NativeRect,
+            width: u32,
+            height: u32,
+            rgb: *mut u8,
+            error: *mut *mut c_char,
+        ) -> bool;
         fn oink_video_free(value: *mut c_char);
     }
 
@@ -250,6 +320,18 @@ mod platform {
             rect.valid().then_some(rect)
         }
 
+        /// Pause encoding for a hidden application window. Showing it again
+        /// immediately refreshes the latest image, including a static picture.
+        pub fn set_window_visible(&self, visible: bool) {
+            // SAFETY: The owner is alive. The native queue takes only a copy of the flag.
+            unsafe { oink_video_set_window_visible(self.native.as_ptr(), visible) };
+        }
+        /// Something may open over the window from now on, for that long: a menu or a sheet. As
+        /// long as it is there, the picture shows it.
+        pub fn look(&self, time: Duration) {
+            // SAFETY: The owner is alive. The native queue takes only a copy of the number.
+            unsafe { oink_video_look(self.native.as_ptr(), time.as_secs_f64()) };
+        }
         pub fn request_keyframe(&self) {
             // SAFETY: The native owner remains alive for the lifetime of self.
             unsafe { oink_video_keyframe(self.native.as_ptr()) };
@@ -462,6 +544,26 @@ mod platform {
         }
     }
 
+    /// One picture of the part `area` of the desktop, in points, for an AI program on a paired
+    /// computer: `width` × `height` pixels of RGB, top row first. Never on the main thread.
+    pub fn screenshot(area: oink_foundation::Rect, width: u32, height: u32) -> Result<Vec<u8>> {
+        let mut rgb = vec![0; width as usize * height as usize * 3];
+        let mut error = std::ptr::null_mut();
+        let area = NativeRect {
+            x: area.x,
+            y: area.y,
+            width: area.w,
+            height: area.h,
+        };
+        // SAFETY: `rgb` holds three bytes for each of the pixels, and the error is an owned C string.
+        let taken = unsafe { oink_video_screenshot(area, width, height, rgb.as_mut_ptr(), &mut error) };
+        // SAFETY: Matching ownership contract described above.
+        match unsafe { take_string(error) } {
+            None if taken => Ok(rgb),
+            problem => bail!(problem.unwrap_or_else(|| "the screen gave no picture".into())),
+        }
+    }
+
     pub fn windows() -> Result<Vec<WindowInfo>> {
         let mut error = std::ptr::null_mut();
         // SAFETY: Both result pointers are owned native C strings.
@@ -477,6 +579,180 @@ mod platform {
             bail!("window enumeration returned invalid metadata");
         }
         Ok(windows)
+    }
+
+    /// Global Quartz coordinates while the left button is down.
+    pub fn left_drag_point() -> Option<(f64, f64)> {
+        let (mut x, mut y) = (0.0, 0.0);
+        // SAFETY: Native code only reads pointer state and writes the two output values.
+        unsafe { oink_window_left_drag_point(&mut x, &mut y) }.then_some((x, y))
+    }
+
+    fn parse_window(json: Option<String>) -> Option<WindowInfo> {
+        let info: WindowInfo = serde_json::from_str(&json?).ok()?;
+        info.valid().then_some(info)
+    }
+
+    /// Topmost application window at this point. Never look through an overlay.
+    pub fn window_at_point(x: f64, y: f64) -> Option<WindowInfo> {
+        // SAFETY: The result is either null or a native-owned JSON string transferred once.
+        parse_window(unsafe { take_string(oink_window_at_point(x, y)) })
+    }
+
+    /// The icon of the window's application, `edge` pixels wide and high, as
+    /// Base64 PNG.
+    pub fn application_icon_png(id: u32, pid: i32, edge: u32) -> Option<String> {
+        if id == 0 || id == u32::MAX || pid <= 0 {
+            return None;
+        }
+        // SAFETY: the native function verifies both IDs and transfers one
+        // optional strdup-owned string, which take_string frees exactly once.
+        unsafe { take_string(oink_window_icon_png(id, pid, edge)) }
+    }
+
+    /// Refresh metadata only for the original window and owning process.
+    pub fn window_info(window: &WindowInfo) -> Option<WindowInfo> {
+        if !window.valid() {
+            return None;
+        }
+        // SAFETY: Only plain identity values go in. The result transfers ownership once.
+        parse_window(unsafe { take_string(oink_window_info(window.id, window.pid)) })
+            .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
+    /// Return the original application's current AX frame. A transient
+    /// WindowServer thumbnail or a failed AX lookup is not a resize.
+    /// Without one, [`absence`] says why.
+    pub fn observed_window(window: &WindowInfo) -> Option<WindowInfo> {
+        if !window.valid() {
+            return None;
+        }
+        // SAFETY: The native lookup checks both IDs and transfers one owned string.
+        parse_window(unsafe { take_string(oink_window_observed(window.id, window.pid)) })
+            .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
+    /// Where the window stands on the screen. Cheap enough to ask during a drag.
+    pub fn shown_window(window: &WindowInfo) -> Option<WindowInfo> {
+        if !window.valid() {
+            return None;
+        }
+        // SAFETY: The native lookup checks both IDs and transfers one owned string.
+        parse_window(unsafe { take_string(oink_window_shown(window.id, window.pid)) })
+            .filter(|info| info.id == window.id && info.pid == window.pid)
+    }
+
+    /// Does not assume that Accessibility can currently respond.
+    pub fn absence(window: &WindowInfo) -> Absence {
+        // SAFETY: Only plain IDs are passed to a read-only query.
+        match unsafe { oink_window_absence(window.id, window.pid) } {
+            1 => Absence::Minimized,
+            2 => Absence::Closed,
+            3 => Absence::Hidden,
+            _ => Absence::Unclear,
+        }
+    }
+
+    /// Brings a minimized window back to where it was, without activating it, or the windows of a
+    /// hidden application.
+    pub fn unminimize_window(window: &WindowInfo) {
+        // SAFETY: The native code checks the window ID against its owning process.
+        unsafe { oink_window_unminimize(window.id, window.pid) }
+    }
+
+    /// Ends the full screen on `display`, of a window or of a film in a browser. Says whether there
+    /// was one: beside it no window can be seen, and [`absence`] takes each for closed. The viewer's
+    /// window has a full screen of its own.
+    pub fn leave_full_screen(display: WindowRect) -> bool {
+        // SAFETY: Only plain values are passed.
+        unsafe { oink_leave_full_screen(display.x, display.y, display.width, display.height) }
+    }
+
+    /// An application window on `display` that is `wanted`. Only of those the program is asked.
+    pub fn window_on(display: WindowRect, wanted: impl Fn(&WindowInfo) -> bool) -> Option<WindowInfo> {
+        // SAFETY: Plain values go in. The result is either null or a native-owned string transferred once.
+        let json = unsafe { take_string(oink_windows_on(display.x, display.y, display.width, display.height)) }?;
+        let windows: Vec<WindowInfo> = serde_json::from_str(&json).ok()?;
+        let mut windows = windows.into_iter().filter(|window| window.valid() && wanted(window));
+        windows.find_map(|window| {
+            // The list still has the place that a window has just left, and the thumbnail of a
+            // shelved one.
+            let window = observed_window(&window)?;
+            let r = window.rect;
+            let there = (display.x..display.x + display.width).contains(&(r.x + r.width / 2.))
+                && (display.y..display.y + display.height).contains(&(r.y + r.height / 2.));
+            // SAFETY: Only plain IDs are passed to a read-only query.
+            (there && unsafe { oink_window_stands_alone(window.id, window.pid) }).then_some(window)
+        })
+    }
+
+    /// Whether a click at this point goes to `window`, which has the focus, or to what has been
+    /// opened over it: a menu, a sheet or the list of an input method.
+    pub fn window_takes(window: &WindowInfo, x: f64, y: f64) -> bool {
+        // SAFETY: Only plain values are passed to a read-only query.
+        window.valid() && unsafe { oink_window_takes(window.id, window.pid, x, y) }
+    }
+
+    /// Raise only the selected window, if needed. Its frame must still
+    /// match the input mapping both before and after an activation.
+    pub fn ensure_window_focus(window: &WindowInfo, expected: WindowRect) -> bool {
+        if !window.valid() || !expected.valid() {
+            return false;
+        }
+        // SAFETY: All arguments are plain values. Native code resolves the exact
+        // owner and window and checks the current AX geometry before activation.
+        unsafe {
+            oink_window_ensure_focus(
+                window.id,
+                window.pid,
+                expected.x,
+                expected.y,
+                expected.width,
+                expected.height,
+            )
+        }
+    }
+
+    /// The source window's backing pixels, bounded by the existing H.264 budget.
+    /// Pointer input remains in global points at every backing scale.
+    pub fn window_geometry(window: &WindowInfo, revision: u64) -> Option<WindowGeometry> {
+        let rect = window.rect;
+        // SAFETY: The native function only inspects display modes and validates its inputs.
+        let scale = unsafe { oink_window_scale(rect.x, rect.y, rect.width, rect.height) };
+        geometry_at_scale(window, revision, scale)
+    }
+
+    /// How many desktop units make one point of the viewer.
+    pub fn window_scale(_: &WindowInfo) -> f64 {
+        1.
+    }
+
+    /// Raise the selected window and confirm that exact AX object has focus.
+    pub fn activate_window(window: &WindowInfo) -> bool {
+        // SAFETY: The native code checks the window ID against its owning process.
+        window.valid() && unsafe { oink_window_focus(window.id, window.pid, true) }
+    }
+
+    /// Check focus without changing the active application.
+    pub fn window_focused(window: &WindowInfo) -> bool {
+        // SAFETY: As above, but without activation.
+        window.valid() && unsafe { oink_window_focus(window.id, window.pid, false) }
+    }
+
+    /// Puts a window back into the lower right corner of its display, as far away from it as its
+    /// `place` in the row of windows there asks. Says whether it had to move.
+    pub fn park_window(window: &WindowInfo, place: u32) -> bool {
+        // SAFETY: The native code validates the identity before moving the window.
+        window.valid() && unsafe { oink_window_park(window.id, window.pid, place) }
+    }
+
+    /// A dialog of a window is a sheet in its frame. Any other is a window like the rest.
+    pub fn gather_dialog(_: &WindowInfo) {}
+
+    /// Request a size in global points. Read the actual frame back with `window_info`.
+    pub fn resize_window(window: &WindowInfo, width: f64, height: f64) -> bool {
+        // SAFETY: The native code validates the identity and size before changing the window.
+        window.valid() && unsafe { oink_window_resize(window.id, window.pid, width, height) }
     }
 
     /// Moves `window` onto `display` (global points) and activates it there.
@@ -670,9 +946,39 @@ mod platform {
         on_frame: FrameCallback,
         on_error: ErrorCallback,
     ) -> Result<CaptureSession> {
-        if display == 0 || !geometry.valid() || !geometry.width.is_multiple_of(2) || !geometry.height.is_multiple_of(2)
-        {
+        if display == 0 {
             bail!("invalid display capture request");
+        }
+        start_capture(Target::Display(display), geometry, on_frame, on_error)
+    }
+
+    /// Capture one application window without its shadow or the system cursor.
+    /// A static picture is retained for recovery, with no periodic video repeats.
+    pub fn start_window(
+        window: &WindowInfo,
+        geometry: WindowGeometry,
+        on_frame: FrameCallback,
+        on_error: ErrorCallback,
+    ) -> Result<CaptureSession> {
+        if !window.valid() || geometry.rect != window.rect {
+            bail!("invalid window capture request");
+        }
+        start_capture(Target::Window(window), geometry, on_frame, on_error)
+    }
+
+    enum Target<'a> {
+        Display(u32),
+        Window(&'a WindowInfo),
+    }
+
+    fn start_capture(
+        target: Target<'_>,
+        geometry: WindowGeometry,
+        on_frame: FrameCallback,
+        on_error: ErrorCallback,
+    ) -> Result<CaptureSession> {
+        if !geometry.valid() || !geometry.width.is_multiple_of(2) || !geometry.height.is_multiple_of(2) {
+            bail!("invalid capture geometry");
         }
         let mut context = Box::new(CallbackContext {
             on_frame,
@@ -680,23 +986,31 @@ mod platform {
             clock: Mutex::new(None),
         });
         let mut error = std::ptr::null_mut();
+        let callback = (&mut *context as *mut CallbackContext).cast();
+        let geometry = native_geometry(geometry);
         // SAFETY: The boxed callback context has a stable address. Native startup
         // failure stops/revokes callbacks before returning, and success transfers
         // their lifetime to CaptureSession::drop.
         let raw = unsafe {
-            oink_video_start_display(
-                display,
-                native_geometry(geometry),
-                (&mut *context as *mut CallbackContext).cast(),
-                frame_callback,
-                error_callback,
-                &mut error,
-            )
+            match target {
+                Target::Display(display) => {
+                    oink_video_start_display(display, geometry, callback, frame_callback, error_callback, &mut error)
+                }
+                Target::Window(window) => oink_video_start_window(
+                    window.id,
+                    window.pid,
+                    geometry,
+                    callback,
+                    frame_callback,
+                    error_callback,
+                    &mut error,
+                ),
+            }
         };
         // SAFETY: Consume the optional owned native error string exactly once.
         let problem = unsafe { take_string(error) };
         let native = NonNull::new(raw)
-            .ok_or_else(|| anyhow::anyhow!(problem.unwrap_or_else(|| "display capture failed".into())))?;
+            .ok_or_else(|| anyhow::anyhow!(problem.unwrap_or_else(|| "video capture failed".into())))?;
         Ok(CaptureSession { native, context })
     }
 
@@ -810,15 +1124,59 @@ mod platform {
 #[cfg(target_os = "macos")]
 pub(crate) use platform::CursorSampler;
 #[cfg(target_os = "macos")]
+pub(crate) fn start_sender_display(
+    display: u32,
+    geometry: WindowGeometry,
+    on_frame: FrameCallback,
+    on_error: ErrorCallback,
+    _invalidate: Arc<dyn Fn() + Send + Sync>,
+) -> Result<CaptureSession> {
+    start_display(display, geometry, on_frame, on_error)
+}
+#[cfg(target_os = "macos")]
 pub use platform::{
-    CaptureSession, VirtualDisplay, is_extended_display, move_window_to_display, restore_window, start_display, windows,
+    CaptureSession, VirtualDisplay, absence, activate_window, application_icon_png, ensure_window_focus, gather_dialog,
+    is_extended_display, leave_full_screen, left_drag_point, move_window_to_display, observed_window, park_window,
+    resize_window, restore_window, screenshot, shown_window, start_display, start_window, unminimize_window,
+    window_at_point, window_focused, window_geometry, window_info, window_on, window_scale, window_takes, windows,
 };
+
+#[cfg(windows)]
+#[path = "capture/windows/mod.rs"]
+mod platform;
+#[cfg(windows)]
+pub use platform::{
+    CaptureSession, VirtualDisplay, absence, application_icon_png, display_key, ensure_window_focus, gather_dialog,
+    is_extended_display, leave_full_screen, left_drag_point, move_window_to_display, observed_window, park_window,
+    resize_window, restore_window, shown_window, start_display, start_window, unminimize_window, window_at_point,
+    window_geometry, window_info, window_on, window_scale, window_takes, windows,
+};
+#[cfg(windows)]
+pub(crate) use platform::{CursorSampler, start_sender_display};
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/encoder/bitstream.rs"]
+mod windows_bitstream;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/cursor/pixels.rs"]
+mod windows_cursor_pixels;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/convert/overlay.rs"]
+mod windows_overlay;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/convert/pixels.rs"]
+mod windows_pixels;
+#[cfg(all(test, not(windows)))]
+#[path = "capture/windows/window/placement.rs"]
+mod windows_placement;
+#[cfg(any(windows, test))]
+#[path = "capture/windows/rate.rs"]
+mod windows_rate;
 
 /// What happened to the windows on an extended display as it closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReturnedWindows {
     pub moved: u32,
-    /// Seen on the display but not moved; macOS relocates them.
+    /// Seen on the display but not moved.
     pub left: u32,
     pub outcome: ReturnOutcome,
 }
@@ -827,7 +1185,7 @@ pub enum ReturnOutcome {
     Done,
     /// Mirrored, overlapping or unconfirmed: no window was touched from then on.
     NotDedicated,
-    /// The time budget ran out; the rest is left to macOS.
+    /// The time budget ran out; the rest is left to the OS.
     OutOfTime,
     /// No Accessibility, main thread or no display: nothing was attempted.
     #[default]
@@ -845,56 +1203,60 @@ impl ReturnOutcome {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod unavailable {
     use super::*;
-    #[derive(Debug)]
-    pub struct CaptureSession;
-    impl CaptureSession {
-        pub fn request_keyframe(&self) {}
-        pub fn counters(&self) -> CaptureCounters {
-            CaptureCounters::default()
+    mod no_display {
+        use super::*;
+        #[derive(Debug)]
+        pub struct CaptureSession;
+        impl CaptureSession {
+            pub fn request_keyframe(&self) {}
+            pub fn counters(&self) -> CaptureCounters {
+                CaptureCounters::default()
+            }
+            pub fn set_bitrate_percent(&self, _: u32) -> Result<()> {
+                bail!("display capture is available on macOS only")
+            }
+            pub fn set_frame_rate(&self, _: u32) -> Result<()> {
+                bail!("display capture is available on macOS only")
+            }
+            pub fn resize(&self, _: WindowGeometry) -> Result<()> {
+                bail!("display capture is available on macOS only")
+            }
         }
-        pub fn set_bitrate_percent(&self, _: u32) -> Result<()> {
-            bail!("display capture is available on macOS only")
+        #[derive(Debug)]
+        pub struct VirtualDisplay;
+        impl VirtualDisplay {
+            pub fn create(_: u32, _: (u32, u32)) -> Result<Self> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn id(&self) -> u32 {
+                0
+            }
+            pub fn resize(&self, _: (u32, u32)) -> Result<()> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn resize_with_density(&self, _: (u32, u32), _: u32) -> Result<()> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn resize_with_refresh(&self, _: (u32, u32), _: u32, _: u32) -> Result<u32> {
+                bail!("extended displays are available on macOS only")
+            }
+            pub fn bounds(&self) -> Option<WindowRect> {
+                None
+            }
+            pub fn return_windows(&self) -> ReturnedWindows {
+                ReturnedWindows::default()
+            }
         }
-        pub fn set_frame_rate(&self, _: u32) -> Result<()> {
-            bail!("display capture is available on macOS only")
-        }
-        pub fn resize(&self, _: WindowGeometry) -> Result<()> {
-            bail!("display capture is available on macOS only")
+        pub fn is_extended_display(_: u32) -> bool {
+            false
         }
     }
-    #[derive(Debug)]
-    pub struct VirtualDisplay;
-    impl VirtualDisplay {
-        pub fn create(_: u32, _: (u32, u32)) -> Result<Self> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn id(&self) -> u32 {
-            0
-        }
-        pub fn resize(&self, _: (u32, u32)) -> Result<()> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn resize_with_density(&self, _: (u32, u32), _: u32) -> Result<()> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn resize_with_refresh(&self, _: (u32, u32), _: u32, _: u32) -> Result<u32> {
-            bail!("extended displays are available on macOS only")
-        }
-        pub fn bounds(&self) -> Option<WindowRect> {
-            None
-        }
-        pub fn return_windows(&self) -> ReturnedWindows {
-            ReturnedWindows::default()
-        }
-    }
-    pub fn is_extended_display(_: u32) -> bool {
-        false
-    }
+    pub use no_display::*;
     pub fn windows() -> Result<Vec<WindowInfo>> {
-        bail!("window capture is available on macOS only")
+        bail!("individual window capture is available on macOS only")
     }
     pub fn move_window_to_display(_: &WindowInfo, _: WindowRect) -> Result<WindowRect> {
         bail!("window placement is available on macOS only")
@@ -906,12 +1268,43 @@ mod unavailable {
         bail!("display capture is available on macOS only")
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use unavailable::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_geometry_uses_physical_pixels_without_changing_input_points() {
+        let mut window = WindowInfo {
+            id: 42,
+            pid: 300,
+            app_name: "Editor".into(),
+            title: String::new(),
+            rect: WindowRect {
+                x: -1450.,
+                y: 75.,
+                width: 1281.,
+                height: 721.,
+            },
+        };
+        for (density, pixels) in [(1., (1280, 720)), (2., (2562, 1442))] {
+            let g = geometry_at_scale(&window, 11, density).unwrap();
+            assert_eq!(g.rect, window.rect);
+            assert_eq!(g.revision, 11);
+            assert_eq!((g.width, g.height), pixels);
+        }
+        window.rect.width = 2560.;
+        window.rect.height = 1440.;
+        let g = geometry_at_scale(&window, 12, 2.).unwrap();
+        assert_eq!((g.width, g.height), (3840, 2160));
+        assert!(geometry_at_scale(&window, 12, 0.).is_none());
+        assert!(geometry_at_scale(&window, 12, f64::NAN).is_none());
+        assert!(geometry_at_scale(&window, 0, 2.).is_none());
+        window.pid = 0;
+        assert!(geometry_at_scale(&window, 12, 2.).is_none());
+    }
+
     #[test]
     fn cursor_reports_only_points_inside_the_extended_display() {
         let rect = WindowRect {
@@ -1060,17 +1453,84 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn independent_windows_keep_the_last_good_picture_and_stage_the_first_resized_frame() {
+        unsafe extern "C" {
+            fn oink_video_sample_action(status: i32, window: bool, configuring: bool, empty_content: bool) -> u32;
+        }
+        // SCFrameStatus values from ScreenCaptureKit's SCStream.h.
+        let [complete, idle, blank, suspended, started, stopped] = [0, 1, 2, 3, 4, 5];
+        let [skip, clear, hold, cache, submit] = [0, 1, 2, 3, 4];
+        // SAFETY: Pure native decision with no pointers or screen access.
+        let action = |s, w, c, e| unsafe { oink_video_sample_action(s, w, c, e) };
+        for status in [blank, suspended] {
+            assert_eq!(action(status, true, false, false), hold);
+            assert_eq!(action(status, false, false, false), clear);
+        }
+        for status in [started, complete] {
+            assert_eq!(action(status, true, false, true), hold);
+            assert_eq!(action(status, true, true, true), hold);
+            assert_eq!(action(status, true, true, false), cache);
+            assert_eq!(action(status, false, true, false), skip);
+            assert_eq!(action(status, true, false, false), submit);
+        }
+        for window in [true, false] {
+            assert_eq!(action(idle, window, false, false), skip);
+            assert_eq!(action(stopped, window, false, false), clear);
+            assert_eq!(action(-1, window, false, false), skip);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn independent_windows_ignore_only_padding_not_a_single_changed_pixel() {
+        unsafe extern "C" {
+            fn oink_window_plane_equal(
+                a: *const u8,
+                a_stride: usize,
+                b: *const u8,
+                b_stride: usize,
+                bytes: usize,
+                rows: usize,
+            ) -> bool;
+        }
+        let same = |a: &[u8], a_stride, b: &[u8], b_stride, width, rows| {
+            assert!(a.len() >= a_stride * rows && b.len() >= b_stride * rows);
+            // SAFETY: Both slices contain the indicated rows. The native function
+            // rejects invalid strides and reads no bytes beyond the active width.
+            unsafe { oink_window_plane_equal(a.as_ptr(), a_stride, b.as_ptr(), b_stride, width, rows) }
+        };
+        let reference = [16; 96];
+        // Y and interleaved UV have the same active byte width but different heights.
+        for rows in [4, 2] {
+            for stride in [16, 24] {
+                let mut sample = [255; 96];
+                for row in 0..rows {
+                    sample[row * stride..row * stride + 16].fill(16);
+                }
+                assert!(same(&reference, 16, &sample, stride, 16, rows));
+                sample[(rows - 1) * stride + 15] = 17;
+                assert!(!same(&reference, 16, &sample, stride, 16, rows));
+            }
+        }
+        assert!(!same(&reference, 16, &reference, 16, 17, 4));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn keepalives_yield_to_encoder_work_and_recovery_does_not_wait_for_idle() {
         unsafe extern "C" {
-            fn oink_video_repeat_due(elapsed_us: u64, in_flight: u32, keyframe: bool) -> bool;
+            fn oink_video_repeat_due(elapsed_us: u64, in_flight: u32, keyframe: bool, independent: bool) -> bool;
         }
         // SAFETY: Pure native pacing calculation with no pointers.
         unsafe {
-            assert!(!oink_video_repeat_due(249_999, 0, false));
-            assert!(oink_video_repeat_due(250_000, 0, false));
-            assert!(!oink_video_repeat_due(250_000, 1, false));
-            assert!(!oink_video_repeat_due(250_000, 2, true));
-            assert!(oink_video_repeat_due(16_667, 0, true));
+            assert!(!oink_video_repeat_due(249_999, 0, false, false));
+            assert!(oink_video_repeat_due(250_000, 0, false, false));
+            assert!(!oink_video_repeat_due(250_000, 1, false, false));
+            assert!(!oink_video_repeat_due(250_000, 2, true, false));
+            assert!(oink_video_repeat_due(16_667, 0, true, false));
+            assert!(!oink_video_repeat_due(u64::MAX, 0, false, true));
+            assert!(!oink_video_repeat_due(250_000, 1, true, true));
+            assert!(oink_video_repeat_due(1, 0, true, true));
         }
     }
     #[cfg(target_os = "macos")]

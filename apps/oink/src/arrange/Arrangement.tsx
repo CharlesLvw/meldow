@@ -680,11 +680,12 @@ export function Arrangement({ screens, emptyState, platform = 'mac', geometryScr
             } as CSSProperties;
             const hz = Math.max(14, Math.min(R * 1.2, W / 3, H / 3));
             const out = gap + 8;
+            const extension = s.extension ?? s.shows;
             const title = displayTitle(s, language);
             const label = tr('{0}，{1} × {2}，位置 {3}, {4}', title, fmt(s.labelWidth ?? s.w), fmt(s.labelHeight ?? s.h), fmt(s.x), fmt(s.y));
             return (<div key={s.id} className="scr" style={style} role="button" tabIndex={0} aria-pressed={selected}
-                data-screen-kind={s.extension ? 'extension' : s.virtual ? 'virtual' : 'physical'}
-                data-extension-state={s.extension?.state} data-wallpaper={s.image && !s.offline ? '' : undefined}
+                data-screen-kind={extension ? 'extension' : s.virtual ? 'virtual' : 'physical'}
+                data-extension-state={extension?.state} data-wallpaper={s.image && !s.offline ? '' : undefined}
                 data-swatch={s.wallpaper % 4} title={title}
                 aria-label={s.offline ? tr('{0}，离线', label) : label} aria-describedby={hintId} data-selected={selected && (!multi || alone) ? '' : undefined} data-active={isActive ? active!.mode : undefined} data-corner={isActive ? active!.corner : undefined} data-overlap={isActive && active!.overlap ? '' : undefined} data-ctx={contextFor?.(s)} onContextMenu={() => { if (contextFor?.(s))
                 onSelect(s.id); }} onFocus={() => { if (!pointerFocus.current) onSelect(s.id); }} onDoubleClick={() => onSelect(s.id, 'device')} onKeyDown={(e) => onScreenKeyDown(e, s)} onPointerDown={(e) => begin(e, s, 'move')} onPointerMove={move} onPointerUp={(e) => end(e)} onPointerCancel={(e) => end(e, true)} onLostPointerCapture={(e) => end(e)}>

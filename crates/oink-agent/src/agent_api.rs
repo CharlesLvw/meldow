@@ -461,6 +461,7 @@ pub(crate) fn permission_items(node: &Node) -> Vec<PermissionItem> {
                     }
                 }
                 // The preflight never asks, and reports no reason for a refusal.
+                #[cfg(target_os = "macos")]
                 PermissionKind::ScreenRecording if node.inner.native_services => {
                     if crate::window_share::recording::allowed() {
                         PermissionState::Granted
@@ -798,8 +799,10 @@ pub(crate) fn input_settings(node: &Node) -> InputSettings {
         contacts_injection_available,
         mac_scroll_feel: s.routing.mac_scroll_feel,
         forward_injected_input: s.routing.forward_injected_input,
+        computer_use: node.computer_use(),
         take_foreground_on_leave: s.routing.take_foreground_on_leave,
         forward_wheel_by_lines: s.routing.forward_wheel_by_lines,
+        window_drag: s.routing.window_drag,
         emergency_hold_ms: s.emergency_hold_ms.get(),
         device_gain: s.screen_preferences.device_gain,
         scroll: ScrollSettings {
@@ -846,6 +849,15 @@ fn check_size(s: Size) -> ApiResult<()> {
 }
 
 impl AgentApi for Node {
+    fn display_driver_status(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(crate::display_driver::Operation::Status)
+    }
+    fn change_display_driver(&self, change: oink_vdisplay::Change) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(change.into())
+    }
+    fn confirm_display_driver(&self) -> ApiResult<oink_vdisplay::Status> {
+        self.display_driver(crate::display_driver::Operation::Confirm)
+    }
     fn window_display_access(&self) -> ApiResult<Vec<DisplayAccess>> {
         self.display_access()
     }
@@ -856,6 +868,14 @@ impl AgentApi for Node {
         allowed: bool,
     ) -> ApiResult<Vec<DisplayAccess>> {
         self.change_display_access(peer, &scope, allowed)
+    }
+    fn window_share_directions(&self) -> ApiResult<Vec<DisplayDirections>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.display_directions())
+            .unwrap_or_default())
     }
     fn window_share_peers(&self) -> ApiResult<Vec<DeviceKey>> {
         Ok(self
@@ -885,7 +905,53 @@ impl AgentApi for Node {
             .window_share
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
-            .start(peer.0)
+            .start(self, peer.0)
+    }
+    fn independent_peers(&self) -> ApiResult<Vec<DeviceKey>> {
+        Ok(self
+            .inner
+            .window_share
+            .get()
+            .map(|h| h.independent_peers().into_iter().map(DeviceKey::from).collect())
+            .unwrap_or_default())
+    }
+    fn independent_start(&self, peer: DeviceKey) -> ApiResult<oink_foundation::window_share::WindowSession> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .independent_start(self, peer.0)
+    }
+    fn independent_windows(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowInfo>> {
+        #[cfg(any(target_os = "macos", windows))]
+        if env!("OINK_RELEASE_VERSION").ends_with("-test") && self.inner.native_services {
+            #[cfg(target_os = "macos")]
+            if permission_state(self, PermissionKind::Accessibility) != PermissionState::Granted {
+                return Err(command_err("accessibility_required".into()));
+            }
+            #[cfg(target_os = "macos")]
+            if permission_state(self, PermissionKind::ScreenRecording) != PermissionState::Granted {
+                return Err(command_err("screen_recording_permission_required".into()));
+            }
+            return oink_video::capture::windows().map_err(|error| unavailable(error.to_string()));
+        }
+        Err(ApiError::Unsupported {
+            message: "independent_unsupported".into(),
+        })
+    }
+    fn independent_stop_empty(&self, session_id: String) -> ApiResult<bool> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .independent_stop_empty(session_id)
+    }
+    fn independent_send(&self, peer: DeviceKey, id: u32, pid: i32) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .independent_send(peer.0, id, pid)
     }
     fn window_share_sessions(&self) -> ApiResult<Vec<oink_foundation::window_share::WindowSession>> {
         Ok(self.inner.window_share.get().map(|h| h.sessions()).unwrap_or_default())
@@ -914,6 +980,18 @@ impl AgentApi for Node {
             .get()
             .ok_or_else(|| unavailable("Window sharing is not running"))?
             .viewer_size(session_id, size)
+    }
+    fn window_share_viewer_place(
+        &self,
+        session_id: String,
+        area: oink_foundation::window_share::WindowRect,
+        covers: bool,
+    ) -> ApiResult<()> {
+        self.inner
+            .window_share
+            .get()
+            .ok_or_else(|| unavailable("Window sharing is not running"))?
+            .viewer_place(session_id, area, covers)
     }
     fn window_share_stop(&self, session_id: String) -> ApiResult<()> {
         self.inner
@@ -1456,8 +1534,45 @@ impl AgentApi for Node {
     }
 
     fn set_input_settings(&self, patch: PreferencePatch<InputSettings>) -> ApiResult<()> {
+        // A Mac lets nobody operate it without these two permissions. Turning the switch on
+        // asks for the missing one, as the permission page of the settings does.
+        #[cfg(target_os = "macos")]
+        if patch.value().get("computer_use") == Some(&serde_json::Value::Bool(true)) {
+            let missing = [PermissionKind::Accessibility, PermissionKind::ScreenRecording]
+                .into_iter()
+                .find(|kind| permission_state(self, *kind) != PermissionState::Granted);
+            if let Some(kind) = missing {
+                let _ = self.request_permission(kind);
+            }
+        }
         let _gate = self.owner_gate();
         let s = patch.apply(&input_settings(self))?;
+        // The switch for AI programs is not saved. Only an edit that names it changes it: off at
+        // once, on last of all, when everything else of the edit has been saved. An edit of
+        // another setting must not bring back what a locked screen has just turned off.
+        let switch = patch.value().get("computer_use").is_some().then_some(s.computer_use);
+        let asked = self.computer_use_turns();
+        match switch {
+            // A locked screen turns the switch off, so nobody turns it on behind one.
+            Some(true) if self.input_backend().session_locked_now() != Some(false) => {
+                return Err(command_err(
+                    "Unlock this computer before you let AI programs operate it".into(),
+                ));
+            }
+            Some(false) => self.forbid_computer_use(),
+            _ => {}
+        }
+        // Not if the screen was locked or the switch turned off while the edit was under way.
+        let allow = || match switch {
+            Some(true) if !self.allow_computer_use(asked) => Err(command_err(
+                "This computer was locked or the switch turned off meanwhile, so it stays off".into(),
+            )),
+            _ => Ok(()),
+        };
+        if switch.is_some() && patch.value().as_object().is_some_and(|edit| edit.len() == 1) {
+            // Nothing else to save.
+            return allow();
+        }
         let edits_contacts = patch.value().get("accept_contacts").is_some();
         if edits_contacts && s.accept_contacts && !self.contacts_injection_available() {
             return Err(invalid("Native contact injection is unavailable"));
@@ -1478,11 +1593,13 @@ impl AgentApi for Node {
         let mut local_patch = patch.value();
         if let Some(object) = local_patch.as_object_mut() {
             object.remove("touchpad_injection_enabled");
+            object.remove("computer_use");
         }
         for key in [
             "forward_injected_input",
             "forward_wheel_by_lines",
             "take_foreground_on_leave",
+            "window_drag",
         ] {
             if let Some(value) = local_patch.as_object_mut().and_then(|p| p.remove(key)) {
                 let routing = local_patch
@@ -1513,6 +1630,7 @@ impl AgentApi for Node {
             routing.forward_injected_input = s.forward_injected_input;
             routing.take_foreground_on_leave = s.take_foreground_on_leave;
             routing.forward_wheel_by_lines = s.forward_wheel_by_lines;
+            routing.window_drag = s.window_drag;
             routing.remote_scroll_speed = s.scroll.speed;
             routing.fixed_reference_display = match s.pointer.reference {
                 PointerReference::Fixed { display } => Some(display),
@@ -1546,7 +1664,7 @@ impl AgentApi for Node {
                 Ok(())
             })?;
         }
-        Ok(())
+        allow()
     }
 
     fn cache_usage(&self, device: Option<DeviceKey>) -> ApiResult<Vec<CacheDevice>> {
@@ -1564,6 +1682,9 @@ impl AgentApi for Node {
                 result: result.expect("clear result"),
             })
         })
+    }
+    fn computer_use(&self, operation: crate::computer_use::Operation) -> ApiResult<String> {
+        block(self, crate::computer_use::request(self.clone(), operation))
     }
     fn received_files_usage(&self) -> ApiResult<ReceivedFilesUsage> {
         let observed = self.native_services_enabled().then(oink_clipboard::received::usage);

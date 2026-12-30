@@ -242,6 +242,40 @@
       ],
       "linkage": "Separate optional OS driver, unchanged archive; no code linked into Oink",
       "compatibilityReview": "Standard package only, published vendor distribution permission; attribution and donation link shown before explicit installation. See distribution notice for professional-license conditions and older readme wording."
+    },
+    {
+      "id": "native:Virtual-Display-Driver@26.12.3",
+      "name": "Virtual Display Driver",
+      "version": "26.12.3",
+      "ecosystem": "native",
+      "repository": "https://github.com/VirtualDrivers/Virtual-Display-Driver",
+      "source": {
+        "url": "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip",
+        "integrity": "sha256:9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
+      },
+      "licenseExpression": "MIT",
+      "selectedLicense": "MIT",
+      "licenseFiles": [
+        {
+          "path": "licenses/native/Virtual-Display-Driver-LICENSE.txt",
+          "sha256": "c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
+        }
+      ],
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "windows-x64"
+      ],
+      "archive": {
+        "url": "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip",
+        "sha256": "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
+      },
+      "packagePatterns": [
+        "**/DisplayDriver/VirtualDisplayDriver-x64.Driver.Only.zip"
+      ],
+      "linkage": "Meldow Test includes the unmodified archive for an optional Windows driver installed separately at the user's request."
     }
   ],
   "assets": [
@@ -843,6 +877,216 @@
       "copyright": [],
       "ownership": "first-party",
       "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/appicon-windows-dark.svg."
+    },
+    {
+      "id": "asset:meldow-display-macos.svg@88afb58f0dbc",
+      "name": "Meldow display-macos.svg",
+      "version": "88afb58f0dbcf4c1038803b0e8a9fceecd7e750dd7af0d434cc6250644a8f1e4",
+      "ecosystem": "asset",
+      "repository": null,
+      "source": {
+        "url": "apps/oink/src-tauri/icons/display-macos.svg",
+        "integrity": "sha256:88afb58f0dbcf4c1038803b0e8a9fceecd7e750dd7af0d434cc6250644a8f1e4"
+      },
+      "path": "apps/oink/src-tauri/icons/display-macos.svg",
+      "sha256": "88afb58f0dbcf4c1038803b0e8a9fceecd7e750dd7af0d434cc6250644a8f1e4",
+      "licenseExpression": "GPL-3.0-only",
+      "selectedLicense": "GPL-3.0-only",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64"
+      ],
+      "licenseFiles": [
+        {
+          "path": "LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "LICENSE-ADDITIONAL-TERMS.md",
+          "sha256": "c69f265a607a09f13de139896a182f61fae5c650d6d45269313297c07606286e"
+        }
+      ],
+      "copyright": [],
+      "ownership": "first-party",
+      "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/display-macos.svg."
+    },
+    {
+      "id": "asset:meldow-display-macos-dark.svg@022659b21669",
+      "name": "Meldow display-macos-dark.svg",
+      "version": "022659b216699a04d73f91f117d8f9ea5ece3bad6509c71e24e3cab1edc70a33",
+      "ecosystem": "asset",
+      "repository": null,
+      "source": {
+        "url": "apps/oink/src-tauri/icons/display-macos-dark.svg",
+        "integrity": "sha256:022659b216699a04d73f91f117d8f9ea5ece3bad6509c71e24e3cab1edc70a33"
+      },
+      "path": "apps/oink/src-tauri/icons/display-macos-dark.svg",
+      "sha256": "022659b216699a04d73f91f117d8f9ea5ece3bad6509c71e24e3cab1edc70a33",
+      "licenseExpression": "GPL-3.0-only",
+      "selectedLicense": "GPL-3.0-only",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64"
+      ],
+      "licenseFiles": [
+        {
+          "path": "LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "LICENSE-ADDITIONAL-TERMS.md",
+          "sha256": "c69f265a607a09f13de139896a182f61fae5c650d6d45269313297c07606286e"
+        }
+      ],
+      "copyright": [],
+      "ownership": "first-party",
+      "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/display-macos-dark.svg."
+    },
+    {
+      "id": "asset:meldow-display-windows.svg@b566749d35e1",
+      "name": "Meldow display-windows.svg",
+      "version": "b566749d35e1211b00fb0058831d12c004a14829eacf453b3d504ab15bd88b15",
+      "ecosystem": "asset",
+      "repository": null,
+      "source": {
+        "url": "apps/oink/src-tauri/icons/display-windows.svg",
+        "integrity": "sha256:b566749d35e1211b00fb0058831d12c004a14829eacf453b3d504ab15bd88b15"
+      },
+      "path": "apps/oink/src-tauri/icons/display-windows.svg",
+      "sha256": "b566749d35e1211b00fb0058831d12c004a14829eacf453b3d504ab15bd88b15",
+      "licenseExpression": "GPL-3.0-only",
+      "selectedLicense": "GPL-3.0-only",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "windows-x64"
+      ],
+      "licenseFiles": [
+        {
+          "path": "LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "LICENSE-ADDITIONAL-TERMS.md",
+          "sha256": "c69f265a607a09f13de139896a182f61fae5c650d6d45269313297c07606286e"
+        }
+      ],
+      "copyright": [],
+      "ownership": "first-party",
+      "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/display-windows.svg."
+    },
+    {
+      "id": "asset:meldow-display-windows-dark.svg@233832a156ee",
+      "name": "Meldow display-windows-dark.svg",
+      "version": "233832a156ee4cafef1b4a9f4afce7b0284f14e6c618c4914619ecfde9b6ef83",
+      "ecosystem": "asset",
+      "repository": null,
+      "source": {
+        "url": "apps/oink/src-tauri/icons/display-windows-dark.svg",
+        "integrity": "sha256:233832a156ee4cafef1b4a9f4afce7b0284f14e6c618c4914619ecfde9b6ef83"
+      },
+      "path": "apps/oink/src-tauri/icons/display-windows-dark.svg",
+      "sha256": "233832a156ee4cafef1b4a9f4afce7b0284f14e6c618c4914619ecfde9b6ef83",
+      "licenseExpression": "GPL-3.0-only",
+      "selectedLicense": "GPL-3.0-only",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "windows-x64"
+      ],
+      "licenseFiles": [
+        {
+          "path": "LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "LICENSE-ADDITIONAL-TERMS.md",
+          "sha256": "c69f265a607a09f13de139896a182f61fae5c650d6d45269313297c07606286e"
+        }
+      ],
+      "copyright": [],
+      "ownership": "first-party",
+      "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/display-windows-dark.svg."
+    },
+    {
+      "id": "asset:meldow-display-macos.png@b5b414e888b7",
+      "name": "Meldow display-macos.png",
+      "version": "b5b414e888b75d3e308d416fa2a9cc9efa5d4490f8f8d3d14155072578a08133",
+      "ecosystem": "asset",
+      "repository": null,
+      "source": {
+        "url": "apps/oink/src-tauri/icons/display-macos.png",
+        "integrity": "sha256:b5b414e888b75d3e308d416fa2a9cc9efa5d4490f8f8d3d14155072578a08133"
+      },
+      "path": "apps/oink/src-tauri/icons/display-macos.png",
+      "sha256": "b5b414e888b75d3e308d416fa2a9cc9efa5d4490f8f8d3d14155072578a08133",
+      "licenseExpression": "GPL-3.0-only",
+      "selectedLicense": "GPL-3.0-only",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64"
+      ],
+      "licenseFiles": [
+        {
+          "path": "LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "LICENSE-ADDITIONAL-TERMS.md",
+          "sha256": "c69f265a607a09f13de139896a182f61fae5c650d6d45269313297c07606286e"
+        }
+      ],
+      "copyright": [],
+      "ownership": "first-party",
+      "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/display-macos.svg."
+    },
+    {
+      "id": "asset:meldow-display-macos-dark.png@e71e35a7db16",
+      "name": "Meldow display-macos-dark.png",
+      "version": "e71e35a7db16f5e3d0e4e54e7f30b6124f793556cc80144a1747ebeb2b2dd6dd",
+      "ecosystem": "asset",
+      "repository": null,
+      "source": {
+        "url": "apps/oink/src-tauri/icons/display-macos-dark.png",
+        "integrity": "sha256:e71e35a7db16f5e3d0e4e54e7f30b6124f793556cc80144a1747ebeb2b2dd6dd"
+      },
+      "path": "apps/oink/src-tauri/icons/display-macos-dark.png",
+      "sha256": "e71e35a7db16f5e3d0e4e54e7f30b6124f793556cc80144a1747ebeb2b2dd6dd",
+      "licenseExpression": "GPL-3.0-only",
+      "selectedLicense": "GPL-3.0-only",
+      "modified": false,
+      "scope": [
+        "runtime"
+      ],
+      "platforms": [
+        "macos-arm64"
+      ],
+      "licenseFiles": [
+        {
+          "path": "LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "LICENSE-ADDITIONAL-TERMS.md",
+          "sha256": "c69f265a607a09f13de139896a182f61fae5c650d6d45269313297c07606286e"
+        }
+      ],
+      "copyright": [],
+      "ownership": "first-party",
+      "provenance": "Meldow artwork. Source: apps/oink/src-tauri/icons/display-macos-dark.svg."
     },
     {
       "id": "asset:meldow-tray-mac-cursor-outline-16.png@6e14708eaf2b",

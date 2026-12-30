@@ -131,20 +131,27 @@ impl NativeConfiguration {
 /// Closest integer position for a moved rectangle. The whole graph, including
 /// stationary components disconnected by moving a bridge, must remain connected.
 pub fn snap(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point, ArrangementError> {
-    snap_avoiding(rectangles, moving, desired, &[])
+    nearest(rectangles, moving, desired, |_| 1.0, None)
 }
 
-/// Excluded regions occupy space but are not part of the native desktop:
-/// they can neither anchor the moved screen nor connect two native screens.
-/// Their coordinates may be fractional after mapping from another computer.
-pub fn snap_avoiding(
+/// Like `snap`, but joined to a neighbour along at least half of the shorter side, so that a
+/// window can be dragged across. It slides along the side that `snap` finds. Another side
+/// counts where there is no such position, and then any contact.
+pub fn snap_beside(rectangles: &[Rect], moving: usize, desired: Point) -> Result<Point, ArrangementError> {
+    let snapped = snap(rectangles, moving, desired)?;
+    let half = |along| nearest(rectangles, moving, desired, |side| (side / 2.0).ceil(), along);
+    Ok(half(Some(snapped)).or_else(|_| half(None)).unwrap_or(snapped))
+}
+
+/// `contact` gives the length of the common edge that one neighbour needs at least, for the
+/// shorter one of the two sides. The result shares a coordinate with `along`, if given.
+fn nearest(
     rectangles: &[Rect],
     moving: usize,
     desired: Point,
-    excluded: &[Rect],
+    contact: impl Fn(f64) -> f64,
+    along: Option<Point>,
 ) -> Result<Point, ArrangementError> {
-    use crate::layout::facing;
-
     if moving >= rectangles.len() || rectangles.len() > 256 || rectangles.iter().any(|r| !valid_rect(*r)) {
         return Err(ArrangementError::Invalid);
     }
@@ -152,75 +159,49 @@ pub fn snap_avoiding(
     if !valid_integer(desired.x) || !valid_integer(desired.y) {
         return Err(ArrangementError::Invalid);
     }
-    // For automatic moves, prefer a usable join to a one-pixel corner.
-    // A user's existing legal position always takes precedence, and a
-    // constrained desktop may still use a narrower join as a last resort.
     let m = rectangles[moving];
-    let span = |length: f64| (length / 2.).ceil();
     let mut xs = vec![desired.x];
     let mut ys = vec![desired.y];
     for (i, r) in rectangles.iter().enumerate() {
         if i == moving {
             continue;
         }
-        // Edge equalities plus positive integer-span interval ends. Including
+        // Edge equalities plus the interval ends of the required contact. Including
         // obstacle breakpoints makes the nearest valid point finite to search.
-        xs.extend([r.x - m.w, r.x + r.w, r.x + 1.0 - m.w, r.x + r.w - 1.0]);
-        ys.extend([r.y - m.h, r.y + r.h, r.y + 1.0 - m.h, r.y + r.h - 1.0]);
-        if !excluded.is_empty() {
-            let (w, h) = (span(m.w.min(r.w)), span(m.h.min(r.h)));
-            xs.extend([r.x + w - m.w, r.right() - w]);
-            ys.extend([r.y + h - m.h, r.bottom() - h]);
-        }
+        let (w, h) = (contact(r.w.min(m.w)), contact(r.h.min(m.h)));
+        xs.extend([r.x - m.w, r.x + r.w, r.x + w - m.w, r.x + r.w - w]);
+        ys.extend([r.y - m.h, r.y + r.h, r.y + h - m.h, r.y + r.h - h]);
     }
-    for r in excluded {
-        // Round outward to native pixels, with the same roundoff tolerance
-        // as the shared layout's collision repair.
-        let eps = facing::tolerance(&[m, *r]);
-        xs.extend([(r.x - m.w + eps).floor(), (r.right() - eps).ceil()]);
-        ys.extend([(r.y - m.h + eps).floor(), (r.bottom() - eps).ceil()]);
-    }
+    let joined = |m: Rect, r: Rect| {
+        let across = (m.x + m.w).min(r.x + r.w) - m.x.max(r.x);
+        let along = (m.y + m.h).min(r.y + r.h) - m.y.max(r.y);
+        (across == 0.0 && along >= contact(r.h.min(m.h))) || (along == 0.0 && across >= contact(r.w.min(m.w)))
+    };
     xs.sort_by(f64::total_cmp);
     ys.sort_by(f64::total_cmp);
     xs.dedup();
     ys.dedup();
     let mut best: Option<(f64, Point)> = None;
-    let mut narrow: Option<(f64, Point)> = None;
     let mut test = rectangles.to_vec();
     for x in xs {
         for y in &ys {
             let position = Point::new(x, *y);
+            if along.is_some_and(|p| p.x != x && p.y != *y) {
+                continue;
+            }
             let cost = (x - desired.x).powi(2) + (*y - desired.y).powi(2);
             if best.as_ref().is_some_and(|(c, _)| cost >= *c) {
                 continue;
             }
             test[moving].x = x;
             test[moving].y = *y;
-            let candidate = test[moving];
-            if validate_rectangles(&test).is_ok()
-                && !excluded
-                    .iter()
-                    .any(|r| facing::overlaps(candidate, *r, facing::tolerance(&[candidate, *r])))
-            {
-                if cost == 0. {
-                    return Ok(position);
-                }
-                if excluded.is_empty()
-                    || rectangles.iter().enumerate().any(|(i, r)| {
-                        i != moving
-                            && shares_edge(candidate, *r)
-                            && (candidate.right().min(r.right()) - x.max(r.x) >= span(m.w.min(r.w))
-                                || candidate.bottom().min(r.bottom()) - y.max(r.y) >= span(m.h.min(r.h)))
-                    })
-                {
-                    best = Some((cost, position));
-                } else if narrow.is_none_or(|(c, _)| cost < c) {
-                    narrow = Some((cost, position));
-                }
+            let neighbour = |(i, r): (usize, &Rect)| i != moving && joined(test[moving], *r);
+            if (test.len() == 1 || test.iter().enumerate().any(neighbour)) && validate_rectangles(&test).is_ok() {
+                best = Some((cost, position));
             }
         }
     }
-    best.or(narrow).map(|(_, p)| p).ok_or(ArrangementError::Disconnected)
+    best.map(|(_, p)| p).ok_or(ArrangementError::Disconnected)
 }
 
 #[cfg(test)]
@@ -255,6 +236,31 @@ mod tests {
         assert_eq!(p, Point::new(100.0, 99.0));
         let p = snap(&rs[..2], 1, Point::new(100.0, -100.0)).unwrap();
         assert!(p == Point::new(99.0, -100.0) || p == Point::new(100.0, -99.0));
+    }
+
+    #[test]
+    fn a_display_beside_the_others_joins_along_half_a_side_if_it_can() {
+        let laptop = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        let rs = [laptop, Rect::new(1512.0, 0.0, 2560.0, 1440.0)];
+        // Diagonally above the laptop the nearest contact is one unit long.
+        let above = Point::new(2461.0, -1560.0);
+        assert_eq!(snap(&rs, 1, above), Ok(Point::new(1512.0, -1439.0)));
+        assert_eq!(snap_beside(&rs, 1, above), Ok(Point::new(1512.0, -949.0)));
+        // Above its right end it stays above, although the right side is nearer.
+        let above = Point::new(1427.0, -1561.0);
+        assert_eq!(snap(&rs, 1, above), Ok(Point::new(1427.0, -1440.0)));
+        assert_eq!(snap_beside(&rs, 1, above), Ok(Point::new(756.0, -1440.0)));
+        let beside = Point::new(1900.0, -300.0);
+        assert_eq!(snap(&rs, 1, beside), Ok(Point::new(1512.0, -300.0)));
+        assert_eq!(snap_beside(&rs, 1, beside), Ok(Point::new(1512.0, -300.0)));
+        // Only its corners hold these two together.
+        let bridge = [r(0.0, 0.0), r(100.0, 99.0), r(199.0, 199.0)];
+        assert_eq!(
+            snap_beside(&bridge, 1, Point::new(120.0, 80.0)),
+            Ok(Point::new(100.0, 99.0))
+        );
+        assert_eq!(snap(&rs[..1], 0, above), Ok(above));
+        assert_eq!(snap_beside(&rs[..1], 0, above), Ok(above));
     }
 
     #[test]
@@ -299,25 +305,5 @@ mod tests {
         assert_eq!(next.displays[1], config.displays[1]);
         assert_eq!(next.displays[2].mode, "mode-c");
         assert!(config.with_origins(&[]).is_err());
-    }
-
-    #[test]
-    fn automatic_placement_keeps_a_usable_join_and_respects_fractional_peer_edges() {
-        let native = [r(0., 0.), r(100., 0.)];
-        let peer = Rect::new(100., -0.125, 110., 100.125);
-        let p = snap_avoiding(&native, 1, Point::new(100., 0.), &[peer]).unwrap();
-        let placed = r(p.x, p.y);
-        assert!(!overlaps(placed, peer));
-        assert!(shares_edge(placed, native[0]));
-        assert_eq!(p, Point::new(50., 100.));
-        let peer = Rect::new(100., 49.875, 110., 100.);
-        let p = snap_avoiding(&native, 1, Point::new(100., 0.), &[peer]).unwrap();
-        // A manually chosen narrow join that already fits stays exact.
-        assert_eq!(
-            snap_avoiding(&native, 1, Point::new(100., -51.), &[peer]).unwrap(),
-            Point::new(100., -51.)
-        );
-        assert!(!overlaps(r(p.x, p.y), peer));
-        assert!(snap_avoiding(&native, 1, Point::default(), &[Rect::new(-150., -150., 400., 400.)]).is_err());
     }
 }

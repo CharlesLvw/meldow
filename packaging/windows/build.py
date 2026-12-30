@@ -67,15 +67,15 @@ def cleanup_identity(identity):
     # These constants are the roots of elevated recursive deletion. Keep the
     # approved namespaces fixed even if a future merge restores upstream paths.
     win = identity['windows']
-    if (identity['data_directory'] != 'Meldow Workspace' or win['install_directory'] != 'Meldow Workspace' or
-            win['registry_key'] != r'Software\MeldowWorkspace'):
+    if (identity['data_directory'] != 'Meldow Test' or win['install_directory'] != 'Meldow Test' or
+            win['registry_key'] != r'Software\MeldowTest'):
         raise ValueError('Unexpected Meldow cleanup namespace')
     return {'DATA_DIRECTORY': identity['data_directory'], 'INSTALL_DIR': win['install_directory'],
             'REGISTRY_LEAF': win['registry_key'].split('\\')[1]}
 
 
 def write_license_rtf(path):
-    text = ('Meldow is an independently modified version of Oink (https://github.com/oinkvm/oink).\n'
+    text = ('Meldow Test is an independently modified version of Oink (https://github.com/oinkvm/oink).\n'
             'Original work copyright (c) 2026 Hachiwii. Modifications copyright (c) 2026 musterkill007. '
             'Changes since 2026-11-06 include the extended display, product identity, installer and '
             'multi-device workspace. See NOTICE for attribution.\n\n'
@@ -198,7 +198,11 @@ def main():
                   update_test_fail_health=provenance.get('update_test_fail_health', False),
                   signing='unsigned', report_manifest=report)
     from vbcable import bundle, verify_extracted, verify_cleanup, cleanup_header
+    import vdd
+    has_display_driver = vdd.enabled(I)
     notice_files = copy_notices(payload) + bundle(a.tool_cache.resolve(), payload)
+    if has_display_driver:
+        notice_files += vdd.bundle(a.tool_cache.resolve(), payload)
     (payload / I['metadata_file']).write_text(json.dumps(record, indent=2) + '\n')
     (payload / w['receipt']).write_text(json.dumps(installed_receipt(record), indent=2) + '\n')
     # ProductVersion's MSI fields are 8/8/16 bits. Encode build, not display
@@ -224,6 +228,7 @@ def main():
               'AgentExe': b['agent'] + '.exe', 'ServiceExe': b['service'] + '.exe',
               'WorkerExe': b['update_worker'] + '.exe', 'HasUpdateWorker': '1' if has_worker else '0',
               'CollectorExe': b['crash_collector'] + '.exe', 'HasCrashCollector': '1' if has_collector else '0',
+              'HasDisplayDriver': '1' if has_display_driver else '0',
               'Receipt': w['receipt'], 'DisplayVersion': a.version, 'Build': str(a.build),
               'MaintenanceGuid': str(uuid.uuid5(uuid.UUID(w['upgrade_code']), 'maintenance-directory-v1')),
               'Payload': str(payload), 'CustomAction': str(a.output / 'InstallerCA.dll')}
@@ -235,6 +240,10 @@ def main():
         'MAINTENANCE': w['maintenance_directory'], 'RUN_VALUE': w['run_value'], 'RECEIPT': w['receipt'],
         'MAINTENANCE_LOCK': w['maintenance_lock'], 'PRODUCT_CODE': product_code,
         'UPGRADE_CODE': '{' + w['upgrade_code'] + '}'}.items()) + '\n'
+    if has_display_driver:
+        header += '#define HAS_DISPLAY_DRIVER 1\n'
+        script = (ROOT / 'packaging/windows/DisplayDriver.ps1').read_text(encoding='utf-8')
+        (a.output / 'display-driver-cleanup.h').write_text(cleanup_header(script, 'DISPLAY_DRIVER_CLEANUP'))
     (a.output / 'identity.h').write_text(header)
     (a.output / 'microphone-cleanup.h').write_text(cleanup_header((ROOT / 'packaging/windows/Microphone.ps1').read_text()))
     # Use existing MSVC build tools only. /MT avoids a VC runtime prerequisite.
@@ -296,11 +305,13 @@ def main():
     from tables import read_content_tables
     tables = read_content_tables(msi)
     from bridge_022 import verify_file_table
-    verify_file_table(tables)
+    verify_file_table(tables, display_driver=has_display_driver)
     package_notes.verify_windows_embedding(tables, notes_file)
     (a.output / 'content-tables.json').write_text(json.dumps(tables, indent=2) + '\n')
     verify_extracted(a.output / 'decompiled.wxs', a.output / 'extracted')
     verify_cleanup(tables)
+    vdd.verify_extracted(a.output / 'decompiled.wxs', a.output / 'extracted', has_display_driver)
+    vdd.verify_cleanup(tables, has_display_driver)
     record['embedded_executables'] = verify_msi(a.output / 'decompiled.wxs', a.output / 'extracted', I, tables)
     record.update(product_code=product_code, msi_version=msi_version, signing='unsigned',
                   artifacts=[dict(name=msi.name, size=msi.stat().st_size, sha256=hashlib.sha256(msi.read_bytes()).hexdigest())])

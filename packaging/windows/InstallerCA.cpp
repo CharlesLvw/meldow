@@ -446,8 +446,8 @@ extern "C" __declspec(dllexport) UINT __stdcall RemoveLoginEntry(MSIHANDLE) {
 
 // Deferred, as SYSTEM, only when launch at login was chosen on the welcome page.
 // CustomActionData is the installing user's SID. Same marker and descriptor as
-// MeldowInput's own writer (crates/oink-winsvc/src/platform/prelogin.rs): Enabled
-// and Owner under HKLM\SOFTWARE\MeldowWorkspace\Prelogin, readable by users, writable by
+// MeldowTestInput's own writer (crates/oink-winsvc/src/platform/prelogin.rs): Enabled
+// and Owner under HKLM\SOFTWARE\MeldowTest\Prelogin, readable by users, writable by
 // SYSTEM and Administrators only. The owner's backend exports its snapshot later.
 extern "C" __declspec(dllexport) UINT __stdcall EnablePrelogin(MSIHANDLE install) {
     const auto owner = property(install, L"CustomActionData");
@@ -488,15 +488,24 @@ extern "C" __declspec(dllexport) UINT __stdcall CleanupUserData(MSIHANDLE instal
     return ERROR_SUCCESS;
 }
 
-// The archive retained by explicit installation survives MSI file removal. The
-// embedded script rechecks ownership, exact device identity, hash and trust.
+// Commit actions run after MSI file removal. Each embedded script rechecks
+// device ownership before touching a driver or its settings.
 #include "microphone-cleanup.h"
 #include "EmbeddedPowerShell.h"
-extern "C" __declspec(dllexport) UINT __stdcall CleanupMicrophone(MSIHANDLE install) {
+static UINT cleanup_driver(MSIHANDLE install, std::string_view script, const wchar_t* name, const wchar_t* operation) {
     wchar_t system[MAX_PATH]{};
     if (!GetSystemDirectoryW(system, MAX_PATH)) return ERROR_SUCCESS;
     std::wstring executable = std::wstring(system) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
-    DWORD code = embedded_powershell::run(executable, MICROPHONE_CLEANUP, system);
-    if (code) cleanup_log(install, L"VB-CABLE", L"managed microphone cleanup", code);
+    DWORD code = embedded_powershell::run(executable, script, system);
+    if (code) cleanup_log(install, name, operation, code);
     return ERROR_SUCCESS;
 }
+extern "C" __declspec(dllexport) UINT __stdcall CleanupMicrophone(MSIHANDLE install) {
+    return cleanup_driver(install, MICROPHONE_CLEANUP, L"VB-CABLE", L"managed microphone cleanup");
+}
+#ifdef HAS_DISPLAY_DRIVER
+#include "display-driver-cleanup.h"
+extern "C" __declspec(dllexport) UINT __stdcall CleanupDisplayDriver(MSIHANDLE install) {
+    return cleanup_driver(install, DISPLAY_DRIVER_CLEANUP, L"Virtual Display Driver", L"managed display cleanup");
+}
+#endif

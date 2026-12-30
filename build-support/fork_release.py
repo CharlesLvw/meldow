@@ -204,7 +204,7 @@ def release_files(directory, commit):
         name = asset['name']
         path = directory / name
         if (
-            not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', name)
+            not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_. -]*', name)
             or path.is_symlink()
             or not path.is_file()
             or path.stat().st_size != asset['size']
@@ -219,11 +219,13 @@ def release_files(directory, commit):
     return [directory / item['name'] for item in [*platform_assets, archive]] + [metadata, checksums]
 
 
-def publish(directory, commit, repository, notes, draft=False, replace=False):
+def publish(directory, commit, repository, notes, draft=False, replace=False, tag=None):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
         raise ValueError('repository must be owner/name')
     files = release_files(directory, commit)
-    tag = 'v' + IDENTITY['version']
+    tag = tag or 'v' + IDENTITY['version']
+    if not re.fullmatch(r'v[0-9A-Za-z_.-]+', tag):
+        raise ValueError('invalid release tag')
     rows = subprocess.check_output(
         [
             'git',
@@ -288,13 +290,22 @@ def main():
     share.add_argument('--notes', type=Path, default=Path('.github/release-notes.txt'))
     share.add_argument('--draft', action='store_true')
     share.add_argument('--replace', action='store_true', help='replace an existing release for this tag')
+    share.add_argument('--tag', help='release tag (defaults to v<version>)')
     args = parser.parse_args()
     try:
         if args.operation == 'assemble':
             files = assemble(args.downloads, args.output, args.build, args.commit)
             print('\n'.join(str(path) for path in files))
         else:
-            publish(args.directory, args.commit, args.repository, args.notes, args.draft, args.replace)
+            publish(
+                args.directory,
+                args.commit,
+                args.repository,
+                args.notes,
+                args.draft,
+                args.replace,
+                args.tag,
+            )
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

@@ -13,7 +13,7 @@ use crate::{
 };
 use oink_display::{
     DisplayInfo,
-    layout::{Layout, OwnerLayoutPreferences},
+    layout::{Layout, OwnerLayoutPreferences, ScreenId},
 };
 use oink_foundation::{DeviceId, GroupId, session::Boot, snapshot::Snapshot};
 use oink_network::link::{ConfigPort, LinkLayer};
@@ -385,6 +385,11 @@ impl ConfigModule {
         self.send(move |owner| {
             let _ = owner.displays_changed(displays);
         });
+    }
+    /// Names a virtual display that this program made here, and the monitor of another
+    /// computer that shows it. Such a display never enters the shared canvas.
+    pub(crate) fn place_virtual_display(&self, key: String, monitor: Option<ScreenId>) {
+        self.send(move |owner| owner.place_virtual_display(key, monitor));
     }
     pub fn edit_layout(&self, edit: Box<dyn FnOnce(&mut Layout) + Send>, source: dto::LayoutSource) -> ApiResult<()> {
         self.call(move |owner| owner.edit_layout(edit, source))
