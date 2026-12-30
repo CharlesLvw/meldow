@@ -380,7 +380,7 @@ fn gone(missing: Duration, absence: Option<Absence>) -> bool {
 /// first window of its application, or of any, on the same one of the `monitors`. The main one comes
 /// first and stands in for a monitor that is gone, and for a place when no window has one. Says also
 /// whether its application has such a window. None for one of the `known` windows, each given with
-/// its place.
+/// its place, and for one the person has pushed over the edge.
 fn home_beside(
     window: &WindowInfo,
     known: &[(WindowInfo, Option<WindowRect>)],
@@ -388,6 +388,11 @@ fn home_beside(
 ) -> Option<(WindowRect, bool)> {
     const STEP: f64 = 24.;
     if known.iter().any(|(other, _)| same_window(other, window)) {
+        return None;
+    }
+    // Its title is still in sight. A maximized window reaches a few pixels over its own screen.
+    let (x, y) = (window.rect.x + STEP, window.rect.y);
+    if monitors.iter().any(|monitor| contains(*monitor, x, y)) {
         return None;
     }
     let mut homes = known.iter().filter_map(|(other, home)| Some((other, (*home)?)));
@@ -1554,6 +1559,11 @@ mod tests {
         // One of another application stays on this computer.
         let link = window(6, 30, "Reader", unseen(800., 600.));
         assert_eq!(beside(&link, &known), Some((rect(224., 124., 800., 600.), false)));
+        // The unseen screen begins at the lower right corner of the main one.
+        let pushed = window(7, 10, "Editor", rect(1800., 1060., 900., 700.));
+        assert_eq!(beside(&pushed, &known), None);
+        let maximized = window(8, 10, "Editor", rect(1912., 1072., 1616., 976.));
+        assert_eq!(beside(&maximized, &known), Some((rect(224., 80., 1616., 976.), true)));
         assert_eq!(beside(&known[0].0, &known), None);
         // Whether it went to the viewer or could not leave the unseen screen.
         known.push((second.clone(), None));
