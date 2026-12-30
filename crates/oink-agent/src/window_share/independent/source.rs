@@ -1270,7 +1270,7 @@ impl Owner {
             let absence = observed.is_none().then(|| capture::absence(&old));
             match absence {
                 Some(Absence::Minimized) if back => capture::unminimize_window(&old),
-                Some(Absence::Unclear) => capture::leave_full_screen(&old),
+                Some(Absence::Unclear) => capture::leave_full_screen(display),
                 _ => {}
             }
             (observed, absence)

@@ -443,7 +443,7 @@ pub fn unminimize_window(window: &WindowInfo) {
 }
 
 /// Full screen is a frame like any other here.
-pub fn leave_full_screen(_: &WindowInfo) {}
+pub fn leave_full_screen(_: WindowRect) {}
 
 /// The part of a monitor on which a window stands.
 #[derive(Clone, Copy, PartialEq)]

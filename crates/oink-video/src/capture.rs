@@ -179,7 +179,7 @@ mod platform {
         fn oink_window_shown(window: u32, expected_pid: i32) -> *mut c_char;
         fn oink_window_absence(window: u32, expected_pid: i32) -> i32;
         fn oink_window_unminimize(window: u32, expected_pid: i32);
-        fn oink_window_leave_full_screen(window: u32, expected_pid: i32);
+        fn oink_leave_full_screen(x: f64, y: f64, width: f64, height: f64);
         fn oink_windows_on(x: f64, y: f64, width: f64, height: f64) -> *mut c_char;
         fn oink_window_stands_alone(window: u32, expected_pid: i32) -> bool;
         fn oink_window_takes(window: u32, expected_pid: i32, x: f64, y: f64) -> bool;
@@ -659,11 +659,11 @@ mod platform {
         unsafe { oink_window_unminimize(window.id, window.pid) }
     }
 
-    /// In full screen a window has no place on the unseen screen. The viewer's window has a full
-    /// screen of its own.
-    pub fn leave_full_screen(window: &WindowInfo) {
-        // SAFETY: The native code checks the window ID against its owning process.
-        unsafe { oink_window_leave_full_screen(window.id, window.pid) }
+    /// Ends the full screen on `display`, of a window or of a film in a browser. It hides every
+    /// other window there. The viewer's window has a full screen of its own.
+    pub fn leave_full_screen(display: WindowRect) {
+        // SAFETY: Only plain values are passed.
+        unsafe { oink_leave_full_screen(display.x, display.y, display.width, display.height) }
     }
 
     /// An application window on `display` that is `wanted`. Only of those the program is asked.

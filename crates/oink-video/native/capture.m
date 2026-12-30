@@ -164,6 +164,20 @@ static NSDictionary *window_record(CGWindowID windowID) {
     }
     return nil;
 }
+// Whether the window belongs to a Space, also while another one is shown. None holds a window
+// that was closed. Without the SPI nobody knows.
+static BOOL in_a_space(CGWindowID windowID) {
+    static int32_t (*connection)(void) = NULL;
+    static CFArrayRef (*spaces)(int32_t, int32_t, CFArrayRef) = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        connection = (int32_t (*)(void))dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+        spaces = (CFArrayRef (*)(int32_t, int32_t, CFArrayRef))dlsym(RTLD_DEFAULT, "CGSCopySpacesForWindows");
+    });
+    if (!connection || !spaces) return NO;
+    NSArray *all = CFBridgingRelease(spaces(connection(), 7, (__bridge CFArrayRef)@[@(windowID)]));
+    return all.count > 0;
+}
 static BOOL record_rect(NSDictionary *record, CGRect *rect) {
     NSDictionary *bounds = record[(id)kCGWindowBounds];
     return bounds && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, rect) && valid_rect(*rect);
@@ -439,8 +453,9 @@ static NSDictionary *owned_window_record(CGWindowID windowID, pid_t expectedPID)
 
 enum { OinkWindowUnclear, OinkWindowAway, OinkWindowClosed };
 
-// Why nobody sees the window. That stays unclear while its application is busy or its Space
-// changes. Many applications keep a window that was closed, but no longer name it.
+// Why nobody sees the window. That stays unclear while its application is busy or its display
+// shows another Space, whose windows are the only ones an application names then. Many
+// applications keep a window that was closed.
 int32_t oink_window_absence(uint32_t windowID, int32_t expectedPID) {
     @autoreleasepool {
         NSDictionary *record = owned_window_record(windowID, expectedPID);
@@ -454,7 +469,8 @@ int32_t oink_window_absence(uint32_t windowID, int32_t expectedPID) {
         }
         BOOL named = problem && ![@(problem) isEqualToString:WINDOW_UNAVAILABLE];
         free(problem);
-        return named || [record[(id)kCGWindowIsOnscreen] boolValue] ? OinkWindowUnclear : OinkWindowClosed;
+        BOOL kept = named || [record[(id)kCGWindowIsOnscreen] boolValue] || in_a_space(windowID);
+        return kept ? OinkWindowUnclear : OinkWindowClosed;
     }
 }
 
@@ -664,12 +680,19 @@ void oink_window_unminimize(uint32_t windowID, int32_t expectedPID) {
     }
 }
 
-void oink_window_leave_full_screen(uint32_t windowID, int32_t expectedPID) {
+// Ends the full screen on a display. It hides every other window there.
+void oink_leave_full_screen(double x, double y, double width, double height) {
     @autoreleasepool {
-        AXUIElementRef app = NULL, window = NULL;
-        if (!copy_ax_window(windowID, expectedPID, &app, &window, NULL, NULL)) return;
-        ax_leave_full_screen(window);
-        CFRelease(window); CFRelease(app);
+        CGRect display = CGRectMake(x, y, width, height), frame;
+        for (NSDictionary *record in visible_windows()) {
+            if (!on_window_layer(record) || !record_rect(record, &frame) || !rect_inside(frame, display)
+                || fabs(frame.size.width - width) > 1) continue;
+            CGWindowID windowID = [record[(id)kCGWindowNumber] unsignedIntValue];
+            AXUIElementRef app = NULL, window = NULL;
+            if (!copy_ax_window(windowID, [record[(id)kCGWindowOwnerPID] intValue], &app, &window, NULL, NULL)) continue;
+            ax_leave_full_screen(window);
+            CFRelease(window); CFRelease(app);
+        }
     }
 }
 
