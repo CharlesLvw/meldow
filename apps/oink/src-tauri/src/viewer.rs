@@ -78,6 +78,8 @@ struct Entry {
     sent_size: Option<ViewerSize>,
     /// Reported by the monitor hosting the viewer, independent of the picture size.
     host: HostDisplay,
+    /// Monitor refresh rate, including readings from macOS where host pixels are unavailable.
+    refresh_hz: u32,
     #[cfg(windows)]
     display_watch: Option<tokio::sync::oneshot::Sender<()>>,
     /// Minimize/restore can leave a WebView suspended, without a DOM notification.
@@ -536,6 +538,7 @@ pub(crate) fn update(app: &AppHandle, value: &WindowSession) {
                     sending: Arc::new(Mutex::new(())),
                     sent_size: None,
                     host: HostDisplay::default(),
+                    refresh_hz: 0,
                     #[cfg(windows)]
                     display_watch: None,
                     #[cfg(windows)]
@@ -894,7 +897,7 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, ind
                 let visible = visible && !cloaked && !entry.activity.paused;
                 // Native events normally report the change immediately. If an
                 // update raced the Ready event, retry until the agent accepts it.
-                if let Some(hz) = host.map(|host| host.refresh_hz)
+                if let Some(hz) = host.map(|host| host.refresh_hz).filter(|hz| *hz > 0)
                     && hz != entry.refresh_hz
                 {
                     entry.refresh_hz = hz;
