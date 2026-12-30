@@ -850,7 +850,6 @@ fn watch_display(app: &AppHandle, label: &str, generation: u32, hwnd: isize, ind
                 _ = &mut stopped => return,
                 _ = interval.tick() => {}
             }
-            let sample = tauri::async_runtime::spawn_blocking(move || host_display(hwnd)).await;
             let sample = tauri::async_runtime::spawn_blocking(move || {
                 use windows::Win32::{
                     Foundation::HWND,
