@@ -178,19 +178,27 @@ mod tests {
         let preferences = config.owner().preferences();
         assert!(config.settings.display_request_scopes.is_empty());
         assert!(config.settings.display_request_auto);
-        let mut auto_rows = rows(GroupId([8; 16]), DeviceId([1; 32]), &MemberTable {
-            members: vec![member(1, true), member(2, false)],
-        }, &[], config.settings.display_request_auto);
+        let mut auto_rows = rows(
+            GroupId([8; 16]),
+            DeviceId([1; 32]),
+            &MemberTable {
+                members: vec![member(1, true), member(2, false)],
+            },
+            &[],
+            config.settings.display_request_auto,
+        );
         assert!(auto_rows.iter().all(|r| r.allowed));
         // Revoking one viewer keeps the other grants and switches to explicit scopes.
         let first_peer = auto_rows[0].peer;
         let scope = auto_rows[0].scope.clone();
         let scopes = edit(&mut auto_rows, first_peer, &scope, false).unwrap();
         assert_eq!(scopes.len(), 1);
-        config.update(|s| {
-            s.display_request_auto = false;
-            s.display_request_scopes = scopes;
-        }).unwrap();
+        config
+            .update(|s| {
+                s.display_request_auto = false;
+                s.display_request_scopes = scopes;
+            })
+            .unwrap();
         config
             .update(|s| s.display_request_scopes = vec!["a".repeat(64)])
             .unwrap();
