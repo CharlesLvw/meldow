@@ -82,7 +82,7 @@ impl Node {
             prefs.display_request_auto = false;
             prefs.display_request_scopes = scopes;
         })
-            .map_err(|err| unavailable(err.to_string()))?;
+        .map_err(|err| unavailable(err.to_string()))?;
         if !allowed && let Some(handle) = self.inner.window_share.get() {
             handle.revoke_display_request(peer.0);
         }
@@ -114,8 +114,7 @@ impl Node {
         let key = scope(state.group, source, viewer);
         let stored = lock(&self.inner.config);
         stored.settings.screen_shared
-            && (stored.settings.display_request_auto
-                || stored.settings.display_request_scopes.contains(&key))
+            && (stored.settings.display_request_auto || stored.settings.display_request_scopes.contains(&key))
     }
 }
 
