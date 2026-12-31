@@ -7,6 +7,7 @@ on:
   workflow_run:
     workflows:
       - Build and test
+      - Fork release
       - In-house test packages
       - Release packages
       - Seed published stable release feeds
@@ -25,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          MAX_ATTEMPTS: '5'
+          MAX_ATTEMPTS: '10'
         run: |
           set -euo pipefail
           attempt="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .run_attempt)"
