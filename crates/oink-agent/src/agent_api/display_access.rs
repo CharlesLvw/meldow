@@ -18,7 +18,7 @@ fn scope(group: GroupId, source: &MemberInfo, viewer: &MemberInfo) -> String {
     hash.finalize().to_hex().to_string()
 }
 
-fn rows(group: GroupId, local: DeviceId, table: &MemberTable, saved: &[String]) -> Vec<DisplayAccess> {
+fn rows(group: GroupId, local: DeviceId, table: &MemberTable, saved: &[String], auto: bool) -> Vec<DisplayAccess> {
     let Some(source) = table.members.iter().find(|m| m.is_self && m.device == local) else {
         return vec![];
     };
@@ -30,7 +30,7 @@ fn rows(group: GroupId, local: DeviceId, table: &MemberTable, saved: &[String]) 
             let scope = scope(group, source, viewer);
             DisplayAccess {
                 peer: viewer.device.into(),
-                allowed: saved.contains(&scope),
+                allowed: auto || saved.contains(&scope),
                 scope,
             }
         })
@@ -65,6 +65,7 @@ impl Node {
             self.id(),
             &table,
             &settings.settings.display_request_scopes,
+            settings.settings.display_request_auto,
         ))
     }
 
@@ -77,7 +78,10 @@ impl Node {
         let _gate = self.owner_gate();
         let mut entries = self.display_access()?;
         let scopes = edit(&mut entries, peer, expected, allowed)?;
-        self.update_settings(|prefs| prefs.display_request_scopes = scopes)
+        self.update_settings(|prefs| {
+            prefs.display_request_auto = false;
+            prefs.display_request_scopes = scopes;
+        })
             .map_err(|err| unavailable(err.to_string()))?;
         if !allowed && let Some(handle) = self.inner.window_share.get() {
             handle.revoke_display_request(peer.0);
@@ -109,7 +113,9 @@ impl Node {
         };
         let key = scope(state.group, source, viewer);
         let stored = lock(&self.inner.config);
-        stored.settings.screen_shared && stored.settings.display_request_scopes.contains(&key)
+        stored.settings.screen_shared
+            && (stored.settings.display_request_auto
+                || stored.settings.display_request_scopes.contains(&key))
     }
 }
 
@@ -139,7 +145,7 @@ mod tests {
         };
         let local = table.members[0].device;
         let group = GroupId([8; 16]);
-        let mut entries = rows(group, local, &table, &[]);
+        let mut entries = rows(group, local, &table, &[], false);
         assert_eq!(entries.len(), 2);
         let target = entries[0].clone();
         let other = entries[1].peer;
@@ -148,12 +154,12 @@ mod tests {
         assert!(entries[0].allowed && !entries[1].allowed);
         table.members[1].name = "Renamed".into();
         table.members[1].online = false;
-        assert!(rows(group, local, &table, &scopes)[0].allowed);
-        assert!(!rows(GroupId([9; 16]), local, &table, &scopes)[0].allowed);
+        assert!(rows(group, local, &table, &scopes, false)[0].allowed);
+        assert!(!rows(GroupId([9; 16]), local, &table, &scopes, false)[0].allowed);
         for index in [0, 1] {
             let mut changed = table.clone();
             changed.members[index].membership = [9; 32];
-            let mut now = rows(group, local, &changed, &scopes);
+            let mut now = rows(group, local, &changed, &scopes, false);
             assert!(!now[0].allowed);
             assert!(edit(&mut now, target.peer, &target.scope, true).is_err());
         }
@@ -164,17 +170,32 @@ mod tests {
         );
     }
     #[test]
-    fn grants_default_off_persist_locally_and_can_be_revoked() {
+    fn auto_grants_can_be_revoked_into_explicit_scopes() {
         use crate::config::AgentConfig;
         let temp = tempfile::tempdir().unwrap();
         let load = || AgentConfig::load_from(temp.path()).unwrap();
         let mut config = load();
         let preferences = config.owner().preferences();
         assert!(config.settings.display_request_scopes.is_empty());
+        assert!(config.settings.display_request_auto);
+        let mut auto_rows = rows(GroupId([8; 16]), DeviceId([1; 32]), &MemberTable {
+            members: vec![member(1, true), member(2, false)],
+        }, &[], config.settings.display_request_auto);
+        assert!(auto_rows.iter().all(|r| r.allowed));
+        // Revoking one viewer keeps the other grants and switches to explicit scopes.
+        let first_peer = auto_rows[0].peer;
+        let scope = auto_rows[0].scope.clone();
+        let scopes = edit(&mut auto_rows, first_peer, &scope, false).unwrap();
+        assert_eq!(scopes.len(), 1);
+        config.update(|s| {
+            s.display_request_auto = false;
+            s.display_request_scopes = scopes;
+        }).unwrap();
         config
             .update(|s| s.display_request_scopes = vec!["a".repeat(64)])
             .unwrap();
         let mut fresh = load();
+        assert!(!fresh.settings.display_request_auto);
         assert_eq!(fresh.settings.display_request_scopes, vec!["a".repeat(64)]);
         assert_eq!(fresh.owner().preferences(), preferences);
         fresh.update(|s| s.display_request_scopes.clear()).unwrap();
