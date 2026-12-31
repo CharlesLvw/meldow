@@ -182,11 +182,12 @@ mod tests {
             GroupId([8; 16]),
             DeviceId([1; 32]),
             &MemberTable {
-                members: vec![member(1, true), member(2, false)],
+                members: vec![member(1, true), member(2, false), member(3, false)],
             },
             &[],
             config.settings.display_request_auto,
         );
+        assert_eq!(auto_rows.len(), 2);
         assert!(auto_rows.iter().all(|r| r.allowed));
         // Revoking one viewer keeps the other grants and switches to explicit scopes.
         let first_peer = auto_rows[0].peer;
